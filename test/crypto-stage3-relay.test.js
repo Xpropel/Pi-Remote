@@ -24,7 +24,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
-const os = require("node:os");
+const { temporaryDirectories } = require("./helpers/temp-dirs.js");
 const path = require("node:path");
 const WebSocket = require("ws");
 const { startRelay } = require("../relay/server.js");
@@ -35,7 +35,7 @@ const VIEWER_TOKEN = "viewer-token-0123456789abcdef";
 const ADMIN_TOKEN = "admin-token-0123456789abcdef";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const tmpDir = () => fs.mkdtempSync(path.join(os.tmpdir(), "pi-crypto3r-"));
+const tmpDir = temporaryDirectories("pi-crypto3r-");
 
 let n = 0;
 const H = (label) => crypto.createHash("sha256").update(`h:${label}`).digest("hex");
@@ -94,7 +94,7 @@ test("stage3-relay store: enc sealing + manifest + checkpoint cold-open roundtri
   assert.deepEqual(snap.items, envs.map(frameJson), "envelope bytes identical after cold open");
 });
 
-test("stage3-relay store: pending remote ct survives restart; supersede by h still works", async () => {
+test("stage3-relay store: pending remote ct and its cid survive restart", async () => {
   const dir = tmpDir();
   const s = openStore(dir);
   s.setEncMeta("r1", ENC_META);
@@ -109,11 +109,11 @@ test("stage3-relay store: pending remote ct survives restart; supersede by h sti
   assert.equal(parsed.remote, true);
   assert.equal(parsed.ct, remoteEnv.ct, "pending ct byte-identical after restart");
   assert.equal(parsed.h, remoteEnv.h);
-  // The echo lands after the restart: the pending remote is superseded by h.
-  s2.record("r1", { type: "message_end", message: envelope("user", "remote-1") });
+  // Delivery after restart uses the persisted cid.
+  s2.record("r1", { type: "message_end", cid: "c1", message: envelope("user", "remote-1") });
   snap = s2.snapshot("r1", { limit: 100, maxBytes: 1024 * 1024 });
   assert.equal(snap.items.length, 1);
-  assert.equal(JSON.parse(snap.items[0]).remote, undefined, "remote entry superseded by h after restart");
+  assert.equal(JSON.parse(snap.items[0]).remote, undefined, "remote entry superseded by cid after restart");
 });
 
 test("stage3-relay store: h supersede is FIFO for duplicate h; plaintext text path unchanged", async () => {
@@ -202,6 +202,12 @@ test("stage3-relay store: migration verify-pass / verify-fail / live-writer", as
   assert.equal(s.info("rm").enc, 0);
   let snap = s.snapshot("rm", { limit: 100, maxBytes: 1024 * 1024 });
   assert.equal(snap.items.length, 2, "plaintext generation intact after failed migration");
+  // A self-consistent trailer describing only the last message cannot
+  // remove the unconverted prefix or advance encryption metadata.
+  const before = s.info("rm");
+  res = s.migrateRoom("rm", envs.slice(-1), { msgCount: 1, lastHash: trailer.lastHash }, ENC_META, {});
+  assert.deepEqual(res, { ok: false, reason: "history_incomplete" });
+  assert.deepEqual(s.info("rm"), before);
   // Verified trailer: plaintext generation deleted, enc generation seeded.
   res = s.migrateRoom("rm", envs, trailer, ENC_META, {});
   assert.equal(res.ok, true, JSON.stringify(res));
@@ -310,7 +316,7 @@ function client(port) {
 async function tokenLocal(relay, caps) {
   const c = client(relay.localPort);
   await c.opened;
-  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 4, caps });
+  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5, caps });
   const res = await c.type("auth_result");
   assert.equal(res.ok, true, JSON.stringify(res));
   return c;
@@ -319,7 +325,7 @@ async function tokenLocal(relay, caps) {
 async function tokenViewer(relay, caps) {
   const v = client(relay.viewerPort);
   await v.opened;
-  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 4, caps });
+  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 5, caps });
   const res = await v.type("auth_result");
   assert.equal(res.ok, true, JSON.stringify(res));
   return v;
@@ -365,47 +371,43 @@ test("stage3-relay ws: plaintext writes into an enc room are rejected per write;
   assert.equal(plainDev.frames.filter((f) => f.type === "error" && f.room === "w-plain").length, 0);
 });
 
-test("stage3-relay ws: viewer enc message forwards verbatim; enc into plaintext room is bad_args; search marker", async (t) => {
+test("stage3-relay ws: unbound messages are refused in an encrypted room; enc into plaintext room is bad_args; search marker", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   // One local connection owns one room at a time, so each room gets its own
   // device connection (same pattern as the cross-end harness).
-  const dev = await tokenLocal(relay, ["crypto.content", "msg.cid"]);
+  const dev = await tokenLocal(relay, ["crypto.content"]);
   t.after(() => dev.close());
   dev.send({ type: "room_register", room: { id: "w-enc2", deviceId: "d1", label: "enc", cwd: "/tmp", enc: 1, ackFp: ACK_FP, rckWrap: RCK_WRAP } });
   await dev.type("room_registered", (f) => f.room === "w-enc2");
-  const dev2 = await tokenLocal(relay, ["crypto.content", "msg.cid"]);
+  const dev2 = await tokenLocal(relay, ["crypto.content"]);
   t.after(() => dev2.close());
   dev2.send({ type: "room_register", room: { id: "w-plain2", deviceId: "d2", label: "plain", cwd: "/tmp" } });
   await dev2.type("room_registered", (f) => f.room === "w-plain2");
 
-  const viewer = await tokenViewer(relay, ["crypto.content", "msg.cid"]);
+  const viewer = await tokenViewer(relay, ["crypto.content"]);
   t.after(() => viewer.close());
 
-  // Enc message to the enc room: forwarded to the device in envelope form.
   const env = envelope("user", "viewer-msg");
-  viewer.send({ type: "message", id: "m1", room: "w-enc2", enc: { ct: env.ct, h: env.h }, cid: "cid-1" });
-  const fwd = await dev.type("message", (f) => f.room === "w-enc2");
-  assert.equal(fwd.enc, 1);
-  assert.equal(fwd.ct, env.ct);
-  assert.equal(fwd.h, env.h);
-  const ack1 = await viewer.type("ack", (f) => f.id === "m1");
-  assert.equal(ack1.ok, true);
+  for (const extra of [{ enc: { ct: env.ct, h: env.h } }, { text: "do not forward" }]) {
+    viewer.send({ type: "message", id: "m1", room: "w-enc2", ...extra, cid: "cid-1" });
+    const rejection = await viewer.type("error", f => f.id === "m1");
+    assert.equal(rejection.code, "unknown_type");
+  }
+  assert.equal(dev.frames.some(f => f.type === "message"), false);
 
-  // Enc envelope aimed at a plaintext room: bad_args.
+  // Neither transport mode recognizes raw messages.
   viewer.send({ type: "message", id: "m2", room: "w-plain2", enc: { ct: env.ct, h: env.h } });
-  const ack2 = await viewer.type("ack", (f) => f.id === "m2");
-  assert.equal(ack2.ok, false);
-  assert.equal(ack2.code, "bad_args");
+  const ack2 = await viewer.type("error", f => f.id === "m2");
+  assert.equal(ack2.code, "unknown_type");
 
-  // Body search over the enc room: explicit unsupported marker, never silent.
+  // Room commands cannot be used to bypass scoped, sealed content search.
   viewer.send({ type: "command", id: "s1", room: "w-enc2", command: "search_session_bodies", args: { query: "x" } });
   const ack3 = await viewer.type("ack", (f) => f.id === "s1");
   assert.equal(ack3.ok, false);
-  assert.equal(ack3.code, "unsupported");
-  assert.equal(ack3.data && ack3.data.unsupported, true);
-  assert.equal(ack3.data && ack3.data.reason, "room_encrypted");
-  assert.equal(ack3.data && ack3.data.roomId, "w-enc2");
+  assert.equal(ack3.code, "unknown_command");
+  assert.equal(ack3.data, undefined);
+  assert.equal(dev.frames.some(f => f.command === "search_session_bodies"), false);
 });
 
 test("stage3-relay ws: cryptoPlaintextRooms readonly rejects writes but not reads; deny rejects reads", async (t) => {

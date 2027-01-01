@@ -1,5 +1,7 @@
 # 76 · Settings Write Bridge `settings_set` (Extension Side, Additive)
 
+> **Archived.** New clients read and change computer settings with `profile.read` and `profile.update`. See [personal protocol 5](../protocol/relay-sync.md) and [the data API](personal-data-api.md) for current behavior.
+
 > **Status**: Implemented (2026-10-28), including extension command, tests, and settings page wiring.
 > **pi baseline**: `@earendil-works/pi-coding-agent` **1.3.0** (installed globally locally; matches `settings.schema.json` / `settings-manager.d.ts`).
 > **Summary**: Adds the `settings_set` command to atomically write **allowlisted pi settings** to global `~/.pi/agent/settings.json`; a running pi process does not hot-reload after write, so the command honestly returns `restartRequired:true`.

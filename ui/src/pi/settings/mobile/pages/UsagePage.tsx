@@ -1,30 +1,27 @@
-/**
- * Mobile settings · Usage activity (compact mobile edition).
- *
- * Data source: `useUsageActivity` -> relay `usage_get` / `usage_snapshot` (usage.activity.v1),
- * never fabricated locally; empty / offline / legacy / timeout show honest empty states.
- *
- * Metric / view follow local settings prefs.
- * Heatmap shows the last 26 weeks (design spec mobile section);
- * provider quota card has no data source -> design placeholder.
- */
-import { useMemo, useState } from "react"
+/** Daily aggregates and freshness use the same source as desktop settings. */
+import { useMemo } from "react"
+import { usageStatus } from "../../../usage/activityStatus.ts"
 import {
   addDaysToDayKey,
   formatCount,
   formatPercent,
   formatTokenCount,
-  heatmapScaleOf,
+  dateLabel,
+  currentStreakText,
+  usageDayUnit,
+  usageMessageUnit,
   usageDeltaOf,
   usageTodayDayKey,
   weekdayOfDayKey,
 } from "@/pi/usage/format"
 import { MONTHLY_BUDGET_PRESETS, monthlyBudgetPresetLabel, monthlyQuotaSummaryOf } from "@/pi/usage/monthlyQuota"
 import { useUsageActivity } from "@/pi/usage/useUsage"
-import type { UsageDay, UsageSnapshotV1 } from "@/pi/usage/types"
+import type { UsageDay } from "@/pi/usage/types"
 import { settingsDeviceOfflineOf } from "../../model.ts"
-import { useSettings } from "../../SettingsContext.tsx"
-import { heatmapWeekDates } from "../model.ts"
+import { useSettings } from "../../useSettings.ts"
+import { UsageHeatmap } from "../../../usage/UsageHeatmap.tsx"
+import { previousUsage, usageValue as metricValueOf, weeklyUsage, type UsageMetric } from "../../../usage/calendar.ts"
+import { MOBILE_SETTINGS_METRICS } from "../types.ts"
 import {
   MobileActionRow,
   MobileCard,
@@ -53,21 +50,6 @@ const RANGE_OPTIONS = [
 const ACTIVITY_LABEL: Record<string, string> = { tokens: t("Token activity"), messages: t("Message activity"), sessions: t("Session activity") }
 const WEEKDAY_LABEL = [t("Sunday"), t("Monday"), t("Tuesday"), t("Wednesday"), t("Thursday"), t("Friday"), t("Saturday")]
 
-const REASON_COPY: Record<string, { title: string; body: string }> = {
-  unsupported: { title: t("Usage activity data unavailable"), body: t("The current pi extension / relay version doesn't support usage activity data. Upgrade to view it.") },
-  no_data: { title: t("No usage activity yet"), body: t("Your usage activity will appear here once you start chatting with pi.") },
-  device_offline: { title: t("Device offline; no data to display"), body: t("The device is currently offline, and no cached data is available. It will update automatically when the connection is restored.") },
-  timeout: { title: t("Read timed out"), body: t("Timed out reading local usage data. Please try again later.") },
-  stale: { title: t("Data may not be up to date"), body: t("Showing relay cached data. It will update automatically when the device reconnects.") },
-  invalid: { title: t("Failed to read usage activity data"), body: t("The aggregated data reported by the device failed validation and was not displayed.") },
-}
-
-function metricValueOf(day: UsageDay, metric: string): number {
-  if (metric === "messages") return day.messages.user
-  if (metric === "sessions") return day.sessions
-  return day.tokens.total
-}
-
 function formatDayHuman(dayKey: string): string {
   const parts = dayKey.split("-").map(Number)
   if (parts.length !== 3 || parts.some((value) => !Number.isFinite(value))) return dayKey
@@ -75,81 +57,25 @@ function formatDayHuman(dayKey: string): string {
   return tpl`${parts[1]}/${parts[2]} · ${weekday}`
 }
 
-function sumDays(days: readonly UsageDay[], metric: string): number {
+function sumDays(days: readonly UsageDay[], metric: UsageMetric): number {
   return days.reduce((total, day) => total + metricValueOf(day, metric), 0)
 }
 
-function previousWindow(days: readonly UsageDay[], todayKey: string): UsageDay[] {
-  const start = addDaysToDayKey(todayKey, -59)
-  const end = addDaysToDayKey(todayKey, -30)
-  return days.filter((day) => day.date >= start && day.date <= end)
-}
-
-/** Weekly aggregation: 8 weeks back from the Sunday of today's week. */
-function weeklyBuckets(days: readonly UsageDay[], todayKey: string, metric: string): { label: string; value: number }[] {
-  const currentSunday = addDaysToDayKey(todayKey, -weekdayOfDayKey(todayKey))
-  const buckets: { label: string; value: number }[] = []
-  for (let index = 7; index >= 0; index -= 1) {
-    const start = addDaysToDayKey(currentSunday, -index * 7)
-    const end = addDaysToDayKey(start, 6)
-    const subset = days.filter((day) => day.date >= start && day.date <= end)
-    const parts = start.split("-").map(Number)
-    buckets.push({ label: `${parts[1]}/${parts[2]}`, value: sumDays(subset, metric) })
-  }
-  return buckets
-}
-
-function Heatmap({ snapshot, metric }: { snapshot: UsageSnapshotV1; metric: string }) {
-  const todayKey = usageTodayDayKey(snapshot)
-  const columns = useMemo(() => heatmapWeekDates(todayKey, 26), [todayKey])
-  const byDate = useMemo(() => new Map(snapshot.days.map((day) => [day.date, metricValueOf(day, metric)])), [snapshot.days, metric])
-  const scale = useMemo(() => heatmapScaleOf([...byDate.values()]), [byDate])
-  const max = Math.max(0, ...byDate.values())
-  return (
-    <div className="sm-heat">
-      <div className="sm-heat-body">
-        {columns.map((week, weekIndex) => (
-          <div className="sm-heat-week" key={`${week[0]}-${weekIndex}`}>
-            {week.map((date) => {
-              const value = byDate.get(date) ?? 0
-              const future = date > todayKey
-              const level = future ? 0 : scale.bucketOf(value)
-              const label = future
-                ? tpl`${date} · not reached`
-                : `${formatDayHuman(date)} · ${metric === "messages" ? tpl`${formatCount(value)} items` : metric === "sessions" ? tpl`${formatCount(value)} times` : formatTokenCount(value)}`
-              return (
-                <span
-                  key={date}
-                  className="sm-heat-cell"
-                  data-level={value > 0 ? level : 0}
-                  data-empty={value <= 0 && !future ? "" : undefined}
-                  data-future={future ? "" : undefined}
-                  data-today={date === todayKey ? "" : undefined}
-                  data-hot={value > 0 && value >= max ? "" : undefined}
-                  title={label}
-                  aria-label={label}
-                />
-              )
-            })}
-          </div>
-        ))}
-      </div>
-    </div>
-  )
-}
-
-function WeeklyBars({ days, todayKey, metric }: { days: readonly UsageDay[]; todayKey: string; metric: string }) {
-  const buckets = weeklyBuckets(days, todayKey, metric)
-  const max = Math.max(0, ...buckets.map((bucket) => bucket.value))
+function WeeklyBars({ days, todayKey, metric }: { days: readonly UsageDay[]; todayKey: string; metric: UsageMetric }) {
+  const buckets = weeklyUsage(days, todayKey, metric, 8)
+  const max = Math.max(0, ...buckets.map(bucket => bucket.value))
   return (
     <div className="sm-week-bars">
-      {buckets.map((bucket) => (
-        <div className="sm-week-row" key={bucket.label}>
-          <span className="sm-week-label">{bucket.label}</span>
+      <span className="sm-week-caption">{t("Weeks start on Monday")}</span>
+      {buckets.map(bucket => (
+        <div className="sm-week-row" key={bucket.start} data-usage-week={bucket.start}>
+          <span className="sm-week-label">{dateLabel(bucket.start)}–{dateLabel(bucket.end)}</span>
           <span className="sm-week-track">
-            <span className="sm-week-fill" style={{ width: `${max > 0 ? Math.max(2, (bucket.value / max) * 100) : 0}%` }} />
+            <span className="sm-week-fill" style={{ width: bucket.value ? `${Math.max(2, bucket.value / max * 100)}%` : 0 }} />
           </span>
-          <span className="sm-week-value">{metric === "tokens" ? formatTokenCount(bucket.value) : formatCount(bucket.value)}</span>
+          <span className="sm-week-value">
+            {!bucket.recorded ? t("No data") : metric === "tokens" ? formatTokenCount(bucket.value) : formatCount(bucket.value)}
+          </span>
         </div>
       ))}
     </div>
@@ -157,9 +83,9 @@ function WeeklyBars({ days, todayKey, metric }: { days: readonly UsageDay[]; tod
 }
 
 /** 14-day smooth area sparkline (zero axes/gridlines, clay dot marking today). */
-function UsageSparkline({ days, todayKey, metric }: { days: readonly UsageDay[]; todayKey: string; metric: string }) {
+function TokenSparkline({ days, todayKey }: { days: readonly UsageDay[]; todayKey: string }) {
   const series = useMemo(() => {
-    const byDate = new Map(days.map((d) => [d.date, metricValueOf(d, metric)]))
+    const byDate = new Map(days.map(day => [day.date, day.tokens.total]))
     const pts: number[] = []
     for (let i = 13; i >= 0; i -= 1) {
       pts.push(byDate.get(addDaysToDayKey(todayKey, -i)) ?? 0)
@@ -176,7 +102,7 @@ function UsageSparkline({ days, todayKey, metric }: { days: readonly UsageDay[];
     const area = `${line} L${w},${h} L0,${h} Z`
     const last = coords[coords.length - 1] ?? { x: w, y: h - 3 }
     return { line, area, last, hasAny: pts.some((v) => v > 0) }
-  }, [days, todayKey, metric])
+  }, [days, todayKey])
   if (!series.hasAny) return null
   return (
     <svg className="sm-stat-sparkline" viewBox="0 0 112 36" aria-hidden="true">
@@ -190,37 +116,28 @@ function UsageSparkline({ days, todayKey, metric }: { days: readonly UsageDay[];
 export function UsagePage() {
   const { p, prefs, act } = useSettings()
   const relay = p.relay
-  const usage = useUsageActivity(relay, { deviceId: relay.selectedDeviceId ?? relay.selectedDevice?.id ?? undefined })
+  const deviceId = relay.selectedDeviceId ?? relay.selectedDevice?.id
+  const usage = useUsageActivity(relay, { deviceId })
+  const status = usageStatus(usage, deviceId, settingsDeviceOfflineOf(relay))
   const snapshot = usage.snapshot
   const metric = prefs.usageMetric
   const range = prefs.usageRange
-  const [retrying, setRetrying] = useState(false)
-  const todayKey = snapshot ? usageTodayDayKey(snapshot) : usageTodayDayKey(null)
+  const { todayKey, previous } = useMemo(() => {
+    const anchor = usageTodayDayKey(snapshot)
+    return { todayKey: anchor, previous: previousUsage(snapshot?.days ?? [], anchor) }
+  }, [snapshot])
   const quotaSummary = monthlyQuotaSummaryOf(snapshot, todayKey, prefs.monthlyTokenBudget)
   const totals = snapshot?.summary.totals
   const activeDays = totals?.activeDays ?? 0
   const activeRatio = Math.min(100, Math.round((activeDays / 30) * 100))
-  const previous = snapshot ? previousWindow(snapshot.days, todayKey) : []
-  const tokenDelta = snapshot ? usageDeltaOf(totals?.tokens ?? 0, previous.reduce((sum, day) => sum + day.tokens.total, 0)) : null
-  const messageDelta = snapshot ? usageDeltaOf(totals?.messagesUser ?? 0, previous.reduce((sum, day) => sum + day.messages.user, 0)) : null
+  const tokenDelta = usageDeltaOf(totals?.tokens ?? 0, previous.tokens)
+  const messageDelta = usageDeltaOf(totals?.messagesUser ?? 0, previous.messages)
   const models = snapshot?.summary.models ?? []
   const modelTotal = models.reduce((sum, row) => sum + row.tokens, 0)
   const topModels = models.slice(0, 3)
   const otherTokens = models.slice(3).reduce((sum, row) => sum + row.tokens, 0)
-  const cumulative = snapshot ? sumDays(snapshot.days, metric) : 0
-  const reason = usage.reason ? REASON_COPY[usage.reason] : null
-  // When device is offline or showing relay cache, mark cached state and lock segments so stale data isn't mistaken for live.
-  const deviceOffline = settingsDeviceOfflineOf(relay)
-  const offlineCache = deviceOffline || usage.stale || usage.reason === "device_offline"
-  const offlineText = deviceOffline
-    ? t("Device offline; showing the last cached data (may not be up to date). Metrics / view options are locked and will update automatically when the connection is restored.")
-    : t("Data may not be up to date (relay cache); metrics / view options are locked and will update automatically when the device reconnects.")
-
-  const retry = () => {
-    setRetrying(true)
-    usage.refresh()
-    window.setTimeout(() => setRetrying(false), 600)
-  }
+  const cumulative = useMemo(() => range === "cumulative" && snapshot ? sumDays(snapshot.days, metric) : 0,
+    [range, snapshot, metric])
 
   return (
     <MobilePageBody page="usage">
@@ -229,50 +146,52 @@ export function UsagePage() {
           label={t("Metric")}
           value={metric}
           options={METRIC_OPTIONS}
-          disabled={offlineCache}
           onChange={(value) => act.setPref("usageMetric", value)}
         />
         <MobileSegmented
           label={t("View")}
           value={range}
           options={RANGE_OPTIONS}
-          disabled={offlineCache}
           onChange={(value) => act.setPref("usageRange", value)}
         />
       </MobileCard>
-      {offlineCache ? <MobileNote>{offlineText}</MobileNote> : null}
+      {status.warning ? <MobileNote>{status.warning}</MobileNote> : null}
 
-      {snapshot ? (
+      {snapshot?.days.length ? (
         <>
+          <MobileCard>
+            <MobileActionRow title={status.refreshLabel} description={status.coverage}
+              disabled={!status.canRefresh} onClick={usage.refresh} />
+          </MobileCard>
           <div className="sm-stats sm-stats--bento">
             <div className="sm-stat sm-stat--hero">
               <div className="sm-stat-head">
                 <span className="sm-stat-label">{t("Total tokens")}</span>
-                {tokenDelta?.show ? (
+                {tokenDelta.show ? (
                   <span className={`sm-delta sm-delta--${tokenDelta.dir}`}>{tokenDelta.text}</span>
                 ) : null}
               </div>
               <div className="sm-stat-hero-body">
                 <div>
                   <div className="sm-stat-number">{formatTokenCount(totals?.tokens ?? 0)}</div>
-                  <div className="sm-stat-aside">{t("Compared with the previous 30 days")}</div>
+                  <div className="sm-stat-aside">{tokenDelta.show ? t("Compared with the previous 30 days") : tokenDelta.text}</div>
                 </div>
-                <UsageSparkline days={snapshot.days} todayKey={todayKey} metric={metric} />
+                <TokenSparkline days={snapshot.days} todayKey={todayKey} />
               </div>
             </div>
             <MobileStatCard
               label={t("Messages sent")}
               value={formatCount(totals?.messagesUser ?? 0)}
-              unit={t("items")}
-              delta={messageDelta?.show ? { text: messageDelta.text, dir: messageDelta.dir } : undefined}
-              aside={t("Compared with the previous 30 days")}
+              unit={usageMessageUnit(totals?.messagesUser ?? 0)}
+              delta={messageDelta.show ? { text: messageDelta.text, dir: messageDelta.dir } : undefined}
+              aside={messageDelta.show ? t("Compared with the previous 30 days") : messageDelta.text}
             />
             <MobileStatCard label={t("Active days")} value={activeDays} unit={t("/ 30 days")} aside={tpl`${activeRatio}%`} />
             <MobileStatCard
               label={t("Longest streak")}
               value={snapshot.summary.streaks.longest}
-              unit={t("days")}
-              aside={tpl`${snapshot.summary.streaks.current}-day streak`}
+              unit={usageDayUnit(snapshot.summary.streaks.longest)}
+              aside={currentStreakText(snapshot.summary.streaks.current)}
             />
           </div>
 
@@ -323,6 +242,7 @@ export function UsagePage() {
                   }))}
                   onChange={(value) => act.setPref("monthlyTokenBudget", Number(value))}
                 />
+                {quotaSummary.topProviders.length > 0 ? <div className="sm-models-title">{t("Provider share · last 30 days")}</div> : null}
                 {quotaSummary.topProviders.map((row) => (
                   <div className="sm-model-row" key={row.provider}>
                     <span className="sm-model-name">{row.provider}</span>
@@ -339,7 +259,7 @@ export function UsagePage() {
           <MobileGroup label={ACTIVITY_LABEL[metric] ?? t("Token activity")} stacked>
             <MobileCard>
               {range === "daily" ? (
-                <Heatmap snapshot={snapshot} metric={metric} />
+                <UsageHeatmap snapshot={snapshot} metric={metric} weeks={MOBILE_SETTINGS_METRICS.heatmapWeeks} key={deviceId} />
               ) : range === "weekly" ? (
                 <WeeklyBars days={snapshot.days} todayKey={todayKey} metric={metric} />
               ) : (
@@ -349,7 +269,7 @@ export function UsagePage() {
                     {metric === "tokens" ? formatTokenCount(cumulative) : formatCount(cumulative)}
                   </div>
                   <div className="sm-cumulative-aside">
-                    {snapshot.range.firstDay ?? snapshot.days[0]?.date ?? "—"}{t(" to ")}{snapshot.range.lastDay ?? todayKey}
+                    {snapshot.range.firstDay ?? snapshot.days[0]?.date ?? "—"}{t(" to ")}{todayKey}
                   </div>
                 </div>
               )}
@@ -457,17 +377,16 @@ export function UsagePage() {
         <MobileGroup stacked>
           <MobileCard>
             <MobileEmpty
-              title={usage.loading ? t("Reading usage activity…") : reason?.title ?? t("Reading usage activity…")}
-              body={usage.loading ? t("Aggregating from pi session records on the device. Please wait.") : reason?.body ?? t("Aggregated from pi session records on the device.")}
+              title={usage.loading ? t("Reading usage activity…") : status.unavailable.title}
+              body={usage.loading ? t("Aggregating from pi session records on the device. Please wait.") : status.unavailable.body}
             />
-            {!usage.loading ? (
-              <MobileActionRow title={retrying ? t("Retrying…") : t("Read again")} onClick={retry} />
-            ) : null}
+            {status.coverage && <MobileNote>{status.coverage}</MobileNote>}
+            {status.canRefresh ? <MobileActionRow title={t("Read again")} onClick={usage.refresh} /> : null}
           </MobileCard>
         </MobileGroup>
       )}
 
-      {usage.error && !usage.loading ? <MobileNote>{t("Reading tips:")}{usage.error}</MobileNote> : null}
+      {status.detail && !usage.loading ? <MobileNote>{t("Reading tips:")}{status.detail}</MobileNote> : null}
     </MobilePageBody>
   )
 }

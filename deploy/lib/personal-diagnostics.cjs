@@ -3,27 +3,40 @@
 // text, process output, configuration values, paths, names or log lines.
 const fs = require("node:fs");
 const path = require("node:path");
-const { usableToken } = require("../../relay/config.js");
-const { privateAddress, validateAccess, viewerAddress } = require("../../relay/access.js");
+const { usableToken, normalizeAccount } = require("../../relay/config.js");
+const { privateAddress, validateAccess, viewerAddress, usesPinnedViewer } = require("../../relay/access.js");
 const { inspectRelay } = require("../../relay/readiness.js");
-const { autoProfilePath, resolveAttachFile, inspectAttachWindow, resolvePiBinary, parseEnv } = require("./attach-env.cjs");
-const { extensionMatches } = require("./sync-profile.cjs");
+const { autoProfilePath, piDirectory, resolveAttachFile, inspectAttachWindow, resolvePiBinary, parseEnv } = require("./attach-env.cjs");
+const { extensionStatus } = require("./sync-profile.cjs");
 const { lockedWebSocket, inspectRuntime, runtimeReady, verifyEntryPoints } = require("./personal-runtime.cjs");
 const { inspectWeb } = require("./personal-web.cjs");
-const { regular, readObject, readPair, validateProfile, validateEnvironment, autoAttachEnabled } = require("./personal-config.cjs");
+const { regular, readObject, readPair, decodeText, EncodingError, PathError, validateProfile, validateEnvironment, autoAttachEnabled, effectiveNetwork, pairingIssue } = require("./personal-config.cjs");
 const { liveOwner, pauseHint, paused } = require("./window-control.cjs");
 
 const REPAIR = "Run npm run personal, restart Pi and check again.";
 const PROFILE = "Check PI_CODING_AGENT_DIR and pi-remote.json. Use --relocate only if you moved the whole installation.";
 const PRESERVE = "Restore .env and relay/config.json from the same installation. Keep the original credentials and data.";
 
+/** @import {Document, LocalOptions, RelayConfig, Pair} from "./personal-config.cjs" */
+/**
+ * @typedef {"ok" | "info" | "warn" | "fail" | "skip"} Status
+ * @typedef {{id: string, status: Status, code: string, message: string, action?: string}} Finding
+ * @typedef {(id: string, status: Status, code: string, message: string, action?: string) => void} Add
+ */
+
+/** @param {unknown} value */
 function version(value) {
   return /^\d{1,5}\.\d{1,5}\.\d{1,5}(?=$|[+-])/.exec(String(value || ""))?.[0] || "";
 }
 
+/**
+ * @param {Add} add @param {string} root @param {string | undefined} agent
+ * @param {((env: NodeJS.ProcessEnv) => string) | undefined} inspectPi @param {NodeJS.ProcessEnv} env
+ */
 function checkFiles(add, root, agent, inspectPi, env) {
   const sources = ["extension/pi-remote-sync.ts", "deploy/attach.cjs", "relay/server.js", "deploy/setup.cjs",
     "deploy/lib/personal-move.cjs", "deploy/lib/personal-network.cjs", "deploy/lib/local-config.cjs", "deploy/lib/diagnostic-text.cjs",
+    "deploy/lib/storage-diagnostics.cjs", "relay/storageStatus.js",
     "deploy/lib/attach-paths.cjs", "deploy/lib/component-update.cjs", "deploy/lib/launch-values.sh",
     "deploy/lib/session-folders.cjs", "deploy/lib/managed-pi.cjs", "deploy/lib/config-io.cjs", "deploy/lib/config-bridge.cjs", "deploy/lib/personal-folders.cjs"];
   let sourceReady = false;
@@ -38,15 +51,16 @@ function checkFiles(add, root, agent, inspectPi, env) {
 
   try {
     const file = path.join(root, ".env");
-    const vars = regular(file, ".env") ? parseEnv(fs.readFileSync(file, "utf8")) : {};
+    const vars = regular(file, ".env") ? parseEnv(decodeText(fs.readFileSync(file), ".env")) : {};
     const piEnv = { ...env, PI_REMOTE_PI_BIN: resolvePiBinary(file, env, vars) };
-    const result = inspectPi ? { version: inspectPi(piEnv) } : inspectRuntime(piEnv);
+    const result = inspectPi ? { version: inspectPi(piEnv), warning: null } : inspectRuntime(piEnv);
     const pi = version(result.version);
     if (!pi) throw new Error();
     if (result.warning) add("pi", "warn", "node_version", result.warning, "Use a Node.js version supported by Pi and rerun the check.");
     else add("pi", "ok", "available", "Pi " + pi + " supports extensions and RPC.");
-  } catch {
-    add("pi", "fail", "unavailable", "Pi is missing or incompatible.",
+  } catch (error) {
+    if (error instanceof EncodingError) add("pi", "skip", "configuration", "Check the encoding of .env before resolving the Pi executable.");
+    else add("pi", "fail", "unavailable", "Pi is missing or incompatible.",
       "Check PI_REMOTE_PI_BIN and PATH. Run pi --version. Install with npm install -g @earendil-works/pi-coding-agent if needed.");
   }
 
@@ -69,22 +83,55 @@ function checkFiles(add, root, agent, inspectPi, env) {
     const web = inspectWeb(root);
     if (web.ready) add("web", "ok", "verified", "Web files and their recovery copy are intact.");
     else if (web.state.pending) add("web", "fail", "interrupted", "A web update was interrupted.", REPAIR);
+    else if (web.bundled) add("web", "fail", "uninstalled", "The bundled web app is verified and ready to install.", REPAIR);
+    else if (web.reusePrevious) add("web", "fail", "uninstalled", "A verified web build matching this checkout is ready to restore.", REPAIR);
     else if (web.changed) add("web", "fail", "build", "The web app needs a build.", REPAIR);
     else add("web", "fail", "damaged", "The web app or its recovery copy is damaged.", REPAIR);
   } catch {
     add("web", "fail", "unreadable", "Could not verify the web release.", "Check the UI sources and .personal-web. Keep the release history while repairing.");
   }
 
+  if (!agent) return add("extension", "skip", "profile", "Requires a valid Pi profile directory.");
   try {
     const source = path.join(root, sources[0]);
     const target = path.join(agent, "extensions", "pi-remote-sync.ts");
-    if (fs.existsSync(source) && extensionMatches(source, target)) add("extension", "ok", "current", "Pi has the matching extension.");
+    const state = fs.existsSync(source) && extensionStatus(source, target);
+    if (state && "problem" in state && state.problem) add("extension", "fail", "conflict", "Pi's installed extension has local edits or unrecognized files. They were kept.",
+      "Review the installed extension. To back it up and replace it, stop Pi and run npm run personal -- --replace-extension.");
+    else if (state && state.current) add("extension", "ok", "current", "Pi has the matching extension.");
     else add("extension", "fail", "outdated", "The installed Pi extension is missing or out of date.", REPAIR);
   } catch {
     add("extension", "fail", "conflict", "The extension cannot be verified.", "Check permissions and any link to another installation in Pi's extensions directory.");
   }
 }
 
+/** @param {Add} add @param {Document} settings @param {NodeJS.ProcessEnv} env */
+function checkHistoryFolder(add, settings, env) {
+  const override = String(env.PI_CODING_AGENT_SESSION_DIR || "").trim();
+  const value = override || settings.sessionDir;
+  if (value == null) return;
+  const field = override ? "PI_CODING_AGENT_SESSION_DIR" : "sessionDir in Pi settings.json";
+  let folder;
+  try {
+    if (typeof value !== "string") throw new Error();
+    const raw = value.trim();
+    // Project-relative settings are resolved in each workspace. Checking
+    // them under the installer directory would report unrelated files.
+    if (!raw || (!override && !path.isAbsolute(raw) && !/^~(?:[\\/]|$)|^file:\/\//i.test(raw))) return;
+    folder = piDirectory(raw);
+  } catch {
+    add("history_folder", "fail", "invalid", "The selected Pi history folder is invalid.",
+      "Check " + field + ". Use a directory path and keep existing conversations.");
+    return;
+  }
+  // Pi may create the folder only when the first session is saved.
+  if (!require("./personal-folders.cjs").usableDirectory(folder, true)) {
+    add("history_folder", "warn", "unavailable", "Pi cannot open the selected history folder.",
+      "Check " + field + " and directory permissions. Restore access before moving any conversations.");
+  }
+}
+
+/** @param {Add} add @param {string} root @param {string} profileFile @param {NodeJS.ProcessEnv} env */
 function checkProfile(add, root, profileFile, env) {
   const agent = path.dirname(profileFile);
   const journals = [path.join(root, ".pi-remote-setup.pending"), path.join(root, ".pi-remote-move.pending"),
@@ -101,23 +148,32 @@ function checkProfile(add, root, profileFile, env) {
       validateProfile(profile, root, true);
       add("profile", "ok", "matched", "Pi points to this checkout.");
     }
-  } catch {
+  } catch (error) {
     profile = null;
-    add("profile", "fail", "mismatch", "The Pi profile is unreadable, has moved or belongs to a different checkout.", PROFILE);
+    if (error instanceof EncodingError) {
+      add("profile", "fail", "encoding", "Pi profile data is not valid UTF-8.", "Keep the original pi-remote.json. Check its encoding before setup.");
+    } else add("profile", "fail", "mismatch", "The Pi profile is unreadable, has moved or belongs to a different checkout.", PROFILE);
   }
 
   try {
-    const settings = readObject(path.join(agent, "settings.json"), "settings");
-    if (settings && ["defaultProvider", "defaultModel"].some(key => settings[key] != null && typeof settings[key] !== "string")) throw new Error();
+    // Match the computer's interpretation of an empty file, UTF-8 and
+    // the profile size limit. Never load a large file just to diagnose it.
+    const { data: settings } = require("./config-bridge.cjs").attachReadJsonObjectFile(path.join(agent, "settings.json"), "settings.json");
+    checkHistoryFolder(add, settings, env);
+    if (["defaultProvider", "defaultModel"].some(key => settings[key] != null && typeof settings[key] !== "string")) throw new Error();
     if (settings?.defaultProvider?.trim() && settings?.defaultModel?.trim()) {
       add("settings", "ok", "configured", "Pi has a default model. No provider requests were made.");
     } else add("settings", "info", "choose_model", "No saved default model was found.", "Choose a model in Pi and confirm a short reply before using the browser.");
   } catch {
-    add("settings", "fail", "invalid", "Pi settings.json cannot be read or has invalid model fields.", "Check settings.json syntax and permissions. Keep your model configuration.");
+    add("settings", "fail", "invalid", "Pi settings.json cannot be read or has invalid model fields.", "Check settings.json syntax, UTF-8 encoding, the 1 MiB size limit and file permissions. Keep your model configuration.");
   }
   return profile;
 }
 
+/**
+ * @param {Add} add @param {string} root @param {string} profileFile @param {NodeJS.ProcessEnv} env
+ * @param {typeof import("node:os").networkInterfaces} [getInterfaces]
+ */
 function configuration(add, root, profileFile, env, getInterfaces) {
   const files = [path.join(root, "relay/config.json"), path.join(root, ".env")];
   let pair;
@@ -126,8 +182,14 @@ function configuration(add, root, profileFile, env, getInterfaces) {
     if (!pair) add("configuration", "fail", "missing", "No personal installation found.", REPAIR);
     else if (!pair.vars.PI_REMOTE_DEVICE_ID) add("configuration", "fail", "device_id", "The device ID is missing.", REPAIR);
     else add("configuration", "ok", "matched", "The relay and device use matching local settings.");
-  } catch {
-    add("configuration", "fail", "mismatch", "The local configuration is incomplete, unreadable or inconsistent.", PRESERVE);
+  } catch (error) {
+    if (error instanceof EncodingError) {
+      add("configuration", "fail", "encoding", "A local configuration file is not valid UTF-8.",
+        "Keep the original .env and relay/config.json. Check their encoding before setup.");
+    } else if (error instanceof PathError) {
+      add("configuration", "fail", "path", "Invalid directory setting in relay/config.json (" + error.key + ").",
+        "Check the configured path. Keep existing data in place and use the original directory.");
+    } else add("configuration", "fail", "mismatch", "The local configuration is incomplete, unreadable or inconsistent.", PRESERVE);
   }
   if (!pair) {
     for (const name of ["credentials", "permissions", "environment", "access"]) {
@@ -136,7 +198,7 @@ function configuration(add, root, profileFile, env, getInterfaces) {
     return null;
   }
 
-  const { config } = pair;
+  let { config } = pair;
   const admin = usableToken(config.adminToken);
   if (config.localToken.trim() === config.viewerToken.trim() || (admin && [config.localToken.trim(), config.viewerToken.trim()].includes(admin))) {
     add("credentials", "warn", "reused", "More than one role uses the same token.",
@@ -161,17 +223,25 @@ function configuration(add, root, profileFile, env, getInterfaces) {
     add("environment", "ok", "matched", "No conflicting Pi or relay override was found.");
   } catch (error) {
     // Only known variable identifiers may cross into a report, never a value.
-    const key = /^((?:PI_REMOTE|PI_CODING_AGENT)_[A-Z_]{1,40}|pi-remote\.env) overrides this installation\./.exec(error.message)?.[1];
+    const key = /^((?:PI_REMOTE|PI_CODING_AGENT)_[A-Z_]{1,40}|pi-remote\.env) overrides this installation\./.exec(error instanceof Error ? error.message : "")?.[1];
     add("environment", "fail", "override", key ? "An override conflicts with this installation (" + key + ")." : "Pi and the relay do not resolve to the same profile.",
       "Check the current shell, Pi profile and .env. Use separate PI_CODING_AGENT_DIR values for different installations.");
   }
 
   try {
+    config = effectiveNetwork(config, env, getInterfaces);
     validateAccess(config);
-    if (!config.personalAccess || config.publicUrl) {
+    pair.config = config;
+    const issue = pairingIssue(root, config, pair.vars, env);
+    if (issue) add("pairing", "fail", "required", "The relay requires a paired device. The local profile is not ready.", issue);
+    else if (config.allowLegacyLocal === false) add("pairing", "ok", "configured", "Device credentials are configured. Live authentication was not tested.");
+    if (config.lanPolicy === "private-subnet" && config.viewerHost === "127.0.0.1") {
+      add("access", "warn", "loopback_override", "The viewer listens only on this computer despite private-subnet mode.",
+        "Keep this setting for local use, or run npm run personal -- --lan on a trusted network.");
+    } else if (!config.personalAccess || config.publicUrl || config.viewerHost !== "127.0.0.1" || config.localHost !== "127.0.0.1") {
       add("access", "warn", "custom", "An existing custom network configuration may allow access from other computers.",
         "For local access only, stop any external proxy and run npm run personal -- --local-only.");
-    } else if (privateAddress(config.personalAccess)) {
+    } else if (usesPinnedViewer(config) && privateAddress(config.personalAccess)) {
       if (!viewerAddress(config, getInterfaces)) add("access", "warn", "missing_lan", "The selected LAN address is unavailable.",
         "Local access is still possible. Stop the relay and choose the address again on trusted Wi-Fi with npm run personal -- --lan.");
       else add("access", "info", "lan", "Viewer access is enabled on a private LAN over HTTP. The device channel stays local.");
@@ -182,6 +252,10 @@ function configuration(add, root, profileFile, env, getInterfaces) {
   return pair;
 }
 
+/**
+ * @param {Add} add @param {string} root @param {Document | null} profile
+ * @param {Pair | null} pair @param {NodeJS.ProcessEnv} env
+ */
 function windowState(add, root, profile, pair, env) {
   if (!pair?.vars.PI_REMOTE_DEVICE_ID || !profile) {
     add("window", "skip", "profile", "Requires matching profile and device settings.");
@@ -212,22 +286,91 @@ function windowState(add, root, profile, pair, env) {
   }
 }
 
+/** @param {string} root @param {RelayConfig} config */
+function accountDirectory(root, config) {
+  const { safeKey } = require("../../relay/index.js");
+  return path.resolve(root, config.accountsDir || "data/accounts", safeKey(normalizeAccount(config.accountId)));
+}
+
+// Only inspect the selected account while both listeners are idle. A
+// running relay owns its cleanup queue and reports live storage status.
+/** @param {Add} add @param {string} root @param {RelayConfig} config */
+function checkOfflineCleanup(add, root, config) {
+  try {
+    const directory = accountDirectory(root, config);
+    const file = path.join(directory, "pending-removals.json");
+    if (!fs.lstatSync(file, { throwIfNoEntry: false })) return;
+    const { inspectCleanupJournal } = require("../../relay/sessionCleanup.js");
+    const count = inspectCleanupJournal(file, path.basename(directory));
+    if (count) {
+      add("cleanup", "warn", "cleanup_pending",
+        "Relay cleanup is pending for " + count + (count === 1 ? " session." : " sessions."),
+        "Check disk space and write access. Start the relay to resume cleanup. Do not delete the original sessions again.");
+    }
+  } catch {
+    add("cleanup", "fail", "cleanup_unreadable", "Cannot verify pending relay cleanup.",
+      "Keep pending-removals.json and the original account files. Check file access and your last verified backup before restarting.");
+  }
+}
+
+/** @param {Add} add @param {string} root @param {RelayConfig} config */
+function checkRegistrations(add, root, config) {
+  // Never run migrations or reveal an account, ID, path or error detail
+  // in a shareable report. These files can be absent on a fresh install.
+  const recover = "Keep a private copy of the data folder. Check access and free space. Restore complete registration records from a verified backup before pairing again.";
+  let failed = false;
+  try {
+    const { inspectCredentials } = require("../../relay/credentialFiles.js");
+    const dir = accountDirectory(root, config);
+    for (const [kind, name, label] of [
+      ["account", "../index.jsonl", "Account registrations"],
+      ["device", "devices.jsonl", "Computer registrations"],
+      ["viewer", "viewers.jsonl", "Viewer registrations"],
+      ["token", "device-tokens.jsonl", "Device credentials"],
+    ]) {
+      const result = inspectCredentials(path.join(dir, name), kind);
+      if (result === "verified" || result === "absent") continue;
+      if (result === "interrupted") {
+        add(kind + "_records", "warn", "registration_interrupted",
+          label + " end with an interrupted activity record.",
+          "Keep a private backup. The next successful update will save the unfinished line separately.");
+        continue;
+      }
+      failed = true;
+      add(kind + "_records", "fail", "registration_" + result, label + " could not be verified.", recover);
+    }
+  } catch {
+    failed = true;
+    add("registration_files", "fail", "registration_check_unavailable",
+      "Registration records could not be checked.", "Check that the relay support files are installed.");
+  }
+  return failed;
+}
+
+/**
+ * @param {Add} add @param {string} root @param {Pair | null} pair
+ * @param {ReturnType<typeof windowState>} window @param {typeof inspectRelay} inspect
+ */
 async function checkPorts(add, root, pair, window, inspect) {
   if (!pair) {
     add("ports", "skip", "configuration", "No network check was made without valid local settings.");
     return;
   }
   try {
+    const registrationFailure = checkRegistrations(add, root, pair.config);
     const result = await inspect(pair.config, { root });
     if (result.state === "offline") {
       if (window?.running) add("ports", "fail", "unreachable", "The window is open but both ports are idle.", "Check --status after startup and review the local relay service.");
-      else add("ports", "info", "stopped", "Stopped. Both local ports are idle.");
+      else {
+        add("ports", "info", "stopped", "Stopped. Both local ports are idle.");
+        checkOfflineCleanup(add, root, pair.config);
+      }
     } else if (result.state !== "ready") {
       add("ports", "fail", "conflict", "The two ports do not belong to one verified relay for this installation.",
         "Check npm run personal -- --status. Stop only your own service or select two free ports with --ports.");
     } else if (!result.webReady) {
       add("ports", "fail", "no_page", "The verified relay cannot serve the browser or its entry script.", REPAIR);
-    } else if (privateAddress(pair.config.personalAccess) && !result.lanReady) {
+    } else if (usesPinnedViewer(pair.config) && privateAddress(pair.config.personalAccess) && !result.lanReady) {
       add("ports", "warn", "no_lan", "The local relay is available but the extra LAN listener is not.",
         "Check --status, stop the relay and select the trusted address again.");
     } else add("ports", "ok", "ready", "Both local listeners and the web entry point were verified.");
@@ -239,9 +382,10 @@ async function checkPorts(add, root, pair, window, inspect) {
       add("history", "warn", "viewer_limit", "A reply or session exceeded the viewer connection limit in the past five minutes.",
         "Read the full session in Pi. If you reduced viewerMaxBufferBytes, check its value in relay/config.json.");
     }
-    if (result.state === "ready" && result.metadataPending) {
-      add("storage", "warn", "metadata_pending", "Some relay settings or delivery records are waiting for storage.",
-        "Keep Pi open. Check free space and access to the relay data folder, then run this check again before restarting.");
+    if (result.state === "ready") {
+      for (const finding of require("./storage-diagnostics.cjs").storageFindings(result, registrationFailure)) {
+        add(finding.id, finding.status, finding.code, finding.message, finding.action);
+      }
     }
     if (result.state === "ready" && result.cachePressure === true) {
       add("memory", "warn", "transcript_cache", "Recent messages exceed the relay cache target.",
@@ -252,15 +396,38 @@ async function checkPorts(add, root, pair, window, inspect) {
   }
 }
 
+/**
+ * @param {{
+ *   root: string, env: NodeJS.ProcessEnv, nodeReady: boolean,
+ *   inspectPi?: (env: NodeJS.ProcessEnv) => string,
+ *   inspect?: typeof inspectRelay, getInterfaces?: typeof import("node:os").networkInterfaces,
+ *   probeTailscale?: (args: {port: number}) => {running?: boolean, funnelEnabled?: boolean, serveUrl?: string, ips?: string[]} | null,
+ *   probeFirewall?: () => {hasPublicProfile: boolean} | null
+ * }} options
+ */
 async function diagnose({ root, env, inspectPi, inspect = inspectRelay, getInterfaces, probeTailscale, probeFirewall, nodeReady }) {
+  /** @type {Finding[]} */
   const checks = [];
-  const add = (id, status, code, message, action) => checks.push({ id, status, code, message, ...(action ? { action } : {}) });
+  /** @type {Add} */
+  const add = (id, status, code, message, action) => {
+    checks.push({ id, status, code, message, ...(action ? { action } : {}) });
+  };
   add("node", nodeReady ? "ok" : "fail", nodeReady ? "supported" : "upgrade", "Node.js " + version(process.versions.node),
     nodeReady ? undefined : "Install Node.js 24 LTS, then rerun the check.");
-  const profileFile = autoProfilePath(env);
-  checkFiles(add, root, path.dirname(profileFile), inspectPi, env);
-  const profile = checkProfile(add, root, profileFile, env);
-  const pair = configuration(add, root, profileFile, env, getInterfaces);
+  let profileFile;
+  try { profileFile = autoProfilePath(env); }
+  catch {
+    add("profile", "fail", "directory", "The selected Pi profile directory is invalid.",
+      "Check PI_CODING_AGENT_DIR. Use an absolute path or a valid local file URL.");
+  }
+  checkFiles(add, root, profileFile && path.dirname(profileFile), inspectPi, env);
+  const profile = profileFile ? checkProfile(add, root, profileFile, env) : null;
+  const pair = profileFile ? configuration(add, root, profileFile, env, getInterfaces) : null;
+  if (!profileFile) {
+    for (const id of ["setup", "settings", "configuration", "credentials", "permissions", "environment", "access"]) {
+      add(id, "skip", "profile", "Requires a valid Pi profile directory.");
+    }
+  }
   if (pair) {
     const info = require("./personal-folders.cjs").describeFolders(root, pair.vars, env);
     add("folders", info.status, info.code, info.message, info.action);
@@ -283,10 +450,10 @@ async function diagnose({ root, env, inspectPi, inspect = inspectRelay, getInter
     // Optional read-only probe.
   }
   if (pair && pair.config) {
-    if (pair.config.lanPolicy === "private-subnet") {
+    if (pair.config.lanPolicy === "private-subnet" && pair.config.viewerHost !== "127.0.0.1") {
       add("lan_policy", "ok", "private_subnet", "LAN access uses private-subnet source filtering (resilient to DHCP changes).");
     }
-    if (pair.config.allowIpv6Lan === true) {
+    if (pair.config.allowIpv6Lan === true && pair.config.lanPolicy !== "off" && pair.config.viewerHost === "::") {
       add("ipv6_lan", "warn", "enabled", "Same-/64 IPv6 LAN access is enabled; verify TLS or firewall rules since ISP/campus IPv6 is globally routable.");
     }
     try {
@@ -313,6 +480,7 @@ async function diagnose({ root, env, inspectPi, inspect = inspectRelay, getInter
   return { format: "pi-remote-personal.v1", ok: failures === 0, failures, warnings, checks };
 }
 
+/** @param {Awaited<ReturnType<typeof diagnose>>} report @param {boolean} json @param {LocalOptions["write"]} write */
 function present(report, json, write) {
   if (json) return write(JSON.stringify(report, null, 2));
   write("Pi Remote personal diagnostics");
@@ -322,6 +490,7 @@ function present(report, json, write) {
     "Blocking issues " + report.failures + ". Warnings " + report.warnings + ".");
   const rows = report.checks.filter(item => item.action && (report.ok || item.status !== "info"));
   // Keep repairs behind prerequisites such as restoring paired files.
+  /** @param {Finding} row */
   const priority = row => row.action === REPAIR ? 3 : row.status === "fail" ? 0 : row.status === "warn" ? 1 : 2;
   rows.sort((a, b) => priority(a) - priority(b));
   const actions = [...new Set(rows.map(item => item.action))];

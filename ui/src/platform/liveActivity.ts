@@ -21,6 +21,7 @@
  * Pure TypeScript (no React runtime dependency) so Node unit tests can import
  * and verify state derivation directly.
  */
+import { boundedText, replaceAsciiControls } from "../lib/plainText.ts"
 import { dialogIsApproval } from "../pi/model/dialogCard.ts"
 import { isAndroidNative, isNativeApp, type StorageLike } from "../relay/relayEndpoint.ts"
 
@@ -165,27 +166,45 @@ function defaultStorage(): StorageLike | null {
   }
 }
 
-/** Enabled by default on Android native so Fluid Cloud works immediately once permission is granted. */
-export function readAndroidLiveUpdateEnabled(storage: StorageLike | null = defaultStorage()): boolean {
-  if (!storage) return true
+// The default is a status-only card. Suppress live updates when storage
+// is unavailable. A failed "off" write must still stop this WebView.
+let mutedLocally = false
+
+export function readAndroidLiveUpdateEnabled(storage?: StorageLike | null): boolean {
+  if (storage === undefined && mutedLocally) return false
+  const target = storage === undefined ? defaultStorage() : storage
+  if (!target) return false
   try {
-    const raw = storage.getItem(LIVE_UPDATE_ENABLED_KEY)
-    if (raw === null) return true
-    return raw !== "0" && raw !== "false"
-  } catch {
-    return true
-  }
+    const raw = target.getItem(LIVE_UPDATE_ENABLED_KEY)
+    return raw === null || raw === "1" || raw === "true"
+  } catch { return false }
 }
 
-export function writeAndroidLiveUpdateEnabled(enabled: boolean, storage: StorageLike | null = defaultStorage()): void {
-  if (!storage) return
+export function writeAndroidLiveUpdateEnabled(enabled: boolean, storage?: StorageLike | null): boolean {
+  const target = storage === undefined ? defaultStorage() : storage
+  const value = enabled ? "1" : "0"
+  let saved = false
   try {
-    storage.setItem(LIVE_UPDATE_ENABLED_KEY, enabled ? "1" : "0")
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new Event(LIVE_UPDATE_PREF_EVENT))
-    }
-  } catch {
-    /* ignore restricted storage */
+    target?.setItem(LIVE_UPDATE_ENABLED_KEY, value)
+    saved = target?.getItem(LIVE_UPDATE_ENABLED_KEY) === value
+  } catch { /* caller reports the unavailable preference store */ }
+  if (storage === undefined) {
+    if (!enabled || saved) mutedLocally = !saved
+    if (typeof window !== "undefined") window.dispatchEvent(new Event(LIVE_UPDATE_PREF_EVENT))
+  }
+  return saved
+}
+
+export function watchLiveUpdates(change: (enabled: boolean) => void) {
+  const sync = () => change(readAndroidLiveUpdateEnabled())
+  const changed = (event: StorageEvent) => {
+    if (event.key === LIVE_UPDATE_ENABLED_KEY || event.key === null) sync()
+  }
+  window.addEventListener(LIVE_UPDATE_PREF_EVENT, sync)
+  window.addEventListener("storage", changed)
+  return () => {
+    window.removeEventListener(LIVE_UPDATE_PREF_EVENT, sync)
+    window.removeEventListener("storage", changed)
   }
 }
 
@@ -210,35 +229,38 @@ export function sanitizeEnglishLiveText(raw: string | null | undefined, fallback
  */
 export function sanitizeCardText(raw: string | null | undefined, fallback: string, maxLen = 120): string {
   const s = typeof raw === "string" ? raw : ""
-  const cleaned = s
-    .replace(/[\u0000-\u001f\u007f]/g, " ")
+  const cleaned = replaceAsciiControls(s, " ")
     .replace(/[`*_~#>]+/g, "")
     .replace(/\s+/g, " ")
     .trim()
-  if (!cleaned) return fallback
-  if (cleaned.length <= maxLen) return cleaned
-  return `${cleaned.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`
+  return cleaned ? fitLiveText(cleaned, maxLen) : fallback
+}
+
+function fitLiveText(text: string, maxLen: number): string {
+  if (maxLen <= 0) return ""
+  if (text.length <= maxLen) return text
+  return `${boundedText(text, maxLen - 1).trimEnd()}…`
 }
 
 /**
  * Extract the most recent readable line/sentence from a live streaming thinking or text block.
  */
 export function extractLatestLiveSnippet(raw: string | null | undefined, maxLen = 96): string {
-  if (typeof raw !== "string" || !raw.trim()) return ""
-  const lines = raw
-    .split(/\r?\n/)
-    .map((line) =>
-      line
-        .replace(/^\s*[-*•\d.)]+\s*/, "")
-        .replace(/[`*_~#>]+/g, "")
-        .replace(/\s+/g, " ")
-        .trim(),
-    )
-    .filter((line) => line.length >= 2)
-  if (!lines.length) return ""
-  const last = lines[lines.length - 1]
-  if (last.length <= maxLen) return last
-  return `${last.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`
+  if (typeof raw !== "string" || maxLen <= 0) return ""
+  // This runs during streaming. Walk back only as far as the last usable
+  // line, including when the next line is still just a list marker.
+  let end = raw.length
+  while (end > 0) {
+    const start = raw.lastIndexOf("\n", end - 1) + 1
+    const line = raw.slice(start, end)
+      .replace(/^\s*[-*•\d.)]+\s*/, "")
+      .replace(/[`*_~#>]+/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+    if (line.length >= 2) return fitLiveText(line, maxLen)
+    end = start - 1
+  }
+  return ""
 }
 
 function taskLabelOf(task: LiveUpdateTaskLike): string {
@@ -841,25 +863,9 @@ interface PiLiveUpdateNative {
   getStatus(): Promise<LiveUpdateStatus>
   requestPermission(): Promise<{ granted: boolean; canPostPromoted: boolean }>
   openPromotionSettings(): Promise<{ opened: boolean }>
+  openBatterySettings?: () => Promise<{ opened: boolean }>
   requestBatteryOptimization?: () => Promise<{ opened: boolean; alreadyIgnoring?: boolean }>
-  update(opts: {
-    phase: string
-    chip?: string
-    title?: string
-    detail?: string
-    sessionTitle?: string
-    modelProvider?: string
-    modelId?: string
-    contextPercent?: number
-    activeTask?: string
-    liveActivityText?: string
-    taskLines?: string[]
-    progress?: number
-    taskCompleted?: number
-    taskTotal?: number
-    startedAt?: number
-    roomId?: string
-  }): Promise<{
+  update(opts: LiveCardContent): Promise<{
     ok: boolean
     phase?: string
     reason?: string
@@ -888,6 +894,10 @@ export interface LiveCapsuleSnapshot {
   roomId?: string
   demo?: boolean
 }
+
+// Only explicitly selected display fields cross the native bridge.
+// Identifiers and the demo marker stay in the WebView.
+type LiveCardContent = Omit<LiveCapsuleSnapshot, "roomId" | "demo" | "startedAt"> & { startedAt?: number }
 
 const IDLE_CAPSULE: LiveCapsuleSnapshot = {
   phase: "idle",
@@ -931,7 +941,11 @@ export function subscribeLiveCapsule(listener: () => void): () => void {
 }
 
 export function publishLiveCapsule(payload: LiveUpdatePayload, opts?: { demo?: boolean }): void {
-  if (!opts?.demo) clearDemoTimers()
+  displayCapsule(payload, opts?.demo)
+}
+
+function displayCapsule(payload: LiveUpdatePayload, demo?: boolean): LiveCardContent | undefined {
+  if (!demo) clearDemoTimers()
   if (payload.phase === "idle") {
     emitCapsule(IDLE_CAPSULE)
     return
@@ -943,33 +957,39 @@ export function publishLiveCapsule(payload: LiveUpdatePayload, opts?: { demo?: b
   const cleanTaskLines = payload.taskLines?.length
     ? payload.taskLines.slice(0, 3).map((line) => sanitizeCardText(line, "", 56)).filter(Boolean)
     : undefined
-  emitCapsule({
+  const content: LiveCardContent = {
     phase: payload.phase,
     chip: sanitizeEnglishLiveText(payload.chip, "Working", 12),
     title: sanitizeCardText(payload.title, "Working", 56),
-    detail: cleanTaskLines ? cleanTaskLines.join("\n") : sanitizeCardText(payload.detail, "Generating response", 140),
+    detail: cleanTaskLines?.length ? cleanTaskLines.join("\n") : sanitizeCardText(payload.detail, "Generating response", 140),
     ...(payload.sessionTitle ? { sessionTitle: sanitizeCardText(payload.sessionTitle, "", 56) } : {}),
     ...(payload.modelProvider ? { modelProvider: sanitizeEnglishLiveText(payload.modelProvider, "", 28) } : {}),
     ...(payload.modelId ? { modelId: sanitizeCardText(payload.modelId, "", 32) } : {}),
     ...(typeof payload.contextPercent === "number" ? { contextPercent: payload.contextPercent } : {}),
     ...(payload.activeTask ? { activeTask: sanitizeCardText(payload.activeTask, "", 56) } : {}),
     ...(payload.liveActivityText ? { liveActivityText: sanitizeCardText(payload.liveActivityText, "", 120) } : {}),
-    ...(cleanTaskLines ? { taskLines: cleanTaskLines } : {}),
+    ...(cleanTaskLines?.length ? { taskLines: Object.freeze(cleanTaskLines) } : {}),
     ...(typeof payload.progress === "number" ? { progress: payload.progress } : {}),
     ...(typeof payload.taskCompleted === "number" ? { taskCompleted: payload.taskCompleted } : {}),
     ...(typeof payload.taskTotal === "number" ? { taskTotal: payload.taskTotal } : {}),
+    ...(payload.startedAt ? { startedAt: payload.startedAt } : {}),
+  }
+  const snapshot = {
+    ...content,
     startedAt: payload.startedAt ?? (prevSame ? capsuleState.startedAt : Date.now()),
     roomId: payload.roomId,
-    demo: opts?.demo,
-  })
-  if (!opts?.demo && (payload.phase === "done" || payload.phase === "error")) {
-    const delay = payload.phase === "done" ? 8500 : 10000
+    demo,
+  }
+  emitCapsule(snapshot)
+  if (!demo && (content.phase === "done" || content.phase === "error")) {
+    const delay = content.phase === "done" ? 8500 : 10000
     demoTimers.push(
       setTimeout(() => {
-        if (capsuleState.phase === payload.phase) emitCapsule(IDLE_CAPSULE)
+        if (capsuleState === snapshot) emitCapsule(IDLE_CAPSULE)
       }, delay),
     )
   }
+  return content
 }
 
 export function clearLiveCapsule(): void {
@@ -1128,7 +1148,7 @@ export function startInAppLiveDemo(focusPhase?: LiveUpdatePhase): void {
 export const readNativeLiveActivityEnabled = readAndroidLiveUpdateEnabled
 export const writeNativeLiveActivityEnabled = writeAndroidLiveUpdateEnabled
 
-let cachedPlugin: PiLiveUpdateNative | null | undefined
+let pluginLoad: Promise<PiLiveUpdateNative | null> | undefined
 
 /**
  * Wrap the Capacitor Proxy in a plain non-thenable facade before returning from
@@ -1142,6 +1162,7 @@ function wrapNativePlugin(raw: PiLiveUpdateNative): PiLiveUpdateNative {
     getStatus: () => raw.getStatus(),
     requestPermission: () => raw.requestPermission(),
     openPromotionSettings: () => raw.openPromotionSettings(),
+    openBatterySettings: () => raw.openBatterySettings?.() ?? Promise.resolve({ opened: false }),
     requestBatteryOptimization: () =>
       typeof raw.requestBatteryOptimization === "function"
         ? raw.requestBatteryOptimization()
@@ -1152,18 +1173,15 @@ function wrapNativePlugin(raw: PiLiveUpdateNative): PiLiveUpdateNative {
   }
 }
 
-async function getPlugin(): Promise<PiLiveUpdateNative | null> {
-  if (!isNativeApp()) return null
-  if (cachedPlugin !== undefined) return cachedPlugin
-  try {
-    const { registerPlugin } = await import("@capacitor/core")
-    const raw = registerPlugin<PiLiveUpdateNative>("PiLiveUpdate")
-    cachedPlugin = wrapNativePlugin(raw)
-    return cachedPlugin
-  } catch {
-    cachedPlugin = null
-    return null
-  }
+function getPlugin(): Promise<PiLiveUpdateNative | null> {
+  if (!isNativeApp()) return Promise.resolve(null)
+  // Share the first registration across permission, clear and update calls.
+  return pluginLoad ??= import("@capacitor/core")
+    .then(({ registerPlugin }) => wrapNativePlugin(registerPlugin<PiLiveUpdateNative>("PiLiveUpdate")))
+    .catch(() => {
+      pluginLoad = undefined
+      return null
+    })
 }
 
 export async function androidLiveUpdateGetStatus(): Promise<LiveUpdateStatus | null> {
@@ -1176,14 +1194,14 @@ export async function androidLiveUpdateGetStatus(): Promise<LiveUpdateStatus | n
   }
 }
 
-export async function androidLiveUpdateRequestPermission(): Promise<{ granted: boolean; canPostPromoted: boolean } | null> {
-  const plugin = await getPlugin()
-  if (!plugin) return null
-  try {
-    return await plugin.requestPermission()
-  } catch {
-    return null
-  }
+type NotificationPermissionResult = Awaited<ReturnType<PiLiveUpdateNative["requestPermission"]>> | null
+let permissionPrompt: Promise<NotificationPermissionResult> | undefined
+
+export function androidLiveUpdateRequestPermission(): Promise<NotificationPermissionResult> {
+  return permissionPrompt ??= getPlugin()
+    .then(plugin => plugin ? plugin.requestPermission() : null)
+    .catch(() => null)
+    .finally(() => { permissionPrompt = undefined })
 }
 
 export async function androidLiveUpdateOpenSettings(): Promise<boolean> {
@@ -1197,73 +1215,92 @@ export async function androidLiveUpdateOpenSettings(): Promise<boolean> {
   }
 }
 
-export async function androidLiveUpdateRequestBatteryOptimization(): Promise<{ opened: boolean; alreadyIgnoring?: boolean }> {
+export async function androidLiveUpdateOpenBatterySettings(): Promise<{ opened: boolean; alreadyIgnoring?: boolean }> {
   if (!isAndroidNative()) return { opened: false }
   const plugin = await getPlugin()
-  if (!plugin || typeof plugin.requestBatteryOptimization !== "function") return { opened: false }
   try {
-    return await plugin.requestBatteryOptimization()
+    const result = await plugin?.openBatterySettings?.()
+    return { opened: result?.opened === true }
   } catch {
     return { opened: false }
   }
 }
 
-export async function androidLiveUpdatePush(payload: LiveUpdatePayload): Promise<boolean> {
-  publishLiveCapsule(payload)
+export async function androidLiveUpdateRequestBatteryOptimization(): Promise<{ opened: boolean; alreadyIgnoring?: boolean }> {
+  if (!isAndroidNative()) return { opened: false }
   const plugin = await getPlugin()
-  if (!plugin) return false
+  if (!plugin || typeof plugin.requestBatteryOptimization !== "function") return { opened: false }
   try {
-    if (payload.phase === "idle") {
-      await plugin.clear()
-      return true
-    }
-    const cleanTaskLines = payload.taskLines?.length
-      ? payload.taskLines.slice(0, 3).map((line) => sanitizeCardText(line, "", 56)).filter(Boolean)
-      : undefined
-    const res = await plugin.update({
-      phase: payload.phase,
-      chip: sanitizeEnglishLiveText(payload.chip, "Working", 12),
-      title: sanitizeCardText(payload.title, "Working", 56),
-      detail: cleanTaskLines ? cleanTaskLines.join("\n") : sanitizeCardText(payload.detail, "Generating response", 140),
-      ...(payload.sessionTitle ? { sessionTitle: sanitizeCardText(payload.sessionTitle, "", 56) } : {}),
-      ...(payload.modelProvider ? { modelProvider: sanitizeEnglishLiveText(payload.modelProvider, "", 28) } : {}),
-      ...(payload.modelId ? { modelId: sanitizeCardText(payload.modelId, "", 32) } : {}),
-      ...(typeof payload.contextPercent === "number" ? { contextPercent: payload.contextPercent } : {}),
-      ...(payload.activeTask ? { activeTask: sanitizeCardText(payload.activeTask, "", 56) } : {}),
-      ...(payload.liveActivityText ? { liveActivityText: sanitizeCardText(payload.liveActivityText, "", 120) } : {}),
-      ...(cleanTaskLines ? { taskLines: cleanTaskLines } : {}),
-      ...(typeof payload.progress === "number" ? { progress: payload.progress } : {}),
-      ...(typeof payload.taskCompleted === "number" ? { taskCompleted: payload.taskCompleted } : {}),
-      ...(typeof payload.taskTotal === "number" ? { taskTotal: payload.taskTotal } : {}),
-      ...(payload.startedAt ? { startedAt: payload.startedAt } : {}),
-      ...(payload.roomId ? { roomId: payload.roomId } : {}),
-    })
-    return Boolean(res?.ok)
+    const result = await plugin.requestBatteryOptimization()
+    return { opened: result?.opened === true, alreadyIgnoring: result?.alreadyIgnoring === true }
   } catch {
-    return false
+    return { opened: false }
   }
 }
 
-export async function androidLiveUpdateClear(): Promise<void> {
-  clearLiveCapsule()
+// Loading Capacitor can finish after sign-out, revocation or a newer
+// status. Old data must never be sent after the replacement or clear.
+let liveRevision = 0
+
+export async function androidLiveUpdatePush(payload: LiveUpdatePayload, current?: () => boolean): Promise<boolean> {
+  if (current && !current()) return false
+  const revision = ++liveRevision
+  const content = displayCapsule(payload)
   const plugin = await getPlugin()
-  if (!plugin) return
-  try {
-    await plugin.clear()
-  } catch {
-    /* ignore */
+  if (revision !== liveRevision) return false
+  if (current && !current()) {
+    await androidLiveUpdateClear()
+    return false
   }
+  if (!plugin) return false
+  let delivered = false
+  try {
+    const res = await (content ? plugin.update(content) : plugin.clear())
+    delivered = Boolean(res?.ok)
+  } catch {
+    // A rejected transport may still have submitted a notification.
+  }
+  if (revision !== liveRevision) return false
+  if (current && !current()) {
+    await androidLiveUpdateClear()
+    return false
+  }
+  return delivered
+}
+
+export async function androidLiveUpdateClear(): Promise<void> {
+  ++liveRevision
+  // Enqueue the clear before waking subscribers. A subscriber can publish
+  // its replacement immediately in response to the local idle transition.
+  const cleared = getPlugin().then(plugin => plugin?.clear()).catch(() => undefined)
+  clearLiveCapsule()
+  await cleared
 }
 
 export async function androidLiveUpdateRunDemo(
   focusPhase?: LiveUpdatePhase,
 ): Promise<{ ok: boolean; reason?: string; canPostPromoted?: boolean }> {
-  startInAppLiveDemo(focusPhase)
-  const plugin = await getPlugin()
-  if (!plugin) return { ok: false, reason: "not_native" }
-  try {
-    return await (focusPhase ? plugin.runDemo({ phase: focusPhase }) : plugin.runDemo())
-  } catch {
-    return { ok: false, reason: "plugin_error" }
+  const requestedAt = liveRevision
+  const permission = await androidLiveUpdateRequestPermission()
+  if (requestedAt !== liveRevision) return { ok: false, reason: "superseded" }
+  const android = isAndroidNative()
+  if (android && !permission?.granted) {
+    return { ok: false, reason: permission ? "notification_permission_denied" : "plugin_error" }
   }
+  const revision = ++liveRevision
+  // Android can reject both service launch paths. Keep the real task
+  // until the service accepts its replacement. iOS supports local preview.
+  if (!android) startInAppLiveDemo(focusPhase)
+  const plugin = await getPlugin()
+  if (revision !== liveRevision) return { ok: false, reason: "superseded" }
+  if (!plugin) return { ok: false, reason: "not_native" }
+  let response: Awaited<ReturnType<PiLiveUpdateNative["runDemo"]>>
+  try {
+    response = await (focusPhase ? plugin.runDemo({ phase: focusPhase }) : plugin.runDemo())
+  } catch {
+    response = { ok: false, reason: "plugin_error" }
+  }
+  if (revision !== liveRevision) return { ok: false, reason: "superseded" }
+  if (response?.ok && android) startInAppLiveDemo(focusPhase)
+  return response ?? { ok: false, reason: "plugin_error" }
 }

@@ -7,7 +7,7 @@
  * Badge options control browser-side unread indicators; per design ("in-app only; no push when tab is closed"),
  * this page does not request system notification permission or fake OS push.
  */
-import { useSettings } from "../SettingsContext"
+import { useSettings } from "../useSettings"
 import { SettingsGroup, SettingsPageTitle, SettingsRow, SettingsSwitch } from "../ui"
 import "./notifications.css"
 import { t } from "../../../i18n/index.ts"

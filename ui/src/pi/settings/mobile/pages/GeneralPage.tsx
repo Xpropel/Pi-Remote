@@ -4,7 +4,7 @@
  * Contract matches desktop GeneralPage:
  *   ○ Local items write immediately to pi_remote_pi_settings_v2 (open destination / persistent search / send key /
  *     auto-scroll / auto-archive / voice / dictation key);
- *   ● Steering / follow-up / auto-resize images: device-side pi settings written to global settings.json via settings_set;
+ *   ● Steering / follow-up / auto-resize images: device-side pi settings written to global settings.json via profile.update;
  *     requires pi restart (success notice includes reloadHint); stays read-only when unsupported/offline;
  *   ● Conversation (ask_user / dialog forwarding / approval gate): shares cShared read/write contract with desktop;
  *   ● Connection status / server URL / diagnostics / re-pair: backed by real relay (re-pair opens existing pairing flow).
@@ -18,8 +18,9 @@ import { serverDisplayName } from "@/pi/model/serverName"
 import { isNativeApp, relayDisplayHostFromUrl, relayHttpBaseFromUrl } from "@/relay/relayEndpoint"
 import { switchDisplayStateOf } from "@/pi/model/switchSync"
 import type { PiApprovalGateTier } from "@/pi/model/prefs"
-import { useSettings } from "../../SettingsContext.tsx"
+import { useSettings } from "../../useSettings.ts"
 import { SettingsShortcutCapture } from "../../ui.tsx"
+import { DICTATION_OPTIONS } from "../../types.ts"
 import type { SettingsDeliveryMode, SettingsSendKey, SettingsStartView } from "../../types.ts"
 import {
   autoResizeImagesPatch,
@@ -34,8 +35,9 @@ import { readOnlyHintOf, useSettingsDocument, useSettingsWriter } from "../../pa
 import { MobileSettingsWriteNote } from "../../pages/settingsWriteFeedback.tsx"
 import { settingsPiRestartBannerOf } from "../../pages/settingsPiRestart.ts"
 import { settingsPiUpdateRowOf } from "../../pages/settingsPiUpdate.ts"
-import { SettingsPiRestartDialog, useSettingsPiRestart } from "../../pages/useSettingsPiRestart.tsx"
-import { SettingsPiUpdateDialog, useSettingsPiUpdate } from "../../pages/useSettingsPiUpdate.tsx"
+import { SettingsPiRestartDialog, SettingsPiUpdateDialog } from "../../pages/SettingsPiDialogs.tsx"
+import { useSettingsPiRestart } from "../../pages/useSettingsPiRestart.ts"
+import { useSettingsPiUpdate } from "../../pages/useSettingsPiUpdate.ts"
 import { MobileSttSettingsRows } from "../../pages/SttSection.tsx"
 import { MobilePiRemoteRuntimeGroup } from "../../pages/PiRemoteRuntimeSection.tsx"
 import {
@@ -110,9 +112,11 @@ export function GeneralPage() {
   const conversation = useSettingsPrefs(p)
   const writeConversation = usePrefsWriter(p)
   const switchesPending = relay.switchSyncView.mode === "pending" && !!relay.roomId
+  const gateDisabled = switchesPending || !relay.roomId || !!relay.lazySession || !relay.authed || !relay.online ||
+    !relay.browserOnline || relay.adminAccess === "required"
   const identityRequired = switchDisplayStateOf(relay.switchSyncView, relay.viewerIdentity) === "identity-required"
   const settingsDoc = useSettingsDocument(relay)
-  const writer = useSettingsWriter(relay)
+  const writer = useSettingsWriter(relay, settingsDoc)
   const native = isNativeApp()
   const connected = relay.authed && relay.browserOnline
   const connectionText = connected
@@ -143,7 +147,7 @@ export function GeneralPage() {
         act.notify(text)
         return
       }
-      const httpBase = relayHttpBaseFromUrl(relay.relayUrl || "")
+      const httpBase = relayHttpBaseFromUrl(relay.transportUrl ?? relay.relayUrl ?? "")
       const probeUrl = httpBase ? `${httpBase}/healthz` : "/"
       const res = await fetch(probeUrl, { method: httpBase ? "GET" : "HEAD", cache: "no-store" })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
@@ -289,7 +293,7 @@ export function GeneralPage() {
             <MobileSwitch
               label={t("Tool execution approval gate")}
               checked={conversation.approvalGate}
-              disabled={switchesPending}
+              disabled={gateDisabled}
               onChange={(checked) => writeConversation({ approvalGate: checked })}
             />
           )}
@@ -308,7 +312,7 @@ export function GeneralPage() {
           >
             <MobileOptionList
               label={t("Which tools should the approval gate ask about?")}
-              disabled={switchesPending}
+              disabled={gateDisabled}
               value={conversation.approvalGateTier}
               options={APPROVAL_TIER_OPTIONS}
               onChange={(value) => writeConversation({ approvalGateTier: value })}
@@ -322,6 +326,12 @@ export function GeneralPage() {
           title={t("Speech-to-text")}
           checked={prefs.speechToText}
           onChange={(checked) => act.setPref("speechToText", checked)}
+        />
+        <MobileSelect
+          label={t("Dictation language")}
+          value={prefs.dictationLanguage}
+          options={DICTATION_OPTIONS}
+          onChange={value => act.setPref("dictationLanguage", value)}
         />
         {!native && (
           <MobileRow title={t("Dictation shortcut")}>
@@ -368,7 +378,7 @@ export function GeneralPage() {
         relay={relay}
         document={settingsDoc}
         platform={relay.selectedDevice?.platform ?? null}
-        notify={act.notify}
+        writer={writer}
       />
 
       <MobileGeneralRestartGroup relay={relay} notify={act.notify} onOpenDevices={() => setPage("devices")} />

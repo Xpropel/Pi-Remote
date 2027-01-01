@@ -3,7 +3,7 @@
  *
  * Design book §4 four groups: Default model / Providers / Context compaction / New session.
  * Read side uses existing read-only commands (Appendix A):
- *   get_settings         default model / default thinking level / hideThinkingBlock / modelThinkingLevels / compaction.*
+ *   profile.read         default model / default thinking level / hideThinkingBlock / modelThinkingLevels / compaction.*
  *   get_provider_auth    provider list and login state (no secrets)
  *   get_available_models models per provider + auth-available list (Model.baseUrl provides endpoint)
  *   get_state            autoCompactionEnabled
@@ -36,7 +36,7 @@ export const MODEL_THINKING_LEVEL_LABELS: Record<ModelThinkingLevel, string> = {
 export const MODEL_THINKING_LEVELS_COPY = t("Seven levels: Off / Minimal / Low / Medium / High / XHigh / Max")
 
 export function thinkingLevelLabelOf(value: unknown): string | null {
-  if (typeof value !== "string") return null
+  if (typeof value !== "string" || !Object.hasOwn(MODEL_THINKING_LEVEL_LABELS, value)) return null
   return (MODEL_THINKING_LEVEL_LABELS as Record<string, string>)[value] ?? null
 }
 
@@ -66,7 +66,7 @@ function nonNegativeNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null
 }
 
-/** get_settings returns either { settings } or a bare settings object; accept both. */
+/** profile.read returns either { settings } or a bare settings object; accept both. */
 export function settingsRecordOf(value: unknown): Record<string, unknown> {
   const outer = asRecord(value)
   if (!outer) return {}
@@ -389,22 +389,48 @@ export function providerRowsOf(
   })
 }
 
+export type ModelCycle =
+  | { kind: "all" }
+  | { kind: "rules" }
+  | { kind: "selected"; entries: readonly string[]; keys: ReadonlySet<string> }
+
+/** Pi treats an empty scope as all available models. It resolves patterns,
+ * short names and optional thinking suffixes against the installed runtime.
+ * A filtered catalog page cannot expand those rules into matching IDs. */
+export function modelCycleOf(configured: readonly string[] | null): ModelCycle {
+  if (!configured?.length) return { kind: "all" }
+  const keys = new Set<string>()
+  for (const entry of configured) {
+    const slash = entry.indexOf("/")
+    const colon = entry.lastIndexOf(":")
+    if (slash <= 0 || slash === entry.length - 1 || entry.includes("*") || entry.includes("?") || entry.includes("[") ||
+        (colon > slash && thinkingLevelLabelOf(entry.slice(colon + 1)))) {
+      return { kind: "rules" }
+    }
+    keys.add(entry.toLowerCase())
+  }
+  return { kind: "selected", entries: configured, keys }
+}
+
 export function toggledEnabledModelsOf(
   providers: readonly ProviderRow[],
   configured: readonly string[] | null,
   targetKey: string,
   nextOn: boolean,
 ): string[] {
-  const base = configured
-    ? [...configured]
-    : providers.flatMap((provider) => provider.models.filter((model) => model.enabled).map((model) => model.key))
-  const slash = targetKey.indexOf("/")
-  const modelIdOnly = slash > 0 ? targetKey.slice(slash + 1) : targetKey
-  if (nextOn) {
-    if (base.includes(targetKey)) return base
-    return [...base, targetKey]
-  }
-  return base.filter((entry) => entry !== targetKey && entry !== modelIdOnly)
+  const base = configured?.length
+    ? configured
+    : providers.flatMap(provider => provider.models.filter(model => model.enabled).map(model => model.key))
+  const key = targetKey.toLowerCase()
+  if (nextOn) return base.some(entry => entry.toLowerCase() === key) ? [...base] : [...base, targetKey]
+  const slash = key.indexOf("/")
+  // A qualified reference can also be the ID portion of another model.
+  // Only an unqualified entry may stand for the bare model ID.
+  const bare = slash > 0 && slash === key.lastIndexOf("/") ? key.slice(slash + 1) : undefined
+  return base.filter(entry => {
+    const saved = entry.toLowerCase()
+    return saved !== key && saved !== bare
+  })
 }
 
 /** Don't fold unconfigured providers when fewer than this count (folding only keeps dozens of built-in empty providers manageable). */

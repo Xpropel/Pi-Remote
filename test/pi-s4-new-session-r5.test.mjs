@@ -38,8 +38,8 @@ describe("new session: warn when selected folder already has a running session",
     const lazy = read("relay/lazySession.ts")
     assert.match(between(lazy, "export function lazyRoomFromRow(", "\n}\n"), /online: true,/, "precondition: synthetic room online = device online")
     const sel = between(code(read("pi/containers/NewSessionContainer.tsx")), "function useSelection(", "\n}\n")
-    assert.match(sel, /const lazyId = relay\.lazySession\?\.id/)
-    assert.match(sel, /const liveRooms = useMemo\(\(\) => \(lazyId \? relay\.rooms\.filter\(\(room\) => room\.id !== lazyId\) : relay\.rooms\), \[relay\.rooms, lazyId\]\)/)
+    assert.match(between(lazy, "export function lazyRoomFromRow(", "\n}\n"), /previewOnly: true,/)
+    assert.match(sel, /relay\.rooms\.filter\(room => !room\.previewOnly\)/, "a real process on a different computer can use the same ID")
     assert.match(sel, /rooms: liveRooms, sessionsByDevice/)
     assert.doesNotMatch(sel, /rooms: relay\.rooms/)
   })
@@ -95,11 +95,12 @@ describe("new session: freeze preselection on entry and preserve selection acros
     assert.match(comp, /const sessionsKnown = !!device && relay\.sessionsByDevice\[device\.id\] !== undefined/)
     assert.match(comp, /if \(isStatic \|\| state\.deviceId \|\| state\.folder \|\| !device \|\| !sessionsKnown\) return/)
     assert.match(comp, /setStore\(\{ auto: \{ deviceId: device\.id, folder \} \}\)/)
-    assert.match(comp, /return \(\) => setStore\(\{ auto: null, browsing: false \}\)/)
+    assert.match(src, /attachNewSessionView\(cancel\)/)
   })
-  test("module store persists in import.meta.hot.data so HMR preserves selection (no hot in production build)", () => {
-    assert.match(src, /\.\.\.\(import\.meta\.hot\?\.data\.newSession as Partial<NewState> \| undefined\)/)
-    assert.match(src, /if \(import\.meta\.hot\) import\.meta\.hot\.data\.newSession = store/)
+  test("hot refresh retains device selection without duplicating an in-flight prompt", () => {
+    const state = code(read("relay/newSessionState.ts"))
+    assert.match(state, /import\.meta\.hot\?\.data\.newSession/)
+    assert.match(state, /import\.meta\.hot\.data\.newSession = \{ deviceId, folder, model, thinking \}/)
   })
 })
 
@@ -150,7 +151,9 @@ describe("polish", () => {
     assert.match(dialog, /resend\.images > 0 && <PiDialogNote variant=\{v\}>\{t\("Images in this message won't be resent; only the text will be sent\."\)\}<\/PiDialogNote>/)
     const dialogs = code(read("pi/containers/DialogsContainer.tsx"))
     assert.match(dialogs, /<PiRegenerateDialog \{\.\.\.common\} resend=\{offline \? null : regenerateTargetOf\(relay\.transcript\.items\)\} \/>/)
-    assert.match(dialogs, /return <PiCloneDialog \{\.\.\.common\} \/>/)
+    const clone = dialogs.match(/<PiCloneDialog\b[\s\S]*?\/>/)?.[0]
+    assert.ok(clone)
+    assert.doesNotMatch(clone, /resend=|regenerateTargetOf\(/, "only Regenerate quotes the last question")
   })
   test("phone status row omits duplicate device name and top bar keeps only session title; static gallery unchanged", () => {
     const src = code(read("pi/containers/ComposerContainer.tsx"))

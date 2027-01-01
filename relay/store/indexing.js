@@ -2,12 +2,14 @@
 const { entryJson, savedBytes, fileStamp } = require("./pressure");
 /**
  * relay/store/indexing.js — Room opening, sync & async chunked indexing,
- * prewarm queue, tail repair, line ingestion, hot-cache & reverse scanning,
+ * prewarm queue, tail repair, line ingestion, hot-cache maintenance,
  * checkpoints, and async index job settlement/transplant.
  *
  * Methods exported here are installed onto `RoomStore.prototype` by `relay/store.js`.
  */
 const fs = require("node:fs");
+const { defineMethods } = require("./methods");
+const { activeFileName } = require("./fileNames");
 const { setImmediate: yieldTurn } = require("node:timers/promises");
 const path = require("node:path");
 const crypto = require("node:crypto");
@@ -27,13 +29,11 @@ const {
   sha1,
   packSeqs,
   packedSeqsValid,
-  unpackSeqs,
   cleanCid,
   cleanToolMeta,
   safeRoomId,
-  contentText,
   hashOf,
-  cleanEchoH,
+  isEnvelope,
   envelopeFrameJson,
   remoteEnvelopeJson,
   encMetaOf,
@@ -42,14 +42,57 @@ const {
   remoteJson,
 } = require("./codec");
 
-const { noteHash, validHashes, loadHashes, boundManifest, pendingBytes } = require("./recovery");
+const { validRecordBody, canSaveState, noteHash, validHashes, loadHashes, restoreSuperseded, boundManifest, pendingBytes } = require("./recovery");
 
 const { currentFiles, saveOpenMetadata, syncReplayed } = require("./cold-open");
 const { rememberBytes } = require("./active-file");
 const { repairTail, repairTailAsync } = require("./tail");
-const { visitReverse } = require("./reverse");
 
 const CHECKPOINT_PREFIX = Buffer.from('{"k":"ckpt",');
+const CHECKPOINT_TAG_OFFSET = CHECKPOINT_PREFIX.indexOf("ckpt");
+
+/**
+ * @typedef {import("./pressure").FileStamp} FileStamp
+ * @typedef {import("./pressure").Segment & {segmentNumber: number, name: string, n?: number}} SealedSegment
+ * @typedef {{seq: number, cid?: string | null, enc?: 1, h?: string, ct?: string, text?: string}} PendingRemote
+ * @typedef {{toolCallId: string, endedAt?: number, isError?: boolean, exit_code?: number,
+ *   wall_time_seconds?: number, termStatus?: "timeout" | "aborted"}} ToolMeta
+ * @typedef {{off: number, len: number, end: number, sum: string}} Checkpoint
+ * @typedef {{
+ *   k: "ckpt", v: number, seq: 0, rev: string, maxSeq: number, msgCount: number, firstHash: string | null,
+ *   lastHash: string | null, headTruncated: boolean, metaWritten: boolean, at: number,
+ *   encMeta: {enc: 1, ackFp?: string, rckWrap?: string} | null, tailHashes?: string[],
+ *   recent: {k: "msg" | "remote", seq: number, j: string}[], pending: PendingRemote[],
+ *   toolMetas: ToolMeta[], superseded: import("./recovery").SeqRange[]
+ * }} SavedState
+ * @typedef {{file: string, bytes: number, events: number, firstSeq: number, lastSeq: number,
+ *   state: SavedState | null}} ManifestEntry
+ * @typedef {{size: number, sum: number}} ObservedBytes
+ * @typedef {{file: string, _fileStamp?: FileStamp | null, _away?: FileStamp | null, _observed?: ObservedBytes | null,
+ *   parts: {file: string, stamp: FileStamp | null}[]}} ReplacementTarget
+ * @typedef {import("./writes").RetryRoom & import("./recovery").RecoveryFlags & import("./recovery").Anchors & {
+ *   file: string, dir: string | null, rev: string | null, metaWritten: boolean, metaLine: string | null,
+ *   metaExtra: Record<string, unknown> | null, headTruncated: boolean, seq: number, msgCount: number, lastActivity: number,
+ *   recent: import("./pressure").CacheEntry[], recentBytes: number, _cacheCharge?: number, _cacheSaved?: number,
+ *   superseded: Set<number>, pendingRemotes: PendingRemote[], toolMetas: Map<string, ToolMeta>, resetFailed: boolean,
+ *   ckpt: Checkpoint | null, _ckptReject: {at: number, bytes: number} | null, _ckptRejectWarnAt: number,
+ *   _ckptWriting: boolean, _sawCheckpoint?: boolean, capWarned: boolean, _capWarned: boolean,
+ *   dirSynced: boolean, _dirSyncRetryAt: number, _dirSyncTries: number, _dirSyncUnsupported?: boolean,
+ *   _indexing: boolean, _indexJob: {id: string, cancelled: boolean, promise: Promise<void>} | null,
+ *   _journal: unknown[] | null, _replaySync?: Promise<void> | null, _encMetaNeedsFlush?: boolean, _scanSkipped?: number,
+ *   segs: SealedSegment[], sealedBytes: number, _manifestEntries: (ManifestEntry | null)[],
+ *   _segLines: number, _segFirstSeq: number, _segLastSeq: number, _diskState: SavedState | null, _diskStateStale: boolean,
+ *   _captureNeed: Set<number> | null, _captureFilled: boolean, _isolated?: boolean, _staging?: boolean,
+ *   _fileStamp?: FileStamp | null, _away?: FileStamp | null, _observed?: ObservedBytes | null, _backingChanged?: boolean,
+ *   _replaceTarget?: ReplacementTarget | null, _pendingPublish?: boolean, _rollbackPending?: boolean, _unsynced?: boolean
+ * }} StoreRoom
+ */
+
+function appendRecent(room, entry) {
+  const bytes = entryBytes(entry);
+  room.recent.push(entry);
+  room.recentBytes += bytes;
+}
 
 // Only the first message and most recent alignment anchors survive a
 // scan. Commit the last few plain messages at the end of each input slice,
@@ -69,8 +112,8 @@ function fullScan(layout) {
   return { kind: "none", end: 0, checkpoint: null, entries: layout.sealed.map(() => null) };
 }
 
-const indexingMethods = {
-  /** Wait until constructor-triggered async prewarming completes (for tests/ops; read APIs remain synchronous). */
+const indexingMethods = defineMethods({
+  /** Wait for startup cleanup and prewarming to settle. @returns {Promise<void>} */
   prewarmReady() {
     if (!this._prewarmScheduled && this._prewarmPending === 0) return Promise.resolve();
     return new Promise((resolve) => this._prewarmWaiters.push(resolve));
@@ -132,6 +175,7 @@ const indexingMethods = {
     this._prewarmed.set(roomId, entry);
   },
 
+  /** @param {string} roomId @param {string} file @returns {StoreRoom} */
   _newRoom(roomId, file) {
     return {
       id: roomId,
@@ -184,7 +228,7 @@ const indexingMethods = {
       _indexJob: null,   // In-flight index job (shared by constructor prewarm and first open)
       _journal: null,    // Queued writes during async indexing, replayed in order on settlement
       // ---- Segments / manifest ----
-      dir: null,         // Room directory (grouped dir or this.dir); file is always <dir>/<id>.jsonl (active segment)
+      dir: null,         // Room directory (grouped dir or this.dir); file names the active segment
       segs: [],          // Sealed segments [{n, name, file, bytes}], ascending; excludes active segment
       sealedBytes: 0,    // Total bytes in sealed segments = virtual offset base of the active segment
       _manifestEntries: [], // Manifest entries aligned with segs: {file, bytes, events, firstSeq, lastSeq, state|null}
@@ -217,6 +261,7 @@ const indexingMethods = {
     room._hashTail = [];
     room.lastMsgHash = null;
     room.ckpt = null;
+    room._sawCheckpoint = false;
     room._indexFailed = false;
     room._observed = null;
     room._foreignTail = false;
@@ -231,6 +276,15 @@ const indexingMethods = {
     const dir = this._roomDir(roomId, { create });
     const layout = this.persist ? this._layoutIn(roomId, dir) : null;
     const onDisk = !!(layout && layout.exists);
+    if (layout?.unclaimed) {
+      this._dropPrewarmed(roomId);
+      this._cancelIndexJob(roomId);
+      room = this._newRoom(roomId, layout.active.file);
+      room.dir = dir;
+      this._markIndexFailed(room, "unverified numbered file");
+      this.rooms.set(roomId, room);
+      return room;
+    }
     if (!create && !onDisk) {
       this._dropPrewarmed(roomId);
       return null;
@@ -241,13 +295,14 @@ const indexingMethods = {
       if (prewarmed) {
         this._dropPrewarmed(roomId);
         if (this._sameTranscript(layout, prewarmed.layout)) {
-          room = prewarmed.room;
-          room.lastActivity = Date.now();
-          room.buf = [];
-          room.timer = null;
-          room.dirSynced = layout.active.exists;
-          this.rooms.set(roomId, room);
-          return room;
+          /** @type {StoreRoom} */
+          const warmed = prewarmed.room;
+          warmed.lastActivity = Date.now();
+          warmed.buf = [];
+          warmed.timer = null;
+          warmed.dirSynced = layout.active.exists;
+          this.rooms.set(roomId, warmed);
+          return warmed;
         }
       }
       // Index job already in flight (prewarm or earlier touch): attach a placeholder instead of scanning twice (R-4).
@@ -262,7 +317,7 @@ const indexingMethods = {
       return this._openRoomSync(roomId, layout, base);
     }
     this._dropPrewarmed(roomId);
-    room = this._newRoom(roomId, path.join(dir, `${roomId}.jsonl`));
+    room = this._newRoom(roomId, path.join(dir, activeFileName(roomId)));
     room.dir = dir;
     if (this.persist) this._ensureRoomDir(dir);
     room.dirSynced = false; // New file: sync directory entry after the first flush
@@ -345,8 +400,11 @@ const indexingMethods = {
     room._fileStamp = fileStamp(room.file);
     // Index matches disk verbatim after open: capture state so future sealing skips rescanning.
     this._captureDiskState(room);
-    // Write an initial checkpoint right after a full scan (any size) so next restart only scans the tail.
-    this._maybeCheckpoint(room, restored ? undefined : { minBytes: 0 });
+    // A tiny synchronous read should leave the user's original file
+    // and activity time alone. Repair existing checkpoints regardless
+    // of size. Larger scans still seed a pointer for the next restart.
+    const minimumBytes = room._sawCheckpoint || layout.hasMeta ? 0 : Math.min(this.ckptMinBytes, 64 * 1024);
+    this._maybeCheckpoint(room, restored ? undefined : { minBytes: minimumBytes });
     return room;
   },
 
@@ -375,7 +433,10 @@ const indexingMethods = {
     if (record.seq > 0 && !indexContext.firstSeq) indexContext.firstSeq = record.seq;
     try {
       // Ignored just like older readers (numeric seq, unknown k)
-      if (record.k === "ckpt") return;
+      if (record.k === "ckpt") {
+        room._sawCheckpoint = true;
+        return;
+      }
       if (record.k === "toolmeta") {
         const toolMetadata = cleanToolMeta(record);
         if (toolMetadata) this._applyToolMeta(room, toolMetadata);
@@ -408,29 +469,29 @@ const indexingMethods = {
         }
         return;
       }
-      if (record.k === "msg" || record.k === "remote") {
-        if (!Number.isSafeInteger(record.seq) || record.seq !== room.seq + 1) {
-          this._markIndexFailed(room, "non-contiguous transcript sequence");
-          if (!Number.isSafeInteger(record.seq) || record.seq <= room.seq) return;
-        }
+      if (record.k !== "msg" && record.k !== "remote") {
+        if (record.seq > room.seq) room.seq = record.seq;
+        return;
       }
-      if (record.seq > room.seq) room.seq = record.seq;
-      if (record.k === "msg" && record.enc === 1 && typeof record.ct === "string") {
+      if (!Number.isSafeInteger(record.seq) || record.seq !== room.seq + 1) {
+        this._markIndexFailed(room, "non-contiguous transcript sequence");
+        if (!Number.isSafeInteger(record.seq) || record.seq <= room.seq) return;
+      }
+      // Keep the physical sequence even for a damaged row. Its neighbors
+      // remain readable, while _finishIndex blocks deltas and appends.
+      room.seq = record.seq;
+      if (!validRecordBody(record)) { indexContext.skipped++; return; }
+      if (record.k === "msg" && record.enc === 1) {
         // Encrypted record (design section 4.1): the body is an opaque envelope.
         // Anchors come from the keyed h the extension computed; the relay never
         // parses a body here, it only counts, caches the line and matches h.
         if (record.role === "system") return;
-        if (typeof record.h === "string" && HMAC_HEX_RE.test(record.h)) {
-          if (indexContext.lastMessages.length) flushScanAnchors(room, indexContext);
-          noteHash(room, record.h);
-        }
+        if (indexContext.lastMessages.length) flushScanAnchors(room, indexContext);
+        noteHash(room, record.h);
         room.msgCount += 1;
-        this._cachePush(room, this._entryFromRecord(record, trimmed));
-        if (record.role === "user") {
-          const supersedeHash = cleanEchoH(record.echoH) || (typeof record.h === "string" && HMAC_HEX_RE.test(record.h) ? record.h : null);
-          if (supersedeHash) this._supersedePendingByH(room, supersedeHash);
-        }
-      } else if (record.k === "msg" && record.m) {
+        appendRecent(room, this._entryFromRecord(record, trimmed));
+        this._indexEcho(room, record, record);
+      } else if (record.k === "msg") {
         if (record.m.role === "system") return;
         if (!room.firstMsgHash) {
           noteHash(room, hashOf(record.m));
@@ -440,15 +501,15 @@ const indexingMethods = {
           tail.push(record.m);
         }
         room.msgCount += 1;
-        this._cachePush(room, this._entryFromRecord(record, trimmed));
-        if (record.m.role === "user" && room.pendingRemotes.length) this._supersedePending(room, contentText(record.m));
-      } else if (record.k === "remote") {
-        if (record.enc === 1 && typeof record.ct === "string") {
+        appendRecent(room, this._entryFromRecord(record, trimmed));
+        this._indexEcho(room, record, record.m);
+      } else {
+        if (record.enc === 1) {
           this._rememberRemote(room, { seq: record.seq, h: record.h, ct: record.ct, cid: cleanCid(record.cid) });
         } else {
-          this._rememberRemote(room, { seq: record.seq, text: String(record.text || ""), cid: cleanCid(record.cid) });
+          this._rememberRemote(room, { seq: record.seq, text: record.text, cid: cleanCid(record.cid) });
         }
-        this._cachePush(room, this._entryFromRecord(record, trimmed));
+        appendRecent(room, this._entryFromRecord(record, trimmed));
       }
     } catch { indexContext.skipped++; }
   },
@@ -487,39 +548,52 @@ const indexingMethods = {
     const parts = [];
     let size = 0;
     let skip = false;
-    return (buf, moreInRead = false) => {
+    const consume = buf => {
       let start = 0;
       while (start < buf.length) {
         const nl = buf.indexOf(10, start);
         const length = (nl < 0 ? buf.length : nl) - start;
-        if (!skip && size <= 256 && size + length > 256) {
-          // A read can end in the middle of the header. Look at its first
-          // bytes once, before retaining the rest of a legacy checkpoint.
+        if (!skip && size <= 256 && size + length > 256 &&
+            (size || buf[start + CHECKPOINT_TAG_OFFSET] === CHECKPOINT_PREFIX[CHECKPOINT_TAG_OFFSET])) {
+          // Check the kind byte before allocating a view for each ordinary
+          // message. A read split inside the header still needs the prefix.
           const prefix = buf.subarray(start, start + CHECKPOINT_PREFIX.length);
           const head = size ? Buffer.concat([...parts, prefix], CHECKPOINT_PREFIX.length) : prefix;
           if (head.equals(CHECKPOINT_PREFIX)) {
+            room._sawCheckpoint = true;
             skip = true;
             parts.length = 0;
             size = 0;
           }
         }
-        if (!skip) {
-          if (nl < 0) {
+        if (nl < 0) {
+          if (!skip) {
             parts.push(buf.subarray(start));
             size += length;
-          } else if (size) {
-            const whole = Buffer.concat([...parts, buf.subarray(start, nl)], size + length);
-            this._ingestLine(room, indexContext, whole.toString("utf8"));
-          } else {
-            this._ingestLine(room, indexContext, buf.toString("utf8", start, nl));
           }
+          break;
         }
-        if (nl < 0) break;
+        if (size) {
+          const whole = Buffer.concat([...parts, buf.subarray(start, nl)], size + length);
+          parts.length = 0;
+          size = 0;
+          this._ingestLine(room, indexContext, whole.toString("utf8"));
+        } else if (!skip) {
+          this._ingestLine(room, indexContext, buf.toString("utf8", start, nl));
+        }
         indexContext.lines++;
         skip = false;
-        parts.length = 0;
-        size = 0;
         start = nl + 1;
+      }
+    };
+    return (buf, moreInRead = false) => {
+      // A scan only needs the newest contiguous suffix. Evict once per
+      // input slice instead of moving the entire cache for each row.
+      // Restore both limits before yielding or exposing a partial scan.
+      const before = room.recent?.length;
+      try { consume(buf); }
+      finally {
+        if (room.recent?.length !== before) this._trimRecent(room);
       }
       if (!moreInRead) flushScanAnchors(room, indexContext);
     };
@@ -665,6 +739,9 @@ const indexingMethods = {
       try {
         const value = JSON.parse(cacheEntry.j);
         if (!value || typeof value !== "object" || Array.isArray(value) || typeof value.role !== "string") return "invalid recent message";
+        if (value.enc === 1 && (!isEnvelope(value) || (cacheEntry.k === "msg" && Object.keys(value).length !== 4))) {
+          return "invalid recent envelope";
+        }
       } catch { return "invalid recent JSON"; }
     }
     if (record.encMeta != null) {
@@ -815,6 +892,7 @@ const indexingMethods = {
     if (!segment) return;
     const firstSeq = indexContext.firstSeq;
     this._finishIndex(room, indexContext);
+    if (!canSaveState(room)) return;
     const previousEntry = room._manifestEntries[segIdx] || {};
     room._manifestEntries[segIdx] = {
       file: segment.name,
@@ -836,8 +914,7 @@ const indexingMethods = {
 
   /** Load aggregate state fields onto a room without touching room.ckpt (shared by manifest entries and checkpoints). */
   _applyStateRec(room, record) {
-    const superseded = unpackSeqs(record.superseded, record.maxSeq);
-    if (!superseded) throw new Error("invalid or oversized superseded ranges"); // Defense in depth: _readCheckpoint validates first
+    const superseded = restoreSuperseded(record, this.supersededMax);
     const pending = [];
     for (const storedPending of record.pending) {
       if (superseded.has(storedPending.seq)) continue;
@@ -857,8 +934,7 @@ const indexingMethods = {
     room.firstMsgHash = record.firstHash == null ? null : record.firstHash;
     room._hashTail = loadHashes(record);
     room.lastMsgHash = record.lastHash == null ? null : record.lastHash;
-    room.superseded = superseded;
-    this._trimSuperseded(room, true); // Trim older checkpoints exceeding the current superseded cap
+    room.superseded = superseded.ids;
     room.pendingRemotes = pending;
     room.toolMetas = new Map();
     for (const storedToolMeta of record.toolMetas) {
@@ -1105,17 +1181,12 @@ const indexingMethods = {
     live.metaWritten = staging.metaWritten;
     const liveEnc = encMetaOf(live.metaExtra);
     const stagingEnc = encMetaOf(staging.metaExtra);
-    if (liveEnc) {
-      // Preserve enc meta declared on live during async indexing (H-8), while
-      // still respecting gate B if disk already had a conflicting ackFp.
-      if (stagingEnc && stagingEnc.ackFp && liveEnc.ackFp && stagingEnc.ackFp !== liveEnc.ackFp) {
-        live.metaExtra = staging.metaExtra;
-      } else {
-        live.metaExtra = { ...(staging.metaExtra || {}), ...live.metaExtra };
-        live._encMetaNeedsFlush = true;
-      }
-    } else {
-      live.metaExtra = staging.metaExtra;
+    // The completed scan is authoritative. A temporary marker from
+    // a journaled envelope can only fill an otherwise missing marker.
+    live.metaExtra = staging.metaExtra;
+    if (liveEnc && !stagingEnc) {
+      live.metaExtra = { ...(staging.metaExtra || {}), enc: 1 };
+      live._encMetaNeedsFlush = true;
     }
     live.headTruncated = staging.headTruncated;
     live.seq = staging.seq;
@@ -1164,6 +1235,7 @@ const indexingMethods = {
     try {
       if (operation.op === "record") this.record(room.id, operation.event);
       else if (operation.op === "toolEnd") this.recordToolEnd(room.id, operation.event);
+      else if (operation.op === "settleRestored") this.settleRestored(room.id, operation.ids, operation.current);
       else if (operation.op === "remoteFailed") this.markRemoteFailed(room.id, operation.text, operation.cid, operation.h);
       else if (operation.op === "seed") this.seedOrMerge(room.id, operation.messages, { truncated: operation.truncated, keepLive: operation.keepLive });
       else if (operation.op === "append") this.appendMessages(room.id, operation.base, operation.messages);
@@ -1191,25 +1263,31 @@ const indexingMethods = {
       if (record.enc === 1) return { k: "remote", seq: record.seq, h: record.h, json: remoteEnvelopeJson(record) };
       return { k: "remote", seq: record.seq, text: record.text, json: remoteJson(record.text, record.at || 0, cleanCid(record.cid)) };
     }
+    const sealed = record.enc === 1;
     let json = null;
-    if (line && record.enc === 1 && !record.echoH && MSG_ENC_PREFIX.test(line) && line.endsWith("}")) {
-      // Stored line is {"k":"msg","seq":N,"enc":1,"role":..,"h":..,"ct":..}:
-      // the frame envelope is the same tail behind an {"enc":1, head.
-      const encPrefixMatch = MSG_ENC_PREFIX.exec(line);
-      json = `{"enc":1,${line.slice(encPrefixMatch[0].length, -1)}}`;
-    } else if (line && MSG_PREFIX.test(line) && line.endsWith("}")) {
-      const prefixMatch = MSG_PREFIX.exec(line);
-      json = line.slice(prefixMatch[0].length, -1);
+    if (line && line.endsWith("}")) {
+      const prefix = (sealed ? MSG_ENC_PREFIX : MSG_PREFIX).exec(line);
+      // A prefix alone cannot rule out extra fields after the payload.
+      // Count k, seq and either m or the four public envelope fields.
+      // A leading echoRef and the reverse reader's raw line are internal.
+      if (prefix && Object.keys(record).length === (sealed ? 6 : 3) +
+          Number(prefix[0].includes('"echoRef":')) + Number(record._line === line)) {
+        const body = line.slice(prefix[0].length, -1);
+        json = sealed ? `{"enc":1,${body}}` : body;
+      }
     }
-    if (json === null) json = record.enc === 1 ? envelopeFrameJson(record) : JSON.stringify(record.m);
+    if (json === null) json = sealed ? envelopeFrameJson(record) : JSON.stringify(record.m);
     const entry = { k: "msg", seq: record.seq, json };
     if (record.enc === 1 && typeof record.h === "string") entry.h = record.h;
     return entry;
   },
 
   _cachePush(room, entry) {
-    room.recent.push(entry);
-    room.recentBytes += entryBytes(entry);
+    appendRecent(room, entry);
+    this._trimRecent(room);
+  },
+
+  _trimRecent(room) {
     let drop = 0;
     let bytes = room.recentBytes;
     // When persistence is off, trim by bytes only (keeping at least one item) so history has no count cliff.
@@ -1228,16 +1306,6 @@ const indexingMethods = {
       room.recentBytes = bytes;
     }
     this._budget.update(room);
-  },
-
-  /** Bounded reverse scan for alignment windows older than the saved anchors. */
-  _scanBackSegs(room, before, limit, maxBytes = 8 * 1024 * 1024, after = 0) {
-    const records = [];
-    const result = visitReverse(this._segRanges(room), before, after, maxBytes, record => {
-      records.push(record);
-      return records.length < limit;
-    });
-    return { records, ...result };
   },
 
   // ---------- Checkpoints ----------
@@ -1268,9 +1336,15 @@ const indexingMethods = {
     return this._now() - room._ckptReject.at < this.ckptRejectCooldownMs;
   },
 
-  /** Write a checkpoint when file size >= minBytes and growth since the previous checkpoint >= ckptIntervalBytes. */
-  _needsCheckpoint(room, { minBytes = this.ckptMinBytes } = {}) {
-    if (!room.rev || this._closing || room._writeFailures || room._isolated || !this.persist || room._ckptWriting || room._indexFailed || room.fileCapped) return false;
+  /**
+   * Write a checkpoint only after enough growth since the previous checkpoint.
+   * @param {{rev: string | null, _writeFailures: number, _isolated?: boolean, _ckptWriting?: boolean, _indexFailed: boolean,
+   *   indexPartial: boolean, dropped: number, fileCapped: boolean, seq: number, msgCount: number, sealedBytes: number, file: string, ckpt?: {end: number} | null}} room
+   * @param {{minBytes?: number}} [options]
+   */
+  _needsCheckpoint(room, options = {}) {
+    const { minBytes = this.ckptMinBytes } = options;
+    if (!room.rev || this._closing || room._writeFailures || room._isolated || !this.persist || room._ckptWriting || !canSaveState(room)) return false;
     if (this._ckptCooling(room)) return false;
     if (!room.seq && !room.msgCount) return false;
     // Virtual size/interval across all segments.
@@ -1341,14 +1415,15 @@ const indexingMethods = {
 
   /** Append a {k:"ckpt",...} line and update <room>.ckpt.json atomically only after fsync succeeds. */
   _writeCheckpoint(room) {
-    if (this._closing || room._writeFailures || room._isolated || !this.persist || room._ckptWriting || room._indexFailed || room.fileCapped) return false;
+    if (this._closing || room._writeFailures || room._isolated || !this.persist || room._ckptWriting || !canSaveState(room)) return false;
     if (this._ckptCooling(room)) return false; // Enforce cooldown even on direct internal/test calls
     if (!room.rev || (!room.seq && !room.msgCount)) return false;
     room._ckptWriting = true;
     try {
       // Flush pending writes first so the checkpoint covers persisted records.
       this._flush(room, { sync: true, allowCheckpoint: false });
-      if (room.buf.length || room._syncPending) return false; // Flush failed; do not checkpoint incomplete state
+      // A failed flush can also empty its buffer by reaching a limit.
+      if (room.buf.length || room._syncPending || room._writeFailures || !canSaveState(room)) return false;
       const data = this._checkpointData(room);
       if (!data) return false;
       const started = Date.now();
@@ -1410,10 +1485,12 @@ const indexingMethods = {
         if (this._budget.limit && this._budget.resident + this._budget.warm >= this._budget.limit) break;
         if (this.rooms.has(spec.id) || this._prewarmed.has(spec.id) || this._indexJobs.has(spec.id)) continue;
         try {
+          const pinned = this._roomDirs.get(spec.id);
+          if (pinned && spec.dir && spec.dir !== pinned) continue;
           const layout = this._layoutIn(spec.id, spec.dir || this._roomDir(spec.id));
-          if (!layout.exists || layout.total < this.prewarmMinBytes) continue;
-          const base = this._probeBase(spec.id, layout, { quiet: true });
-          if (layout.total - base.end < this.prewarmMinBytes) {
+          if (!layout.exists || layout.unclaimed || layout.total < this.prewarmMinBytes) continue;
+          const base = this._probeBase(spec.id, layout, { quiet: true, prewarm: true });
+          if (!base || layout.total - base.end < this.prewarmMinBytes) {
             await new Promise(resolve => setImmediate(resolve));
             continue;
           }
@@ -1430,6 +1507,6 @@ const indexingMethods = {
       this._notifyPrewarm();
     }
   },
-};
+});
 
 module.exports = indexingMethods;

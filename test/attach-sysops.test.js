@@ -1,3 +1,4 @@
+const { authenticated } = require("./helpers/attach-v5.cjs");
 // System operations (attach side): operation state machine, validation error
 // codes, pi install detection, supervised self-restart, component update.
 // Every external effect is injected (registry, downloads, npm, signals), so
@@ -261,7 +262,7 @@ test("get_pi_update_info: canUpdate when the registry is newer; check failure de
   // get_host_diag is answered by the extension and carries none of them.
   assert.equal(infoFrame.data.supervised, false);
   assert.equal(infoFrame.data.launchedPiCount, 0);
-  assert.equal(infoFrame.data.attachVersion, "4.0.0");
+  assert.equal(infoFrame.data.attachVersion, "5.0.0");
   assert.match(urls[0], /registry\.npmjs\.org\/%40earendil-works%2Fpi-coding-agent\/latest/);
 
   const failing = makeCtl({
@@ -320,7 +321,7 @@ test("get_host_diag: attach reply carries install method, supervision, operation
   assert.equal(frame.data.supervised, false);
   assert.equal(frame.data.operationStatus.state, "idle");
   assert.equal(frame.data.launchedPiCount, 0);
-  assert.equal(frame.data.attach.version, "4.0.0");
+  assert.equal(frame.data.attach.version, "5.0.0");
   assert.ok(ctl.registerFrame().device.features.includes("device.ops"), "register frame advertises device.ops");
 });
 
@@ -774,6 +775,8 @@ const RELEASE = {
   ],
 };
 
+const { kitProtocol, extension: extensionSource } = require("./helpers/device-kit.cjs");
+
 function componentKit(t) {
   const kit = tmpDir();
   t.after(() => fs.rmSync(kit, { recursive: true, force: true }));
@@ -842,7 +845,7 @@ test("update_components: download, verify, swap with backup, sync extension, sup
       fs.mkdirSync(path.join(destDir, "deploy"), { recursive: true });
       fs.mkdirSync(path.join(destDir, "extension"), { recursive: true });
       fs.writeFileSync(path.join(destDir, "deploy", "attach.cjs"), "exports.AttachController = class NewAttach {}\n");
-      fs.writeFileSync(path.join(destDir, "extension", "pi-remote-sync.ts"), "export default function newExtension() {}\n");
+      kitProtocol(destDir);
     },
   });
   const frame = await send("update_components");
@@ -850,8 +853,8 @@ test("update_components: download, verify, swap with backup, sync extension, sup
   await waitFor(() => exits.length > 0);
   assert.deepEqual(exits, [attach.OPS_RESTART_EXIT_CODE]);
   assert.equal(fs.readFileSync(path.join(kit, "deploy", "attach.cjs"), "utf8"), "exports.AttachController = class NewAttach {}\n");
-  assert.equal(fs.readFileSync(path.join(kit, "extension", "pi-remote-sync.ts"), "utf8"), "export default function newExtension() {}\n");
-  assert.equal(fs.readFileSync(syncTarget, "utf8"), "export default function newExtension() {}\n");
+  assert.equal(fs.readFileSync(path.join(kit, "extension", "pi-remote-sync.ts"), "utf8"), extensionSource("export default function newExtension() {}\n"));
+  assert.equal(fs.readFileSync(syncTarget, "utf8"), extensionSource("export default function newExtension() {}\n"));
   const backups = fs.readdirSync(path.join(dir, "component-backup"));
   assert.equal(backups.length, 1);
   assert.equal(fs.readFileSync(path.join(dir, "component-backup", backups[0], "deploy", "attach.cjs"), "utf8"), "OLD ATTACH\n");
@@ -1001,8 +1004,8 @@ test("update_components: the swap merges over deploy/ — files the package does
       fs.mkdirSync(path.join(destDir, "deploy"), { recursive: true });
       fs.mkdirSync(path.join(destDir, "extension"), { recursive: true });
       fs.writeFileSync(path.join(destDir, "deploy", "attach.cjs"), "exports.AttachController = class NewAttach {}\n");
-      fs.writeFileSync(path.join(destDir, "deploy", "new-tool.sh"), "NEW TOOL\n");
-      fs.writeFileSync(path.join(destDir, "extension", "pi-remote-sync.ts"), "export default function newExtension() {}\n");
+      fs.writeFileSync(path.join(destDir, "deploy", "attach.sh"), "NEW TOOL\n");
+      kitProtocol(destDir);
     },
   });
   const frame = await send("update_components");
@@ -1011,7 +1014,7 @@ test("update_components: the swap merges over deploy/ — files the package does
   assert.deepEqual(exits, [attach.OPS_RESTART_EXIT_CODE]);
   // Package files landed (overwrite + addition)...
   assert.equal(fs.readFileSync(path.join(kit, "deploy", "attach.cjs"), "utf8"), "exports.AttachController = class NewAttach {}\n");
-  assert.equal(fs.readFileSync(path.join(kit, "deploy", "new-tool.sh"), "utf8"), "NEW TOOL\n");
+  assert.equal(fs.readFileSync(path.join(kit, "deploy", "attach.sh"), "utf8"), "NEW TOOL\n");
   // ...and every file the package does not carry is still there, untouched.
   assert.equal(fs.readFileSync(path.join(kit, "deploy", "start-pi.sh"), "utf8"), "START PI SCRIPT\n");
   assert.equal(fs.readFileSync(path.join(kit, "deploy", "docker", "keep.txt"), "utf8"), "KEEP ME\n");
@@ -1029,22 +1032,22 @@ test("component swap rollback: overwritten files restored, added files removed, 
   fs.mkdirSync(path.join(extracted, "deploy"), { recursive: true });
   fs.mkdirSync(path.join(extracted, "extension"), { recursive: true });
   fs.writeFileSync(path.join(extracted, "deploy", "attach.cjs"), "exports.AttachController = class NewAttach {}\n");
-  fs.writeFileSync(path.join(extracted, "deploy", "added-tool.sh"), "ADDED BY UPDATE\n");
+  fs.writeFileSync(path.join(extracted, "deploy", "attach.sh"), "ADDED BY UPDATE\n");
   fs.writeFileSync(path.join(extracted, "extension", "pi-remote-sync.ts"), "export default function newExtension() {}\n");
 
   const { ctl } = makeCtl({ deployRoot: kit });
   const backupDir = ctl.backupComponentFiles();
   ctl.installComponentFiles(extracted);
   assert.equal(fs.readFileSync(path.join(kit, "deploy", "attach.cjs"), "utf8"), "exports.AttachController = class NewAttach {}\n");
-  assert.equal(fs.readFileSync(path.join(kit, "deploy", "added-tool.sh"), "utf8"), "ADDED BY UPDATE\n");
-  assert.deepEqual(ctl.componentUpdateAddedFiles, ["added-tool.sh"]);
+  assert.equal(fs.readFileSync(path.join(kit, "deploy", "attach.sh"), "utf8"), "ADDED BY UPDATE\n");
+  assert.deepEqual(ctl.componentUpdateAddedFiles, ["attach.sh"]);
 
   ctl.restoreComponentBackup(backupDir);
   // Overwritten files are back to their pre-update bytes...
   assert.equal(fs.readFileSync(path.join(kit, "deploy", "attach.cjs"), "utf8"), "OLD ATTACH\n");
   assert.equal(fs.readFileSync(path.join(kit, "extension", "pi-remote-sync.ts"), "utf8"), "OLD EXTENSION\n");
   // ...files the update added are gone again...
-  assert.equal(fs.existsSync(path.join(kit, "deploy", "added-tool.sh")), false);
+  assert.equal(fs.existsSync(path.join(kit, "deploy", "attach.sh")), false);
   // ...and files the package never carried were never touched.
   assert.equal(fs.readFileSync(path.join(kit, "deploy", "start-pi.sh"), "utf8"), "START PI SCRIPT\n");
   assert.deepEqual(ctl.componentUpdateAddedFiles, []);
@@ -1095,7 +1098,7 @@ test("boot completion without start directories: registration consumes the pendi
   };
   assert.equal(restartCalls, 0);
 
-  await booted.ctl.handleMessage({ type: "auth_result", ok: true });
+  await booted.ctl.handleMessage(authenticated());
 
   await waitFor(() => /Pi restarted to load the new extension/.test(booted.ctl.operationStatus.detail || ""));
   assert.equal(restartCalls, 1);
@@ -1116,7 +1119,7 @@ test("boot completion without start directories and an empty ledger: flag cleare
   assert.equal(booted.ctl.pendingComponentUpdatePiRestart, true);
   booted.ctl.restartAllLaunchedPi = async () => ({ restarted: 0, failed: [] });
 
-  await booted.ctl.handleMessage({ type: "auth_result", ok: true });
+  await booted.ctl.handleMessage(authenticated());
 
   await waitFor(() => /no launched Pi processes to restart/.test(booted.ctl.operationStatus.detail || ""));
   assert.equal(booted.ctl.pendingComponentUpdatePiRestart, false);
@@ -1261,28 +1264,26 @@ function componentTransaction(t) {
   put(paths.root, entry, old);
   put(paths.root, "deploy/local.sh", "# user script");
   put(paths.root, ext, "export default function previous() {}\n");
-  put(agent, "extensions/pi-remote-sync.ts", "// earlier installed copy");
+  put(agent, "extensions/pi-remote-sync.ts", read(path.join(paths.root, ext)));
   put(source, entry, next);
-  put(source, ext, "export default function updated() {}\n");
+  kitProtocol(source, "export default function updated() {}\n");
   put(source, "deploy/lib/new/module.cjs", "module.exports = {}");
   put(source, "deploy/new.sh", "#!/bin/sh\nexit 0\n");
   put(source, "relay/dirLock.js", "module.exports = {}");
-  put(source, "protocol/v4.json", '{"proto":4}');
-  put(source, "relay/protocol.json", '{"proto":4}');
   const update = require("../deploy/lib/component-update.cjs");
   const plan = () => update.prepare(paths, source, update.filesUnder(source, true), { kind: "update_components", startedAt: 1234 });
   return { paths, agent, source, update, plan, put, next, old, entry, ext, read };
 }
 
-test("component preflight checks the merged launcher, extension and protocol before publication", t => {
+test("component preflight checks the incoming launcher, extension and protocol before publication", t => {
   const { update, paths, source, put, entry, ext, read, next, old } = componentTransaction(t);
   assert.ok(update.validatePackage(paths.root, source).includes("relay/dirLock.js"));
   put(source, entry, 'require("./lib/absent.cjs")\n' + next);
   assert.throws(() => update.validatePackage(paths.root, source), /could not load/);
   put(source, entry, next);
-  put(source, ext, "export default (");
+  put(source, ext, extensionSource("export default ("));
   assert.throws(() => update.validatePackage(paths.root, source), /could not load/);
-  put(source, "protocol/v4.json", '{"proto":3}');
+  put(source, "protocol/v5.json", '{"proto":3}');
   assert.throws(() => update.validatePackage(paths.root, source), /protocol files differ/);
   assert.equal(read(path.join(paths.root, entry)), old);
   assert.equal(fs.existsSync(paths.marker), false);
@@ -1303,7 +1304,8 @@ for (const last of ["source", "@installed", "@restart"]) {
     assert.equal(update.recover(paths), false);
     const committed = last === "@restart";
     assert.equal(read(path.join(paths.root, entry)), committed ? next : old);
-    assert.equal(read(paths.installed), committed ? read(path.join(paths.root, ext)) : "// earlier installed copy");
+    assert.equal(read(paths.installed), read(path.join(paths.root, ext)));
+    assert.equal(fs.existsSync(path.join(path.dirname(paths.marker), ".pi-remote-extension.json")), committed);
     assert.equal(fs.existsSync(paths.marker), committed);
     assert.equal(fs.existsSync(path.join(paths.root, "deploy/lib")), committed);
     assert.equal(fs.existsSync(path.join(paths.root, "relay/dirLock.js")), committed);
@@ -1339,7 +1341,7 @@ test("component recovery uses only built-in path helpers and preserves restricti
     "// @@PROTOCOL_BEGIN", 'const PROTOCOL = {"proto":3} as const;', "// @@PROTOCOL_END", "export default function main() {}",
   ].join("\n"));
   assert.throws(() => update.validatePackage(paths.root, source), /extension protocol files differ/);
-  put(source, "extension/pi-remote-sync.ts", "export default function main() {}");
+  put(source, "extension/pi-remote-sync.ts", extensionSource("export default function main() {}"));
   assert.ok(update.validatePackage(paths.root, source));
   const transaction = plan();
   transaction.begin();
@@ -1636,4 +1638,38 @@ test("spawnPiCommand and doctorMain safely wrap Windows .cmd/.bat shims via cmd.
   assert.equal(calls[0].opts.env.PI_LAUNCHER, fakeShim);
   assert.equal(calls[0].opts.windowsVerbatimArguments, true);
   assert.ok(lines.some((line) => line.includes("1.10.0")), lines.join("\n"));
+});
+
+test("a device update cannot borrow a missing dependency from the installation or accept v4 as v5", t => {
+  const { update, paths, source, put, ext, entry, next, old, read } = componentTransaction(t);
+  const check = () => update.validatePackage(paths.root, source);
+  kitProtocol(paths.root);
+  const dependency = "deploy/lib/attach-profile.cjs";
+  put(paths.root, dependency, "module.exports = {};\n");
+  put(source, entry, 'require("./lib/attach-profile.cjs");\n' + next);
+  assert.throws(check, /could not load/);
+  put(source, dependency, "module.exports = {};\n");
+  for (const missing of ["protocol/v5.json", "relay/protocol.json", "deploy/lib/contract.generated.mjs"]) {
+    fs.unlinkSync(path.join(source, missing));
+    assert.throws(check, /protocol|contract/i);
+    kitProtocol(source);
+  }
+  kitProtocol(source, undefined, 4);
+  assert.throws(check, /protocol 5/i);
+  kitProtocol(source);
+  put(source, "deploy/lib/contract.generated.mjs", 'export const DATA_PROTOCOL = 4\n');
+  assert.throws(check, /contract/i);
+  kitProtocol(source);
+  put(source, ext, "export default function noContract() {}\n");
+  assert.throws(check, /extension protocol/);
+  kitProtocol(source);
+  for (const name of ["deploy/team.cjs", "deploy/personal.cjs", "deploy/lib/personal-web.cjs",
+    "deploy/setup.cjs", "deploy/deploy-relay.sh", "deploy/docker/pre-upgrade-check.cjs", "deploy/linux/push.sh"]) {
+    put(source, name, "throw new Error('not a device component')");
+  }
+  const files = check();
+  assert.ok(files.includes(dependency));
+  assert.deepEqual(files.filter(name => /team|personal|setup|deploy-relay|docker|push\.sh/.test(name)), []);
+  assert.equal(read(path.join(paths.root, entry)), old);
+  assert.equal(fs.existsSync(paths.marker), false);
 });

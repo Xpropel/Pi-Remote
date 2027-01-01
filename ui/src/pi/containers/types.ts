@@ -1,5 +1,6 @@
 import type { ReactNode } from "react"
 import type { PiUi, PiUiActions, PiUiOverlay } from "@/pi/hooks/usePiUiState"
+import { selectedRow, sessionIntent } from "../model/sessionActions.ts"
 import type { Relay } from "@/relay/useRelay"
 
 /*
@@ -19,6 +20,8 @@ export interface PiAppProps {
   act: PiUiActions
   /** Phone keyboard open (production: P6.1 useMobileViewport; gallery #/live: screen keyboard flag). Always false on desktop. */
   keyboardOpen: boolean
+  /** Move from sign-in to the explicit computer review on the selected relay. */
+  onReviewPair?: (code: string) => void
 }
 
 /** Props received by all containers. */
@@ -77,7 +80,14 @@ export const PI_UI_IDS = {
 export { piLayoutOf } from "@/components/pi/shared/viewport"
 
 /** Open a dialog-class overlay: desktop dialog slot, phone sheet slot. */
-export function openPiDialog(p: Pick<PiContainerProps, "act" | "variant">, overlay: PiUiOverlay): void {
+const sessionDialogs = new Set<string>([PI_UI_IDS.rename, PI_UI_IDS.delete, PI_UI_IDS.fork, PI_UI_IDS.export, PI_UI_IDS.tree, PI_UI_IDS.clone])
+export function openPiDialog(p: Pick<PiContainerProps, "act" | "variant"> & Partial<Pick<PiContainerProps, "relay">>, overlay: PiUiOverlay): void {
+  if (!overlay.session && sessionDialogs.has(overlay.id)) {
+    if (!p.relay) return
+    const row = selectedRow(p.relay, overlay.arg ?? p.relay.roomId)
+    if (!row) return
+    overlay = { ...overlay, session: sessionIntent(p.relay, row) }
+  }
   if (p.variant === "phone") p.act.openSheet(overlay)
   else p.act.openDialog(overlay)
 }

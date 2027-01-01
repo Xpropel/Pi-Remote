@@ -1,8 +1,10 @@
+import { inboxMutation } from "./helpers/inbox.cjs"
 // R4-1 cross-device preference sync: relay persistence (per-account store + LWW + monotonic rev)
 // and UI wiring in one file.
 // Relay tests run a real relay over real WS; capability advertisement is checked with the UI's authFrame.
 // P7 B4 (plan §6.5, decision 17): the legacy 5 appearance fields belonged only to deleted style/prefs.ts.
 // Relay half (PrefsStore, cleanPrefsSubset, dual viewer, LWW, legacy strip, frame checks, restart, logging) stays intact.
+import { observeRoster, rosterQuery } from "./helpers/observe-roster.cjs"
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -15,7 +17,7 @@ import { createMobileNavSync } from "../ui/src/relay/mobileNavSync.ts"
 import { authFrame } from "../ui/src/relay/protocol.ts"
 
 const require = createRequire(import.meta.url)
-const proto = require("../protocol/v4.json")
+const proto = require("../protocol/v5.json")
 const { RELAY_CAPS } = require("../relay/wire.js")
 const { PrefsStore, cleanPrefsSubset } = require("../relay/prefs.js")
 const { safeKey } = require("../relay/index.js")
@@ -24,7 +26,7 @@ const { safeKey } = require("../relay/index.js")
 const LOCAL_TOKEN = ["local", "token", "prefs", "sync", "test", "fixture", "alpha"].join("-")
 const VIEWER_TOKEN = ["viewer", "token", "prefs", "sync", "test", "fixture", "beta"].join("-")
 const ADMIN_TOKEN = ["admin", "token", "prefs", "sync", "test", "fixture", "gamma"].join("-")
-const CAPS = ["err.v4", "msg.cid", "device.token", "dialog.respond", "room.attention", "prefs.sync"]
+const CAPS = ["err.v5", "device.token", "dialog.respond", "room.attention", "prefs.sync"]
 const SUBSET_A = { theme: "sea", chrome: "codex", font: "inter", size: 14, mono: "system" }
 const SUBSET_B = { theme: "rose", chrome: "claude", font: "noto", size: 16, mono: "jetbrains" }
 
@@ -52,8 +54,9 @@ function client(port) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/`)
   const frames = []
   const waiters = []
+  const observe = observeRoster()
   ws.on("message", (data) => {
-    const msg = JSON.parse(data.toString())
+    const msg = observe(JSON.parse(data.toString()))
     frames.push(msg)
     for (const w of [...waiters]) {
       if (!w.pred(msg)) continue
@@ -105,7 +108,7 @@ function client(port) {
 async function viewer(relay, caps) {
   const c = client(relay.viewerPort)
   await c.opened
-  const hello = { type: "auth", role: "viewer", token: VIEWER_TOKEN }
+  const hello = { type: "auth", proto: 5, role: "viewer", token: VIEWER_TOKEN }
   if (Array.isArray(caps)) hello.caps = caps
   c.send(hello)
   const auth = await c.type("auth_result")
@@ -118,7 +121,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 /* ---------------- Registration parity ---------------- */
 
 test("prefs.sync cap registered consistently across v4.json / RELAY_CAPS / VIEWER_CAPS and limits", () => {
-  assert.ok(proto.caps["prefs.sync"], "protocol/v4.json must register prefs.sync")
+  assert.ok(proto.caps["prefs.sync"], "protocol/v5.json must register prefs.sync")
   assert.equal(proto.limits.prefsSubsetMaxBytes, 2048, "subset frame byte limit must live in limits")
   assert.ok(RELAY_CAPS.includes("prefs.sync"), "relay RELAY_CAPS must declare prefs.sync")
   assert.ok(authFrame("t").caps.includes("prefs.sync"), "UI authFrame handshake must declare prefs.sync")
@@ -450,7 +453,7 @@ test("viewer wires an explicit mobileNav edit only, with no account seed or reti
   assert.equal(frames.length, 1)
 })
 
-test("temporary disk failures: closing the relay retries the latest preferences and inbox dismissal", async (t) => {
+test("temporary disk failures: close retries preferences and keeps a failed dismissal visible until explicitly retried", async (t) => {
   const dir = tmpDir()
   const relay = await boot(dir)
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
@@ -466,13 +469,16 @@ test("temporary disk failures: closing the relay retries the latest preferences 
     const key = "sched:retry"
     relay.inbox.upsertScheduleError({ key, accountId: "admin", roomId: "r", at: Date.now() })
     relay.inbox.drainChanges()
+    c.send(rosterQuery("visible"))
+    const visible = await c.type("roster", f => f.id === "visible" && f.inbox.some(e => e.key === key))
     const rename = fs.renameSync
     const block = t.mock.method(fs, "renameSync", (from, to) => {
       if (["inbox.json", "prefs.json"].includes(path.basename(to))) throw new Error("temporary disk failure")
       return rename(from, to)
     })
-    c.send({ type: "inbox_dismiss", key })
-    await c.type("inbox_update", f => f.removed.includes(key))
+    const displayed = visible.inbox.find(e => e.key === key)
+    c.send(inboxMutation(displayed, "inbox.dismiss", "blocked"))
+    assert.equal((await c.type("result", frame => frame.id === "blocked")).error.code, "inbox_save_failed")
     const pending = await save("drawer")
     const repeated = await save("drawer")
     assert.equal(pending.rev, repeated.rev)
@@ -483,8 +489,11 @@ test("temporary disk failures: closing the relay retries the latest preferences 
     const reopened = await boot(dir)
     try {
       const { c: next, auth } = await viewer(reopened, caps)
+      assert.deepEqual([auth.prefs.subset.mobileNav, auth.prefs.rev, auth.inbox], ["drawer", pending.rev, [displayed]])
+      next.send(inboxMutation(displayed, "inbox.dismiss", "retry"))
+      assert.equal((await next.type("result", frame => frame.id === "retry")).data.changed, true)
+      await next.type("roster", f => f.removed.includes(key))
       next.close()
-      assert.deepEqual([auth.prefs.subset.mobileNav, auth.prefs.rev, auth.inbox], ["drawer", pending.rev, []])
       assert.equal(pending.persisted, false)
       assert.equal(repeated.persisted, false)
       const files = fs.readdirSync(path.join(dir, "accounts", safeKey("admin")))
@@ -493,6 +502,167 @@ test("temporary disk failures: closing the relay retries the latest preferences 
   } finally {
     if (!stopped) { c.close(); await relay.close() }
   }
+})
+
+test("confirmed viewers can distinguish a live preference from the same revision after disk recovery", async t => {
+  const dir = tmpDir()
+  const relay = await boot(dir)
+  const clients = []
+  const connect = async caps => {
+    const { c, auth } = await viewer(relay, caps)
+    clients.push(c)
+    return { c, auth }
+  }
+  t.after(async () => {
+    for (const c of clients) c.close()
+    await relay.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  const { c: sender } = await connect(confirmCaps)
+  const { c: peer } = await connect(confirmCaps)
+  const { c: legacy } = await connect(CAPS)
+  const set = PrefsStore.prototype.set
+  let store
+  t.mock.method(PrefsStore.prototype, "set", function (...args) {
+    store = this
+    return set.apply(this, args)
+  })
+  const rename = fs.renameSync
+  const blocked = t.mock.method(fs, "renameSync", (from, to) => {
+    if (path.basename(to) === "prefs.json") throw Object.assign(new Error("not now"), {code:"EIO"})
+    return rename(from, to)
+  })
+  sender.send({type:"prefs_set", id:"drawer-1", subset:{ mobileNav:"drawer" }})
+  const receipt = await sender.type("prefs_saved")
+  assert.equal(receipt.persisted, false)
+  assert.equal(receipt.savedNavRev, 0)
+  assert.equal((await peer.type("prefs_changed")).persisted, false)
+  assert.equal((await legacy.type("prefs_changed")).persisted, undefined)
+  const joined = await connect(confirmCaps)
+  assert.equal(joined.auth.prefs.persisted, false)
+  assert.equal(joined.auth.prefs.savedNavRev, 0)
+  assert.equal(joined.auth.prefs.navEdit, receipt.id)
+  assert.equal(store.storageBacklog.writes, 1)
+  blocked.mock.restore()
+  store.retryWrites()
+  store.retryWrites()
+  assert.equal(store.storageBacklog.writes, 0)
+  for (const c of [sender, peer, joined.c]) {
+    const saved = await c.type("prefs_changed")
+    assert.equal(saved.rev, receipt.rev)
+    assert.equal(saved.navEdit, receipt.id)
+    assert.equal(saved.persisted, undefined)
+    assert.equal(saved.savedNavRev, undefined)
+    assert.equal(saved.subset.mobileNav, "drawer")
+  }
+  const next = await connect(confirmCaps)
+  assert.equal(next.auth.prefs.persisted, undefined)
+  assert.equal(next.auth.prefs.rev, receipt.rev)
+  assert.equal(legacy.frames.filter(frame => frame.type === "prefs_changed").length, 1)
+  assert.equal(sender.frames.filter(frame => frame.type === "prefs_changed").length, 1)
+})
+
+test("a cached preference never overwrites an unreadable, absent or conflicting saved revision", t => {
+  const dir = tmpDir()
+  t.after(() => fs.rmSync(dir,{force:true,recursive:true}))
+  const notifications = []
+  const store = new PrefsStore(dir, (id, row) => notifications.push([id, row?.rev]))
+  const file = path.join(dir, safeKey("admin"), "prefs.json")
+  store.set("admin", SUBSET_A, 1234)
+  const saved = fs.readFileSync(file)
+  const conflict = Buffer.from(JSON.stringify({ ...JSON.parse(saved), subset: SUBSET_B }))
+  for (const bytes of [Buffer.from("{broken"), null, conflict]) {
+    if (bytes) fs.writeFileSync(file, bytes)
+    else fs.unlinkSync(file)
+    assert.equal(store.set("admin", { mobileNav: "drawer" }), null)
+    assert.equal(store.get("admin"), undefined)
+    store.retryWrites()
+    assert.deepEqual(store.storageBacklog, { reads: 1, writes: 0 })
+    if (bytes) assert.ok(fs.readFileSync(file).equals(bytes))
+    else assert.equal(fs.existsSync(file), false)
+    fs.writeFileSync(file, saved)
+    store.retryWrites()
+    assert.equal(store.get("admin").rev, 1)
+    assert.deepEqual(store.storageBacklog, { reads: 0, writes: 0 })
+  }
+  assert.deepEqual(notifications, Array.from({ length: 3 }, () => ["admin", 1]))
+  assert.equal(store.set("admin", { mobileNav: "drawer" }).rev, 2)
+  assert.deepEqual(new PrefsStore(dir).get("admin").subset, { ...SUBSET_A, mobileNav: "drawer" })
+})
+
+test("a cached revision observes a newer complete navigation edit before checking an offline replay", t => {
+  const dir = tmpDir()
+  t.after(() => fs.rmSync(dir,{force:true,recursive:true}))
+  const store = new PrefsStore(dir)
+  assert.equal(store.get("admin"), null)
+  const other = new PrefsStore(dir)
+  other.set("admin", { ...SUBSET_B, mobileNav: "list" }, 100, null, { id: "one" })
+  const first = store.set("admin", { mobileNav: "drawer" }, 101, null, { id: "old", expectedNavRev: 0 })
+  assert.equal(first.conflict, true)
+  assert.equal(first.navEdit, "one")
+  other.set("admin", { mobileNav: "drawer" }, 102, null, { id: "two" })
+  const next = store.set("admin", { mobileNav: "list" }, 103, null, { id: "late", expectedNavRev: 1 })
+  assert.equal(next.conflict, true)
+  assert.equal(next.navEdit, "two")
+  assert.equal(next.rev, 2)
+  assert.deepEqual(new PrefsStore(dir).get("admin").subset, { ...SUBSET_B, mobileNav: "drawer" })
+})
+
+test("a staged preference edit checks the original again before replacing it", t => {
+  const dir = tmpDir()
+  t.after(() => fs.rmSync(dir,{force:true,recursive:true}))
+  const store = new PrefsStore(dir)
+  const file = path.join(dir, safeKey("admin"), "prefs.json")
+  store.set("admin", SUBSET_A, 100)
+  const newer = { subset: { ...SUBSET_B, mobileNav: "list" }, updatedAt: 101, rev: 2, navRev: 2, navEdit: "outside" }
+  const change = fs.writeFileSync
+  let replaced = false
+  const edit = t.mock.method(fs, "writeFileSync", (name, ...args) => {
+    const result = change(name, ...args)
+    if (!replaced && String(name).includes("prefs.json.") && String(name).endsWith(".tmp")) {
+      replaced = true
+      change(file, JSON.stringify(newer))
+    }
+    return result
+  })
+  try { assert.equal(store.set("admin", { mobileNav: "drawer" }, 102), null) }
+  finally { edit.mock.restore() }
+  assert.equal(replaced, true)
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), newer)
+  assert.deepEqual(store.get("admin"), newer)
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), ["prefs.json"])
+  assert.deepEqual(store.storageBacklog, { reads: 0, writes: 0 })
+})
+
+test("a preference write retry cannot replace an unexpected file during the outage", t => {
+  const dir = tmpDir()
+  t.after(() => fs.rmSync(dir,{force:true,recursive:true}))
+  const saved = []
+  const store = new PrefsStore(dir, undefined, (id, row) => saved.push([id, row.rev]))
+  const file = path.join(dir, safeKey("admin"), "prefs.json")
+  store.set("admin", SUBSET_A, 100)
+  const original = fs.readFileSync(file)
+  const write = t.mock.method(fs, "renameSync", () => { throw new Error("full") })
+  try {
+    assert.equal(store.set("admin", { mobileNav: "drawer" }, 101).persisted, false)
+    assert.equal(store.set("admin", { font: "other" }, 102).persisted, false)
+  } finally { write.mock.restore() }
+  const other = Buffer.from(JSON.stringify({ subset: SUBSET_B, updatedAt: 200, rev: 4, navRev: 0 }))
+  fs.writeFileSync(file, other)
+  store.retryWrites()
+  assert.ok(fs.readFileSync(file).equals(other))
+  assert.equal(store.get("admin"), undefined)
+  assert.deepEqual(saved, [])
+  assert.deepEqual(store.storageBacklog, { reads: 1, writes: 1 })
+  fs.writeFileSync(file, original)
+  store.retryWrites()
+  store.retryWrites()
+  assert.deepEqual(saved, [["admin", 3]])
+  const latest = new PrefsStore(dir).get("admin")
+  assert.equal(latest.rev, 3)
+  assert.equal(latest.navRev, 2)
+  assert.equal(latest.subset.mobileNav, "drawer")
+  assert.equal(latest.subset.font, "other")
 })
 
 test("unreadable preferences never look like an empty profile, and a recovered revision is merged", t => {
@@ -595,6 +765,110 @@ test("queued choices belong to the authenticated relay, account and login, inclu
   next.client.reset()
   assert.equal(cache.size, 0)
   assert.equal(next.client.choose("drawer"), false, "after logout no upstream write")
+})
+
+test("a navigation receipt that is only in memory survives a restart from the last saved revision", () => {
+  const row = { rev: 4, navRev: 2, subset: { mobileNav: "list" } }
+  const { client, cache, login, frames, states } = navClient()
+  login(row)
+  client.choose("drawer")
+  const volatile = { rev: 5, navRev: 5, navEdit: frames[0].id, persisted: false, subset: { mobileNav: "drawer" } }
+  client.receive({ ...volatile, type: "prefs_saved", id: frames[0].id })
+  assert.equal(cache.size, 1)
+  assert.equal(states.at(-1), "saving")
+  assert.equal(frames.length, 1, "the relay owns disk retries")
+  const live = navClient(cache)
+  live.login(volatile)
+  assert.equal(live.frames.length, 0)
+  assert.equal(cache.size, 1)
+  const restarted = navClient(cache)
+  restarted.login(row)
+  assert.equal(restarted.frames.length, 1)
+  assert.equal(restarted.frames[0].expectedNavRev, 2)
+  assert.deepEqual(restarted.frames[0].subset, { mobileNav: "drawer" })
+  restarted.client.receive({ type: "prefs_saved", id: restarted.frames[0].id,
+    rev: 5, navRev: 5, subset: { mobileNav: "drawer" } })
+  assert.equal(cache.size, 0)
+  assert.equal(restarted.states.at(-1), "ready")
+})
+
+test("navigation keeps the last disk base across several memory-only edits and an offline restart", () => {
+  for (const overlap of [true, false]) {
+    const { client, cache, login, frames } = navClient()
+    login(null)
+    client.choose("drawer")
+    if (overlap) client.choose("list")
+    const acknowledge = (n, mobileNav) => client.receive({
+      type: "prefs_saved", id: frames[n].id, rev: n + 1, navRev: n + 1, navEdit: frames[n].id,
+      subset: { mobileNav }, persisted: false,
+    })
+    acknowledge(0, "drawer")
+    if (!overlap) client.choose("list")
+    assert.equal(frames.length, 2)
+    acknowledge(1, "list")
+    client.disconnect()
+    const again = navClient(cache)
+    again.login(null)
+    assert.deepEqual(again.frames.map(f => [f.subset.mobileNav, f.expectedNavRev]), [["list", 0]])
+  }
+})
+
+test("a peer sees temporary navigation storage status until confirmation without applying the choice twice", () => {
+  const row = { rev: 3, navRev: 2, navEdit: "edit-2", subset: { mobileNav: "drawer" } }
+  for (const connected of [true, false]) {
+    const { client, cache, login, frames, states, adopted } = navClient()
+    const live = { ...row, persisted: false, savedNavRev: 1 }
+    if (connected) {
+      login(null)
+      client.receive({ type: "prefs_changed", ...live })
+    } else login(live)
+    assert.equal(states.at(-1), "saving")
+    assert.deepEqual(adopted, ["drawer"])
+    client.receive({ type: "prefs_changed", ...row })
+    assert.equal(states.at(-1), "ready")
+    assert.deepEqual(adopted, ["drawer"])
+    assert.equal(cache.size, 0)
+    assert.deepEqual(frames, [])
+  }
+})
+
+test("a newly joined viewer can restore its own choice after an earlier in-memory edit disappears", () => {
+  const { client, cache, login, frames } = navClient()
+  login({ rev: 3, navRev: 3, navEdit: "other", subset: { mobileNav: "drawer" }, persisted: false, savedNavRev: 0 })
+  client.choose("list")
+  client.receive({ type: "prefs_saved", id: frames[0].id, rev: 4, navRev: 4, navEdit: frames[0].id,
+    subset: { mobileNav: "list" }, persisted: false, savedNavRev: 0 })
+  client.disconnect()
+  const restarted = navClient(cache)
+  restarted.login(null)
+  assert.deepEqual(restarted.frames.map(f => [f.subset.mobileNav, f.expectedNavRev]), [["list", 0]])
+})
+
+test("the matching durable revision retires only its own pending navigation choice", () => {
+  const row = { rev: 1, navRev: 1, subset: { mobileNav: "list" } }
+  const { client, cache, login, frames, states } = navClient()
+  login(row)
+  client.choose("drawer")
+  const prior = frames[0].id
+  const snapshot = { rev: 2, navRev: 2, navEdit: prior, subset: { mobileNav: "drawer" } }
+  client.receive({ ...snapshot, type: "prefs_saved", id: prior, persisted: false })
+  client.receive({ ...snapshot, type: "prefs_changed", persisted: false })
+  client.receive({ ...snapshot, type: "prefs_changed", navEdit: "other" })
+  client.receive({ ...snapshot, type: "prefs_changed", subset: row.subset })
+  assert.equal(cache.size, 1)
+  assert.equal(frames.length, 1)
+  client.receive({ ...snapshot, type: "prefs_changed" })
+  assert.equal(cache.size, 0)
+  assert.equal(states.at(-1), "ready")
+  client.choose("list")
+  const later = { ...row, rev: 3, navRev: 3, navEdit: frames[1].id }
+  client.receive({ ...later, type: "prefs_saved", id: frames[1].id, persisted: false })
+  client.receive({ ...snapshot, type: "prefs_changed" })
+  assert.equal(cache.size, 1)
+  client.receive({ ...snapshot, type: "prefs_changed", rev: 4, navRev: 4, navEdit: "another" })
+  assert.equal(cache.size, 0)
+  assert.equal(states.at(-1), "conflict")
+  assert.equal(frames.length, 2)
 })
 
 test("a temporary read failure never seeds defaults. Recovery wins on conflict and keeps offline edits when applicable", () => {

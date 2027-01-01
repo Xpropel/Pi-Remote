@@ -2,6 +2,8 @@
 // (PI_REMOTE_LABEL, e.g. "My Computer") is never used as a session title, and raw session IDs
 // never appear in the title slot. Verified across web, extension, relay, and legacy fallback.
 // Node >= 22.18 strips TS types natively so relative .ts imports load directly.
+import { page } from "./helpers/catalog.cjs"
+import { observeRoster, rosterQuery } from "./helpers/observe-roster.cjs"
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -9,7 +11,7 @@ import os from "node:os"
 import path from "node:path"
 import { createRequire } from "node:module"
 import { createJiti } from "jiti"
-import { UNTITLED_SESSION_TITLE, sessionTitleOf } from "../ui/src/relay/titleText.ts"
+import { UNTITLED_SESSION_TITLE, roomTitle, sessionTitleOf } from "../ui/src/relay/titleText.ts"
 import { mergeDeviceSessions } from "../ui/src/relay/devices.ts"
 import { attentionRoomTitle } from "../ui/src/relay/attention.ts"
 import { lazyRoomFromRow } from "../ui/src/relay/lazySession.ts"
@@ -131,9 +133,13 @@ test("attentionTitledBySessions: leaves device-offline, mismatched device, and r
   assert.deepEqual(attentionTitledBySessions(items, sessions).map((i) => i.title), ["Mac", "Row title a", "Other device", "No row"])
 })
 
-test("useRelay.roomTitle delegates to sessionTitleOf", () => {
-  const src = fs.readFileSync(new URL("../ui/src/relay/useRelay.ts", import.meta.url), "utf8")
-  assert.match(src, /export function roomTitle\(room: RoomInfo \| null\) \{\s*return room \? sessionTitleOf\(room\) : t\("Select a session"\)/)
+test("the page and the connected session use the same fallback chain", () => {
+  assert.equal(roomTitle(null), "Select a session")
+  for (const room of [{ name: "Personal", firstMessage: "Example" }, { firstMessage: "Line 1\\nLine 2" }, { cwd: "/work" }]) {
+    assert.equal(roomTitle(room), sessionTitleOf(room))
+  }
+  const hooks = fs.readFileSync(new URL("../ui/src/chat/hooks.ts", import.meta.url), "utf8")
+  assert.match(hooks, /import \{ roomTitle \} from "@\/relay\/titleText"/)
 })
 
 /* ---------------- Extension: label excludes device label; sessionName sent separately ---------------- */
@@ -189,8 +195,9 @@ async function client(t, port, hello) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/`)
   const frames = []
   const waiters = []
+  const observe = observeRoster()
   ws.on("message", (data) => {
-    const frame = JSON.parse(data.toString())
+    const frame = observe(JSON.parse(data.toString()))
     frames.push(frame)
     for (const w of [...waiters]) {
       if (!w.pred(frame)) continue
@@ -220,19 +227,19 @@ async function client(t, port, hello) {
     },
   }
   api.send(hello)
-  await api.wait((f) => f.type === "auth_result", "auth_result")
+  api.auth = await api.wait(f => f.type === "auth_result", "auth_result")
   return api
 }
 
-const roomIn = (list, id) => (list.type === "room_list" && Array.isArray(list.rooms) ? list.rooms.find((r) => r.id === id) : undefined)
+const roomIn = (list, id) => (list.type === "roster" && Array.isArray(list.rooms) ? list.rooms.find((r) => r.id === id) : undefined)
 
 test("relay: sessionName from new extension immediately populates room_list.name; room_label updates without manifest", async (t) => {
   const relay = await bootRelay(t)
-  const extension = await client(t, relay.localPort, { type: "auth", role: "local", token: LOCAL_TOKEN })
+  const extension = await client(t, relay.localPort, { type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN })
   extension.send({ type: "room_register", room: { id: "r-new", label: "Login refactor", sessionName: "Login refactor", cwd: "D:\\pi-e2e\\s3", epoch: 1, instance: "i-new" } })
   await extension.wait((f) => f.type === "room_registered", "room_registered")
-  const viewer = await client(t, relay.viewerPort, { type: "auth", role: "viewer", token: VIEWER_TOKEN })
-  viewer.send({ type: "list_rooms" })
+  const viewer = await client(t, relay.viewerPort, { type: "auth", proto: 5, role: "viewer", token: VIEWER_TOKEN })
+  viewer.send(rosterQuery())
   await viewer.wait((f) => roomIn(f, "r-new")?.name === "Login refactor", "room_list with session name")
 
   extension.send({ type: "room_label", room: "r-new", label: "New name", sessionName: "New name" })
@@ -244,32 +251,90 @@ test("relay: legacy extension (no sessionName) and sessionName=null fall back to
   const relay = await bootRelay(t)
   const DEV = "dev-title"
   const win = await client(t, relay.localPort, {
-    type: "auth", role: "local", token: LOCAL_TOKEN, proto: 4, caps: [],
-    client: { kind: "attach", version: "4.0.0", platform: "windows" },
+    type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5, caps: [],
+    client: { kind: "attach", version: "5.0.0", platform: "windows" },
   })
-  win.send({ type: "device_register", device: { id: DEV, name: "Windows", platform: "windows", projects: [] } })
+  win.send({ type: "device_register", device: { sessionAccess: "all", id: DEV, name: "Windows", platform: "windows", projects: [] } })
   await win.wait((f) => f.type === "room_list", "device room_list")
   const beforeManifest = win.frames.length
-  win.send({
-    type: "session_manifest", deviceId: DEV, full: true, scope: "device", root: "/sessions", updatedAt: Date.now(),
-    sessions: [
+  win.send(page(win.auth.manifestBatch.generation, 1, [
       { id: "s-old", path: "/sessions/--s3--/1700000000000_s-old.jsonl", cwd: "D:\\pi-e2e\\s3", name: "Name from index", firstMessage: "Fix login page", updatedAt: Date.now() },
       { id: "s-null", path: "/sessions/--s3--/1700000000001_s-null.jsonl", cwd: "D:\\pi-e2e\\s3", name: "Index name", firstMessage: "Run test suite", updatedAt: Date.now() },
-    ],
-  })
-  await win.wait((f) => f.type === "room_list", "post-manifest room_list", 3000, beforeManifest)
-
-  const oldExt = await client(t, relay.localPort, { type: "auth", role: "local", token: LOCAL_TOKEN })
+    ], {
+    deviceId: DEV, full: true, coverage: "tree",
+  }))
+  assert.ok((await win.wait(f => f.type === "session_manifest_applied", "catalog commit", 3000, beforeManifest)).ok)
+  const oldExt = await client(t, relay.localPort, { type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN })
   oldExt.send({ type: "room_register", room: { id: "s-old", label: "My Computer", cwd: "D:\\pi-e2e\\s3", deviceId: DEV, epoch: 1, instance: "i-old" } })
   await oldExt.wait((f) => f.type === "room_registered", "room_registered")
-  const newExt = await client(t, relay.localPort, { type: "auth", role: "local", token: LOCAL_TOKEN })
+  const newExt = await client(t, relay.localPort, { type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN })
   newExt.send({ type: "room_register", room: { id: "s-null", label: "s3", sessionName: null, cwd: "D:\\pi-e2e\\s3", deviceId: DEV, epoch: 1, instance: "i-null" } })
   await newExt.wait((f) => f.type === "room_registered", "room_registered")
 
-  const viewer = await client(t, relay.viewerPort, { type: "auth", role: "viewer", token: VIEWER_TOKEN })
-  viewer.send({ type: "list_rooms" })
+  const viewer = await client(t, relay.viewerPort, { type: "auth", proto: 5, role: "viewer", token: VIEWER_TOKEN })
+  viewer.send(rosterQuery())
   const list = await viewer.wait((f) => roomIn(f, "s-old")?.online === true && roomIn(f, "s-null")?.online === true, "both rooms online")
   assert.equal(roomIn(list, "s-old").name, "Name from index")
   assert.equal(roomIn(list, "s-old").label, "My Computer", "relay preserves label verbatim; web UI ignores it for titles")
   assert.equal(roomIn(list, "s-null").name, "Index name", "null sessionName from older pi must not overwrite index name")
+})
+
+test("same-title grouping keeps workspace and title boundaries separate on every platform", () => {
+  for (const platform of ["linux", "macos", "windows"]) {
+    const rooms = [
+      oldRoom("one", { name: "build", cwd: "/dev/a", createdAt: 1 }),
+      oldRoom("two", { name: "uild", cwd: "/dev/ab", createdAt: 1 }),
+      oldRoom("three", { name: "build", cwd: "/other/a", createdAt: 1 }),
+    ]
+    assert.deepEqual(mergeDeviceSessions({ ...device, platform }, rooms, []).map(row => row.title), ["build", "uild", "build"])
+    const same = oldRoom("four", { name: "build", cwd: "/dev/a/", createdAt: 1 })
+    const next = mergeDeviceSessions({ ...device, platform }, [...rooms, same], [])
+    assert.match(next[0].title, /^build · /)
+    assert.notEqual(next[3].title, next[0].title)
+    assert.equal(next[1].title, "uild")
+    assert.equal(next[2].title, "build")
+  }
+})
+
+test("a newer generation cannot inherit the old file's title, parent, preview, model or message count", () => {
+  const old = entry("same", {
+    name: "Old title", firstMessage: "Old preview", messageCount: 200, lastModel: { modelId: "old" },
+    path: "/sessions/old.jsonl", fileRevision: "old", parentSession: "/sessions/parent.jsonl", lastThinkingLevel: "high",
+  })
+  const parent = entry("parent", { name: "Old parent", path: old.parentSession })
+  const current = oldRoom("same", { clearedAt: 25, firstMessage: "New message" })
+  const rows = mergeDeviceSessions(device, [current], [old, parent])
+  const fresh = rows.find(row => row.id === current.id)
+  assert.equal(fresh.title, "New message")
+  assert.equal(fresh.firstMessage, "New message")
+  assert.equal(fresh.clearedAt, 25)
+  assert.equal(fresh.messageCount, 0)
+  for (const key of ["lastModel", "lastThinkingLevel", "parentLabel", "path", "fileRevision"]) assert.equal(fresh[key], undefined, key)
+  const [matching] = mergeDeviceSessions(device, [current], [{ ...old, clearedAt: 25, name: "Saved title" }])
+  assert.equal(matching.title, "Saved title")
+  assert.equal(matching.fileRevision, "old")
+})
+
+test("ambiguous filenames do not consume unrelated entries, and a direct ID keeps priority", () => {
+  const path = "file.jsonl"
+  const a = entry("a", { path: "/one/" + path, name: "A" })
+  const b = entry("b", { path: "/two/" + path, name: "B" })
+  const other = oldRoom(path, { firstMessage: "Other" })
+  for (const rows of [[a, b], [b, a]]) {
+    const merged = mergeDeviceSessions(device, [other], rows)
+    assert.equal(merged[0].title, "Other")
+    assert.deepEqual(new Set(merged.map(row => row.id)), new Set([path, "a", "b"]))
+  }
+  const direct = mergeDeviceSessions(device, [oldRoom("a"), other], [a])
+  assert.deepEqual(direct.map(row => row.title), ["A", "Other"])
+  assert.equal(mergeDeviceSessions(device, [other], [a]).length, 1)
+})
+
+test("same-second sessions stay distinguishable after punctuation folding and list reordering", () => {
+  const same = ["a-b", "ab", "AB"].map(id => oldRoom(id, { createdAt: 5, name: "Work" }))
+  const titles = rows => new Map(mergeDeviceSessions(device, rows, []).map(item => [item.id, item.title]))
+  const before = titles(same)
+  assert.equal(new Set(before.values()).size, same.length)
+  assert.deepEqual(titles([...same].reverse()), before)
+  assert.ok([...before.values()].every(title => title.startsWith("Work · ")))
 })

@@ -1,6 +1,4 @@
 import {
-  createContext,
-  useContext,
   useMemo,
   useState,
   type ComponentProps,
@@ -9,36 +7,8 @@ import {
 } from "react"
 import { ContextMenu as ContextMenuPrimitive, DropdownMenu as DropdownMenuPrimitive } from "radix-ui"
 import { cn } from "@/lib/utils"
-
-/**
- * Menu behavior layer:
- * - static: plain DOM without Radix. Used for catalogs, static menu frames, and menu-styled hover/explainer cards.
- *   Supports CSS hover highlight and Submenu hover open/close; no keyboard navigation or Esc/outside-click dismiss (handled by consumer or Radix mode).
- * - dropdown: MenuSurface renders as Radix DropdownMenu.Content (Portaled by default) inside DropdownMenu.Root;
- *   MenuItem / MenuLabel / MenuSeparator / Submenu automatically map to their DropdownMenu primitives.
- * - context: same as dropdown, mapped to Radix ContextMenu.
- */
-export type MenuKind = "static" | "dropdown" | "context"
-
-export interface MenuContextValue {
-  kind: MenuKind
-  /** Whether submenus also render through a Portal in Radix mode (follows the enclosing MenuSurface portal setting) */
-  portal: boolean
-  /** Card has dimInactive enabled: dims inactive items (#18 parent menu while submenu has focus) */
-  dim: boolean
-  /**
-   * User has moved the pointer or pressed a key inside this card. Afterwards, static forced highlight states
-   * yield to real hover/focus highlight so two rows are never highlighted at once.
-   */
-  interacted: boolean
-}
-
-const MenuContext = createContext<MenuContextValue>({ kind: "static", portal: true, dim: false, interacted: false })
-
-/** Menu child components read the enclosing card behavior layer */
-export function useMenuContext(): MenuContextValue {
-  return useContext(MenuContext)
-}
+import { MenuContext, type MenuContextValue, type MenuKind } from "./context"
+import { menuSurfaceClass, menuShadowClass } from "./styles"
 
 type DropdownContentProps = ComponentProps<typeof DropdownMenuPrimitive.Content>
 type SubContentProps = ComponentProps<typeof DropdownMenuPrimitive.SubContent>
@@ -78,30 +48,6 @@ export interface MenuSurfaceProps extends ComponentProps<"div">, RadixContentOpt
   portal?: boolean
   forceMount?: true
 }
-
-/**
- * Rounded white card + hairline stroke (0.5px outer ring in shadow token) + soft shadow. Padding 4 (--cw-menu-pad, estimated).
- * Width is controlled by the screen (className="w-[223px]"); otherwise hugs content. Shared across menus, popovers, and hover cards.
- */
-export const menuSurfaceClass =
-  "z-50 flex w-max min-w-0 flex-col rounded-(--cw-radius-popover) bg-(--cw-surface) p-[var(--cw-menu-pad,4px)] text-(length:--cw-text-md) leading-(--cw-leading-tight) text-(--cw-text) outline-none select-none"
-
-export function menuShadowClass(elevation: "menu" | "popover" = "menu"): string {
-  return elevation === "popover" ? "shadow-(--cw-shadow-popover)" : "shadow-(--cw-shadow-menu)"
-}
-
-/*
- * Menu row hover/highlight/selected fill (--cw-pi-menu-hl) and menu divider (--cw-pi-menu-divider), shared by menu-style lists.
- * Tokens live in pi-theme.css; fallback blends foreground tint (~7% light = #EDEDED, dark ~#303032).
- * Do not fall back to --cw-row-hover / --cw-divider-soft: they are nearly invisible on dark card surface #222224.
- * Class names must appear verbatim (Tailwind only generates styles for literal class names in source).
- */
-export const MENU_ROW_HL = "bg-[color:var(--cw-pi-menu-hl,color-mix(in_srgb,var(--cw-text)_7%,transparent))]"
-export const MENU_ROW_HL_HOVER = "hover:bg-[color:var(--cw-pi-menu-hl,color-mix(in_srgb,var(--cw-text)_7%,transparent))]"
-export const MENU_ROW_HL_DATA =
-  "data-[highlighted]:bg-[color:var(--cw-pi-menu-hl,color-mix(in_srgb,var(--cw-text)_7%,transparent))] data-[state=open]:bg-[color:var(--cw-pi-menu-hl,color-mix(in_srgb,var(--cw-text)_7%,transparent))]"
-export const MENU_DIVIDER_BG = "bg-[color:var(--cw-pi-menu-divider,color-mix(in_srgb,var(--cw-text)_8%,transparent))]"
-export const MENU_DIVIDER_BORDER = "border-[color:var(--cw-pi-menu-divider,color-mix(in_srgb,var(--cw-text)_8%,transparent))]"
 
 interface SurfaceImplProps extends MenuSurfaceProps {
   /** Internal: renders Submenu card as Radix SubContent */

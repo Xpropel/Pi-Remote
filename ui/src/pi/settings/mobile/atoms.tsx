@@ -757,12 +757,17 @@ export function MobileStatCard({
     <div className="sm-stat">
       <div className="sm-stat-head">
         <span className="sm-stat-label">{label}</span>
-        {delta?.text ? <span className={`sm-delta sm-delta--${delta.dir}`}>{delta.text}</span> : aside}
       </div>
       <div className="sm-stat-value">
         <span className="sm-stat-number">{value}</span>
         {unit ? <span className="sm-stat-unit">{unit}</span> : null}
       </div>
+      {(aside || delta?.text) && (
+        <div className="sm-stat-aside">
+          {delta?.text && <span className={`sm-delta sm-delta--${delta.dir}`}>{delta.text} </span>}
+          {aside}
+        </div>
+      )}
     </div>
   )
 }

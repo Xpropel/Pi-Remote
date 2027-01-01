@@ -6,17 +6,19 @@ import test from "node:test"
 import assert from "node:assert/strict"
 const _prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator")
 Object.defineProperty(globalThis, "navigator", { value: { languages: ["en-US"], language: "en-US" }, configurable: true })
-let attentionCountByDevice, attentionCountOf, attentionForRoom, attentionItemsOf, attentionRoomTitle, emptyRoomTurnTracker, forgetRoomTurnEnd, roomAttentionSeedOf, roomTurnEndsOf, roomTurnSeedsOf, seedRoomTurnEnds, trackRoomEventEdge, trackRoomListEdges, trackRoomOfflineEdge
+let attentionCountByDevice, attentionCountOf, attentionForRoom, indexRoomAttention, attentionItemsOf, attentionRoomTitle, emptyRoomTurnTracker, forgetRoomTurnEnd, forgetRoomTurnEnds, roomAttentionSeedOf, roomTurnEndsOf, roomTurnSeedsOf, seedRoomTurnEnds, trackRoomEventEdge, trackRoomListEdges, trackRoomOfflineEdge
 let attentionDotOf, parseRooms, dialogStatusPhrase, roomEventPhrase, roomStatusLine, cleanSessionTitleText, truncateCodePoints, SESSION_TITLE_MAX
 try {
   ;({
     attentionCountByDevice,
     attentionCountOf,
     attentionForRoom,
+    indexRoomAttention,
     attentionItemsOf,
     attentionRoomTitle,
     emptyRoomTurnTracker,
     forgetRoomTurnEnd,
+    forgetRoomTurnEnds,
     roomAttentionSeedOf,
     roomTurnEndsOf,
     roomTurnSeedsOf,
@@ -66,6 +68,22 @@ const DIALOGS = [
   { dialogId: "d-2", kind: "input", startedAt: 200 },
   { dialogId: "d-1", kind: "confirm", title: "Delete this file?", startedAt: 100 },
 ]
+
+test("an empty authoritative inbox skips room scans without hiding non-ledger signals", () => {
+  let reads = 0
+  const rooms = [{ ...room("room-a"), get previewOnly() { reads++; return false } }]
+  const clean = snapshot({ rooms, inbox: [] })
+  assert.deepEqual(attentionItemsOf(clean), [])
+  assert.equal(reads, 0)
+  const prompt = { kind: "confirm", title: "Answer", startedAt: 1 }
+  assert.equal(attentionItemsOf({ ...clean, uiPrompt: prompt })[0].kind, "waiting")
+  assert.equal(attentionItemsOf({ ...clean, dialogs: [{ ...prompt, dialogId: "one" }] })[0].kind, "waiting")
+  const end = { roomId: "room-b", seq: 3, at: 42, error: true }
+  assert.equal(attentionItemsOf({ ...clean, turnEnd: end })[0].kind, "error")
+  assert.equal(attentionItemsOf({ ...clean, roomTurnEnds: [end] })[0].kind, "error")
+  assert.equal(attentionItemsOf({ ...clean, selectedDevice: { ...clean.selectedDevice, online: false } })[0].kind, "device-offline")
+  assert.equal(attentionItemsOf(snapshot({ rooms: [room("room-b", { waitingPrompt: prompt })] }))[0].kind, "waiting")
+})
 
 test("multiple signals coexist: dialog + other-room error + device offline ordered stably by priority", () => {
   const items = attentionItemsOf(
@@ -656,4 +674,63 @@ test("a ledger-aware roster never announces completion based on a falling busy f
   assert.equal(seeded.ends.get("other").at, 170)
   const legacy = trackRoomListEdges(busy, [room("other", { busy: false })], "active", 200)
   assert.equal(legacy.ends.size, 1)
+})
+
+test("a repeated or reordered busy roster preserves the tracker until an actual edge or removal", () => {
+  const before = trackRoomListEdges(emptyRoomTurnTracker(), roomsWith(false), "room-a", 1, true)
+  const same = trackRoomListEdges(before, roomsWith(false).reverse(), "room-a", 2, true)
+  assert.equal(same, before)
+  const fewer = trackRoomListEdges(before, [room("room-a", { busy: false })], "room-a", 3, true)
+  assert.notEqual(fewer, before)
+  assert.equal(fewer.busy.has("room-b"), false)
+  assert.equal(before.busy.has("room-b"), true)
+  const replaced = trackRoomListEdges(before, [room("other", { busy: true }), room("room-a", { busy: false })], "room-a", 4, true)
+  assert.deepEqual([...replaced.busy].sort(), [["other", true], ["room-a", false]])
+  assert.deepEqual([...before.busy], [["room-a", false], ["room-b", false]])
+})
+
+test("bulk retirement preserves newer receipts and other rooms without copying unrelated turn state", () => {
+  const initial = trackRoomListEdges(emptyRoomTurnTracker(), roomsWith(true), "", 1, true)
+  const seeded = seedRoomTurnEnds(initial, [
+    { roomId: "room-a", kind: "done", at: 20 },
+    { roomId: "room-b", kind: "error", at: 10 },
+    { roomId: "other", kind: "done", at: 30 },
+  ], "")
+  assert.equal(seeded.busy, initial.busy)
+  assert.equal(initial.ends.size, 0)
+  const older = { roomId: "room-a", at: 19 }
+  assert.equal(forgetRoomTurnEnds(seeded, [older, "missing"]), seeded)
+  const next = forgetRoomTurnEnds(seeded, [older, { roomId: "room-b", at: 10 }, "room-b"])
+  assert.deepEqual([...next.ends.keys()], ["room-a", "other"])
+  assert.equal(next.ends.get("other"), seeded.ends.get("other"))
+  assert.equal(next.seq, seeded.seq)
+  for (const k of ["busy", "aborted", "errored"]) assert.equal(next[k], seeded[k])
+  const cleared = forgetRoomTurnEnds(next, new Set(["room-a", "other"]))
+  assert.equal(cleared.ends.size, 0)
+  assert.equal(next.ends.size, 2)
+  assert.equal(seeded.ends.size, 3)
+  assert.equal(forgetRoomTurnEnd(next, "room-a").busy, seeded.busy)
+})
+
+test("indexed attention preserves first-match urgency across device copies, missing device IDs and offline notices", () => {
+  const items = [
+    { kind: "device-offline", roomId: "work", deviceId: "desk" },
+    { kind: "waiting", roomId: "work", deviceId: "laptop" },
+    { kind: "error", roomId: "work", deviceId: "desk" },
+    { kind: "done", roomId: "work", deviceId: null },
+    { kind: "done", roomId: "work", deviceId: "phone" },
+    { kind: "error", roomId: "work", deviceId: "desk" },
+    { kind: "error", roomId: "other", deviceId: "phone" },
+    { kind: "done", roomId: "", deviceId: null },
+  ]
+  for (let i = 0; i <= items.length; i++) {
+    for (const sample of [items.slice(i), items.slice(0, i).reverse(), [...items.slice(i), ...items.slice(0, i)]]) {
+      const lookup = indexRoomAttention(sample)
+      for (const id of ["work", "other", "", "absent"]) {
+        for (const device of [undefined, "", "desk", "laptop", "phone", "unseen"]) {
+          assert.equal(lookup(id, device), attentionForRoom(sample, id, device))
+        }
+      }
+    }
+  }
 })

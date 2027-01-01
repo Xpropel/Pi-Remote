@@ -52,6 +52,95 @@ test("mirrorMessages: keeps full branch path (including custom/summary/compactio
   assert.deepEqual(out.map((m) => m.role), ["user", "custom", "branchSummary", "compactionSummary"])
 })
 
+test("provider diagnostics are masked on live, final and mirrored messages without changing Pi history", () => {
+  const text = "401 Authorization: Bearer example-diagnostic-value\nhttps://example.invalid/path?token=link-value"
+  const content = Object.freeze([{ type: "text", text: "Keep code with token=sample as written" }])
+  const message = Object.freeze({ role: "assistant", stopReason: "error", errorMessage: text, content })
+  const entry = Object.freeze({ type: "message", id: "a", message })
+  const check = diagnostic => {
+    assert.match(diagnostic, /401/)
+    assert.doesNotMatch(diagnostic, /example-diagnostic-value|link-value/)
+  }
+  for (const event of [
+    { type: "message_end", message }, { type: "message_start", message }, { type: "turn_end", message },
+  ]) {
+    const projected = ext.projectEvent(event)
+    check(projected.message.errorMessage)
+    assert.equal(projected.message.content, content)
+  }
+  check(ext.projectEvent({ type: "entry_appended", entry }).entry.message.errorMessage)
+  check(ext.projectEvent({ type: "message_update", assistantMessageEvent: { type: "error", error: message } })
+    .assistantMessageEvent.error.errorMessage)
+  check(ext.projectEvent({ type: "message_update", assistantMessageEvent: { type: "error", error: text } })
+    .assistantMessageEvent.error)
+  for (const [type, key] of [["auto_retry_start", "errorMessage"], ["auto_retry_end", "finalError"], ["compaction_end", "errorMessage"]]) {
+    check(ext.projectEvent({ type, [key]: text })[key])
+  }
+  const mirrored = ext.mirrorMessages([entry, message])
+  for (const output of mirrored) {
+    check(output.errorMessage)
+    assert.equal(output.content, content)
+  }
+  const unchanged = { role: "assistant", stopReason: "stop", content }
+  assert.equal(ext.mirrorMessages([unchanged])[0], unchanged)
+  assert.equal(ext.projectEvent({ type: "message_end", message: unchanged }).message, unchanged)
+  assert.equal(message.errorMessage, text)
+})
+
+test("the Pi extension and browser only infer retries for transient provider failures", () => {
+  for (const [diagnostic, retryable] of [
+    ["fetch failed (Proxy response (403) !== 200 when HTTP Tunneling)", false],
+    ["CONNECT tunnel failed, response 407", false],
+    ["fetch failed", true],
+    ["503 temporarily unavailable", true],
+    ["429 insufficient_quota", false],
+    ["429 Too Many Requests", true],
+    ["401 invalid_api_key", false],
+    ["maximum context length exceeded", false],
+  ]) {
+    const bridge = new ext.Bridge()
+    bridge.roomId = "A"
+    bridge.connected = true
+    bridge.authed = true
+    bridge.ws = { bufferedAmount: 0, send() {}, close() {} }
+    bridge.forward({ type: "message_end", message: {
+      role: "assistant", content: [], stopReason: "error", errorMessage: diagnostic,
+    } })
+    assert.equal(!!bridge.pendingRetryError, retryable, diagnostic)
+    bridge.stop()
+  }
+})
+
+test("projectEvent: measure tool update details once and preserve the exact serialized boundary", () => {
+  const { HEAVY_FIELD_CHARS } = jiti(new URL("../extension/src/constants.ts", import.meta.url).pathname)
+  const update = (details) => {
+    const partialResult = Object.freeze({ content: [{ type: "text", text: "stream" }], details })
+    const event = Object.freeze({ type: "tool_execution_update", partialResult })
+    const result = ext.projectEvent(event).partialResult
+    assert.equal(partialResult.details, details)
+    assert.equal(result.content[0].text, "stream")
+    return result.details
+  }
+  const fits = ["x".repeat(HEAVY_FIELD_CHARS - 4)]
+  assert.equal(JSON.stringify(fits).length, HEAVY_FIELD_CHARS)
+  assert.equal(update(fits), fits)
+
+  // Some Pi tools materialize their details lazily. A second serialization
+  // would both repeat the work and report the size of a different snapshot.
+  let calls = 0
+  const details = {
+    toJSON() { return ++calls === 1 ? "x".repeat(HEAVY_FIELD_CHARS - 1) : null },
+  }
+  assert.deepEqual(update(details), {
+    omitted: true, kind: "object", length: undefined, chars: HEAVY_FIELD_CHARS + 1,
+  })
+  assert.equal(calls, 1)
+
+  const circular = []
+  circular.push(circular)
+  assert.deepEqual(update(circular), { omitted: true, kind: "array", length: 1, chars: Number.MAX_SAFE_INTEGER })
+})
+
 test("projectEvent: turn_end omits O(session) context and replaces large images without mutating source objects", () => {
   const image = { type: "image", mimeType: "image/png", data: bigPng }
   const message = { role: "assistant", content: [{ type: "text", text: "hi" }] }
@@ -353,18 +442,20 @@ test("alignTail: identical head/tail segment must not match as synced unless tai
   assert.equal(b.alignTail(L, info), 4)
 })
 
-test("fails oldest pending delivery beyond 50 and fails pending deliveries on stop", () => {
+test("retires the oldest outstanding receipt beyond 50 as unconfirmed and cancels remaining sends on stop", () => {
   const b = new ext.Bridge()
   b.roomId = "A"
   b.connected = true
   b.authed = true
   const sent = []
   b.ws = { bufferedAmount: 0, send(s) { sent.push(JSON.parse(s)) }, close() {} }
-  for (let i = 0; i < 51; i++) b.watchDelivery("m" + i)
+  for (let i = 0; i < 51; i++) b.watchDelivery("m" + i, "send-" + i)
   assert.equal(b.pendingDeliveries.length, 50)
   assert.equal(b.pendingDeliveries[0].text, "m1")
-  const failed = sent.filter((m) => m.type === "event" && m.event && m.event.type === "remote_message_failed")
-  assert.ok(failed.some((m) => m.event.text === "m0"))
+  const unconfirmed = sent.filter(m => m.event?.type === "remote_message_unknown")
+  assert.deepEqual(unconfirmed.map(m => m.event.cid), ["send-0"])
+  assert.equal(unconfirmed[0].event.text, undefined)
+  assert.equal(sent.some(m => m.event?.type === "remote_message_failed"), false)
   b.watchDelivery("bye")
   b.stop()
   const closed = sent.filter((m) => m.type === "event" && m.event && m.event.type === "remote_message_failed" && m.event.text === "bye")
@@ -381,7 +472,11 @@ test("delivery confirmation avoids false positives; session switch fails pending
   b.ws = { bufferedAmount: 0, send(s) { sent.push(JSON.parse(s)) } }
   b.ctx = { sessionManager: { getEntries() { return [] }, getBranch() { return [] } } }
 
-  b.watchDelivery("ok")
+  b.pi = { sendUserMessage(text) {
+    b.noteQueuedInput({ type: "input", text, source: "extension" })
+    b.trackDelivery({ type: "before_agent_start", prompt: text })
+  } }
+  b.deliverText("ok", "steer", [], "c-ok")
   b.trackDelivery({ type: "message_end", message: { role: "user", content: "ok, I will handle it" } })
   assert.equal(b.pendingDeliveries.length, 1)
   b.trackDelivery({ type: "message_end", message: { role: "user", content: "ok\n\n[Image: original 100x100, displayed at 50x50.]" } })
@@ -395,6 +490,7 @@ test("delivery confirmation avoids false positives; session switch fails pending
   assert.equal(b.pendingDeliveries.length, 0)
 
   b.roomId = "A"
+  b.ctx.sessionManager.sessionId = "A"
   let release
   const gate = new Promise((r) => { release = r })
   const calls = []
@@ -407,6 +503,7 @@ test("delivery confirmation avoids false positives; session switch fails pending
   await new Promise((r) => setImmediate(r))
   b.runCommand({ id: "2", room: "A", command: "set_session_name", args: { name: "x" }, timeoutMs: 30000 })
   b.roomId = "B"
+  b.ctx.sessionManager.sessionId = "B"
   release()
   const deadline = Date.now() + 1000
   while (!sent.some((m) => m.type === "command_result" && m.id === "2") && Date.now() < deadline) {
@@ -452,7 +549,7 @@ test("oversizeFallback: oversized command_result explicitly errors instead of dr
   const out = ext.oversizeFallback({ type: "command_result", room: "r", id: "c1", ok: true, data: { big: 1 } }, 20 * 1024 * 1024)
   assert.equal(out.ok, false)
   assert.equal(out.id, "c1")
-  assert.equal(out.code, "payload_too_large", "err.v4: degraded failure reply must include protocol code")
+  assert.equal(out.code, "payload_too_large", "err.v5: degraded failure reply must include protocol code")
   assert.ok(out.code in ext.PROTOCOL.errors)
   assert.match(out.error, /Result is too large/)
 })
@@ -565,24 +662,12 @@ test("public ws:// warning: quiet for loopback/wss, warns without refusing non-l
   assert.equal(ext.insecureRelayWarning("not a url"), null)
 })
 
-test("list_sessions only enforces path jail: ../ escapes return empty without reading outside files", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-only-"))
-  const inside = path.join(dir, "2026-01-01T00-00-00-000Z_s1.jsonl")
-  fs.writeFileSync(inside, '{"type":"session","id":"s1"}\n', "utf8")
-  const outside = path.join(os.tmpdir(), "pi-only-secret.jsonl")
-  fs.writeFileSync(outside, "SECRET-SHOULD-NOT-BE-READ", "utf8")
+test("a room cannot list saved sessions or use the old single-file lookup", async () => {
   const b = new ext.Bridge()
-  b.ctx = { sessionManager: { getSessionDir: () => dir, sessionFile: inside, getBranch: () => [], getEntries: () => [] } }
-  b.ws = { bufferedAmount: 0, send() {} }
-  // Exercises fs fallback path (no real pi package in test).
-  const ok = await b.executeCommand("list_sessions", { only: "2026-01-01T00-00-00-000Z_s1.jsonl" })
-  assert.equal(ok.sessions.length, 1)
-  const escaped = await b.executeCommand("list_sessions", { only: "../pi-only-secret.jsonl" })
-  assert.deepEqual(escaped.sessions, [], "traversal must return empty instead of reading outside files")
-  const abs = await b.executeCommand("list_sessions", { only: outside })
-  assert.deepEqual(abs.sessions, [], "absolute path escape must also return empty")
-  fs.rmSync(dir, { recursive: true, force: true })
-  fs.rmSync(outside, { force: true })
+  b.ctx = { sessionManager: { getSessionDir: () => assert.fail("must not touch unrelated files") } }
+  for (const only of ["2026-01-01T00-00-00-000Z_s1.jsonl", "../outside.jsonl", "/outside.jsonl"]) {
+    await assert.rejects(b.executeCommand("list_sessions", { only }), { code: "unknown_command" })
+  }
 })
 
 test("auth failure: no reconnect entry (onclose / 5s poll / scheduleReconnect / connect) opens a new socket", () => {
@@ -666,15 +751,13 @@ test("delivery watch: synchronous inject failure removes only the newly register
   for (const p of b.pendingDeliveries.splice(0)) clearTimeout(p.timer)
 })
 
-test("legacy relay without room_label: falls back to room_register for future renames", () => {
+test("an unknown reply cannot convert a label edit into a new room registration", () => {
   const b = new ext.Bridge()
   const sent = []
-  b.send = (frame) => sent.push(frame)
+  b.send = frame => sent.push(frame)
   b.roomId = "r1"
-  b.roomPayload = () => ({ id: "r1", label: "New Name" })
   b.handle({ type: "error", code: "unknown_type", message: "Unknown message type: room_label" })
-  assert.equal(b.noRoomLabel, true)
-  assert.equal(sent.at(-1).type, "room_register")
+  assert.deepEqual(sent, [])
 })
 
 test("taskListFromDetails: normalizes todo tool details (text/done -> content/status; empty array clears)", () => {
@@ -958,7 +1041,7 @@ test("get_host_diag: returns full shape, attach verdict, error codes, and redact
     }
   })
   const expiresAt = Date.now() + 3600 * 1000
-  fs.writeFileSync(attachFile, JSON.stringify({ pid: process.pid, deviceId: "diag-dev", expiresAt }))
+  fs.writeFileSync(attachFile, JSON.stringify({ pid: process.pid, deviceId: "diag-dev", sessionAccess: "all", expiresAt }))
   process.env.PI_REMOTE_ATTACH_FILE = attachFile
   process.env.PI_REMOTE_DEVICE_ID = "diag-dev"
   delete process.env.PI_REMOTE_ALWAYS_ONLINE
@@ -983,7 +1066,7 @@ test("get_host_diag: returns full shape, attach verdict, error codes, and redact
   assert.equal(diag.nodeVersion, process.version)
   assert.equal(diag.platform, ext.platformId(process.platform))
   assert.equal(diag.arch, process.arch)
-  assert.equal(diag.extensionVersion, "4.0.0")
+  assert.equal(diag.extensionVersion, "5.0.0")
   assert.ok(diag.piVersion === null || typeof diag.piVersion === "string")
   assert.deepEqual(Object.keys(diag).sort(), ["arch", "attach", "extensionVersion", "logTail", "nodeVersion", "piVersion", "platform", "recentErrors", "seal", "tap"].sort())
   // D-5: the seal block is part of the one-screen diagnostics; a bridge
@@ -1581,9 +1664,11 @@ test("top-level frame guard: sync throw or async rejection from handle only drop
       if (msg.type === "boom_async") return Promise.reject(new Error("async handler exploded"))
       return origHandle(msg)
     }
+    ws.onmessage({ data: JSON.stringify({ type: "command", command: "get_state" }) })
+    assert.equal(calls, 0, "business frames are ignored before authentication")
+    ws.onmessage({ data: JSON.stringify({ type: "auth_result", boot: "1f5cd779b41a", accountId: "admin", auth: "shared", ok: true, proto: 5, caps: ["sync.v3"] }) })
     assert.doesNotThrow(() => ws.onmessage({ data: JSON.stringify({ type: "boom" }) }), "sync error must not bubble out of onmessage")
     assert.doesNotThrow(() => ws.onmessage({ data: JSON.stringify({ type: "boom_async" }) }), "async rejection must also be caught")
-    ws.onmessage({ data: JSON.stringify({ type: "auth_result", ok: true, proto: 4, caps: ["sync.v3"] }) })
     assert.equal(calls, 3)
     assert.equal(b.authed, true, "subsequent valid frame processes normally")
     assert.equal(b.authTimer, null, "auth deadline cleared after successful auth")
@@ -2163,7 +2248,7 @@ test("factory gate: key file for a different deviceId -> returns early", (t) => 
   assert.equal(handlers.has("session_start"), false, "a key file issued for another device must not open the gate")
 })
 
-test("get_available_models: available entries carry thinkingLevels computed from the raw registry model; the full models list does not", async () => {
+test("get_available_models: only runtime choices with thinking levels are projected", async () => {
   const b = new ext.Bridge()
   // rawFull pins its levels with an explicit array; rawMapped only exposes them
   // through thinkingLevelMap (xhigh mapped to null -> dropped, max mapped to a
@@ -2185,9 +2270,7 @@ test("get_available_models: available entries carry thinkingLevels computed from
   assert.equal(res.available[0].id, "m-full")
   assert.equal(res.available[0].modelId, "m-full")
   assert.equal(res.available[1].provider, "p1")
-  // The full catalogue stays lean: no thinkingLevels on models entries.
-  assert.equal(res.models.length, 3)
-  for (const entry of res.models) assert.equal("thinkingLevels" in entry, false)
+  assert.deepEqual(res.models, [])
 })
 
 test("get_available_models: paired defaultProvider/defaultModel in settings surface as top-level defaultModel", async () => {
@@ -2220,7 +2303,7 @@ test("get_available_models: defaultModel is omitted when the pair is incomplete 
   }
 })
 
-test("get_available_models: models.json fallback creates no available field but still attaches a readable defaultModel", async () => {
+test("get_available_models: no registry cannot read disk models or invent choices", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-remote-getmodels-"))
   const previous = process.env.PI_CODING_AGENT_DIR
   process.env.PI_CODING_AGENT_DIR = dir
@@ -2229,13 +2312,11 @@ test("get_available_models: models.json fallback creates no available field but 
       providers: { p9: { models: [{ id: "m9", name: "Nine", contextWindow: 9000 }] } },
     }))
     const b = new ext.Bridge()
-    b.ctx = {} // no modelRegistry -> models.json fallback path
+    b.ctx = {}
     b.pi = { getSettings: () => ({ defaultProvider: "p9", defaultModel: "m9" }) }
     const res = await b.executeCommand("get_available_models")
-    assert.equal(res.models.length, 1)
-    assert.equal(res.models[0].id, "m9")
-    assert.equal(res.models[0].provider, "p9")
-    assert.equal("available" in res, false)
+    assert.deepEqual(res.models, [])
+    assert.deepEqual(res.available, [])
     assert.deepEqual(res.defaultModel, { provider: "p9", id: "m9" })
   } finally {
     if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR
@@ -2310,8 +2391,8 @@ test("model picker compact request skips full registry and keeps provider secret
   assert.equal(compact.available.length, 1)
   assert.ok(compact.available[0].thinkingLevels.includes("max"))
   const full = await b.executeCommand("get_available_models")
-  assert.equal(reads, 1)
-  assert.equal(full.models.length, 1)
+  assert.equal(reads, 0)
+  assert.deepEqual(full, compact)
   const event = ext.projectEvent({ type: "model_select", model: raw, previousModel: raw, source: "set" })
   assert.equal(event.model.id, "local")
   assert.equal(event.previousModel.provider, "fixture")
@@ -2320,7 +2401,7 @@ test("model picker compact request skips full registry and keeps provider secret
   const none = await b.executeCommand("get_available_models", { availableOnly: true })
   assert.deepEqual(none.available, [])
   assert.deepEqual(none.models, [])
-  assert.equal(reads, 1)
+  assert.equal(reads, 0)
 })
 
 test("a current Pi plan is read from the leaf once on turn_start and never replays as running after abort", () => {

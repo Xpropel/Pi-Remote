@@ -2,247 +2,33 @@
 
 const http = require("node:http");
 const https = require("node:https");
-const net = require("node:net");
-const crypto = require("node:crypto");
-const fs = require("node:fs");
 const { once } = require("node:events");
 const path = require("node:path");
 const { makeServeWeb } = require("../relay/web");
-const { acquireDataDirLock, releaseDataDirLock } = require("../relay/dirLock");
-const { check, exact, TeamError } = require("./access");
+const { serviceLifetime } = require("./lifecycle");
+const { authLimit, clientAddress, LIMIT_MAX, LIMIT_WINDOW_MS } = require("./rate-limit");
+const { check, opaqueId, TeamError } = require("./access");
 const { openTeam, privateDir } = require("./database");
 const { TeamStore } = require("./jobs");
-const { requireAdmin } = require("./members");
+const { objectValue } = require("./protocol/schema.mjs");
+const { BASE, failure } = require("./protocol/models.mjs");
+const { local, serverOrigin } = require("./origin");
+const { originPolicy, appendVary, makeWebCspBuilder } = require("./http-policy");
+const { sockets } = require("./protocol/events.mjs");
+const { openapi } = require("./protocol/openapi.cjs");
+const { resolve, execute } = require("./routes");
 const { TeamLive } = require("./live");
 
-const api = "/team/v1/";
+const apiDescription = JSON.stringify(openapi);
 const API_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'";
-const LIMIT_MAX = 20;
-const LIMIT_WINDOW_MS = 60_000;
-const LIMIT_MAP_MAX = 4096;
-const local = host => typeof host === "string" && ["localhost","127.0.0.1","[::1]","::1"].includes(host.toLowerCase());
-const originOK = url => url.protocol === "https:" || (url.protocol === "http:" && local(url.hostname));
-// http://localhost is Capacitor's Android WebView origin (capacitor://localhost is iOS).
-// Trusting it carries no CSRF risk because auth uses explicit bearer tokens, never cookies.
-const apps = ["http://localhost", "capacitor://localhost"];
-
-function serverOrigin(value) {
-  try {
-    const clean = value.trim().replace(/\/?\?team=1$/, "");
-    const url = new URL(clean);
-    check(originOK(url) && /^https?:\/\/[^/?#@\\\s]+\/?$/i.test(clean), "invalid_origin");
-    return url.origin;
-  } catch { throw new TeamError("invalid_origin"); }
-}
-
-function originPolicy(tls, publicOrigin, allowedOrigins) {
-  const canonical = publicOrigin && serverOrigin(publicOrigin);
-  // apps includes http://localhost (Capacitor Android WebView origin); safe with bearer-token auth.
-  const trusted = new Set([...apps, ...allowedOrigins.map(serverOrigin)]);
-  return req => {
-    try {
-      const origin = req.headers.origin;
-      const direct = new URL((tls ? "https://" : "http://") + req.headers.host);
-      // Explicit reverse proxy configuration supersedes the upstream Host.
-      const own = canonical || (originOK(direct) && direct.origin);
-      return !!own && (origin === undefined || origin === own || trusted.has(origin));
-    } catch { return false; }
-  };
-}
-
-function ipv6Prefix64(ip) {
-  const lower = ip.toLowerCase();
-  const groupWidth = groups => groups.reduce((total, g) => total + (g.includes(".") ? 2 : 1), 0);
-  const [head, tail] = lower.split("::");
-  const headGroups = head ? head.split(":") : [];
-  const tailGroups = tail ? tail.split(":") : [];
-  const groups = tail === undefined
-    ? headGroups
-    : [...headGroups, ...Array(8 - groupWidth(headGroups) - groupWidth(tailGroups)).fill("0"), ...tailGroups];
-  return groups.slice(0, 4).map(g => parseInt(g, 16).toString(16)).join(":") + "::/64";
-}
-
-function parseIpCandidate(raw) {
-  if (typeof raw !== "string") return "";
-  let value = raw.trim();
-  if (!value) return "";
-  if (value.startsWith("[")) {
-    const end = value.indexOf("]");
-    if (end === -1) return "";
-    const after = value.slice(end + 1);
-    if (after && !/^:\d{1,5}$/.test(after)) return "";
-    value = value.slice(1, end);
-  } else if (net.isIP(value) === 0) {
-    const v4Port = /^(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})$/.exec(value);
-    if (!v4Port || Number(v4Port[2]) > 65535) return "";
-    value = v4Port[1];
-  }
-  const family = net.isIP(value);
-  if (family === 0) return "";
-  if (family === 6) {
-    const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(value);
-    if (mapped && net.isIPv4(mapped[1])) return mapped[1];
-    return value === "::1" ? "::1" : ipv6Prefix64(value);
-  }
-  return value;
-}
-
-function clientAddress(req, trustProxy = false) {
-  const peer = parseIpCandidate(req?.socket?.remoteAddress) || "unknown";
-  if (!trustProxy) return peer;
-  const xff = req?.headers?.["x-forwarded-for"];
-  const rawXff = Array.isArray(xff) ? xff.join(",") : (typeof xff === "string" ? xff : "");
-  if (rawXff.trim()) {
-    const hops = rawXff.split(",").map(h => h.trim()).filter(Boolean);
-    const rightmost = hops.length ? parseIpCandidate(hops[hops.length - 1]) : "";
-    return rightmost || peer;
-  }
-  const xri = req?.headers?.["x-real-ip"];
-  const rawXri = Array.isArray(xri) ? xri[0] : xri;
-  if (typeof rawXri === "string" && rawXri.trim()) {
-    return parseIpCandidate(rawXri) || peer;
-  }
-  return peer;
-}
-
-function makeBucketStore(nowFn, maxAttempts = LIMIT_MAX, windowMs = LIMIT_WINDOW_MS) {
-  const attempts = new Map();
-  function evictExpired(now) {
-    for (const [key, entry] of attempts) {
-      if (entry.end <= now) attempts.delete(key);
-    }
-  }
-  function get(key, create) {
-    const now = nowFn();
-    const current = attempts.get(key);
-    if (current && current.end > now) return current;
-    if (current) attempts.delete(key);
-    if (!create) return null;
-    if (attempts.size >= LIMIT_MAP_MAX) evictExpired(now);
-    if (attempts.size >= LIMIT_MAP_MAX) {
-      let victim;
-      for (const [candidate, entry] of attempts) {
-        if (entry.count < maxAttempts) { victim = candidate; break; }
-      }
-      attempts.delete(victim ?? attempts.keys().next().value);
-    }
-    const entry = { count: 0, end: now + windowMs };
-    attempts.set(key, entry);
-    return entry;
-  }
-  return {
-    blocked: key => (get(key, false)?.count || 0) >= maxAttempts,
-    fail: key => { get(key, true).count++; },
-    size: () => attempts.size,
-  };
-}
-
-function authLimit({ trustProxy = false, now = Date.now, max = LIMIT_MAX, windowMs = LIMIT_WINDOW_MS } = {}) {
-  const surfaces = {
-    login: makeBucketStore(now, max, windowMs),
-    admin: makeBucketStore(now, max, windowMs),
-    ws: makeBucketStore(now, max, windowMs),
-  };
-  const bucket = surface => surfaces[surface] || surfaces.login;
-  return {
-    address: req => clientAddress(req, trustProxy),
-    blocked: (surface, key) => bucket(surface).blocked(key),
-    fail: (surface, key) => { bucket(surface).fail(key); },
-    size: surface => bucket(surface).size(),
-  };
-}
-
+/** @param {Record<string, unknown> | null} body */
 const hasProof = body => typeof body?.proof === "string" && body.proof.trim().length > 0;
 
-function appendVary(res, token) {
-  const existing = res.getHeader("Vary");
-  const values = (Array.isArray(existing) ? existing.join(",") : String(existing || ""))
-    .split(",")
-    .map(v => v.trim())
-    .filter(Boolean);
-  if (!values.some(v => v.toLowerCase() === token.toLowerCase())) {
-    values.push(token);
-    res.setHeader("Vary", values.join(", "));
-  }
-}
-
-function makeWebCspBuilder(webRoot, canonical, allowedOrigins, tls) {
-  const indexFile = path.join(webRoot, "index.html");
-  let cached = { key: "", hashes: [] };
-  const trustedOrigins = allowedOrigins.map(serverOrigin);
-  function inlineScriptHashes() {
-    try {
-      const stat = fs.statSync(indexFile);
-      const key = `${stat.ino}:${stat.mtimeMs}:${stat.size}`;
-      if (cached.key === key) return cached.hashes;
-      const html = fs.readFileSync(indexFile, "utf8");
-      const hashes = [];
-      const re = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
-      let match;
-      while ((match = re.exec(html))) {
-        if (/\bsrc\s*=/i.test(match[1])) continue;
-        const normalized = match[2].replace(/\r\n?/g, "\n");
-        const hash = crypto.createHash("sha256").update(normalized, "utf8").digest("base64");
-        hashes.push(`'sha256-${hash}'`);
-      }
-      cached = { key, hashes };
-      return hashes;
-    } catch {
-      cached = { key: "", hashes: [] };
-      return [];
-    }
-  }
-  return req => {
-    const scripts = ["'self'", ...inlineScriptHashes()].join(" ");
-    const connect = new Set(["'self'"]);
-    if (canonical) {
-      connect.add(canonical.replace(/^http/, "ws"));
-    } else if (typeof req?.headers?.host === "string") {
-      try {
-        const direct = new URL((tls ? "https://" : "http://") + req.headers.host);
-        if (originOK(direct)) connect.add(direct.origin.replace(/^http/, "ws"));
-      } catch { /* ignore invalid Host */ }
-    }
-    for (const origin of trustedOrigins) {
-      connect.add(origin);
-      connect.add(origin.replace(/^http/, "ws"));
-    }
-    // The hosted web shell lets users enter any valid separate team origin (https/wss, or loopback http/ws
-    // matching teamOrigin()). Each target team server still enforces its own Origin allowlist and bearer auth;
-    // API responses keep strict API_CSP and remote cleartext http:/ws: remain blocked.
-    for (const source of [
-      "https:",
-      "wss:",
-      "http://localhost:*",
-      "http://127.0.0.1:*",
-      "http://[::1]:*",
-      "ws://localhost:*",
-      "ws://127.0.0.1:*",
-      "ws://[::1]:*",
-    ]) {
-      connect.add(source);
-    }
-    return [
-      "default-src 'self'",
-      `script-src ${scripts}`,
-      "style-src 'self' 'unsafe-inline'",
-      "img-src 'self' data: blob:",
-      "font-src 'self' data:",
-      "media-src 'self' blob:",
-      "manifest-src 'self'",
-      "worker-src 'self' blob:",
-      `connect-src ${[...connect].join(" ")}`,
-      "object-src 'none'",
-      "base-uri 'none'",
-      "frame-ancestors 'none'",
-      "form-action 'self'",
-    ].join("; ");
-  };
-}
-
+/** @param {http.IncomingMessage} req @param {number} limit @returns {Promise<Record<string, unknown>>} */
 async function readBody(req, limit) {
   check(/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers["content-type"] || ""), "json_required", 415);
   check(!req.headers["content-length"] || Number(req.headers["content-length"]) <= limit, "too_large", 413);
+  /** @type {Buffer[]} */
   const chunks = [];
   let length = 0;
   for await (const chunk of req) {
@@ -251,135 +37,70 @@ async function readBody(req, limit) {
     chunks.push(chunk);
   }
   try {
-    const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
-    check(parsed && Object.getPrototypeOf(parsed) === Object.prototype);
+    /** @type {unknown} */
+    const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, length)));
+    check(objectValue(parsed));
     return parsed;
   } catch { throw new TeamError("invalid"); }
 }
 
-function cursor(url) {
-  const before = url.searchParams.get("before");
-  if (before === null) return Number.MAX_SAFE_INTEGER;
-  check(/^\d+$/.test(before) && Number.isSafeInteger(Number(before)) && Number(before) > 0);
-  return Number(before);
-}
-
-function online(data, live) {
-  return { ...data, projects: data.projects.map(p => ({ ...p, online: live.online(p.id) })) };
-}
-
-// All calls after body parsing execute synchronously. Resolve the principal
-// here, never before waiting for the body or via an ID supplied by the UI.
-function route(store, live, limiter, req, url, body, context) {
-  const path = url.pathname.slice(api.length);
-  const action = req.method + " " + path;
-  const { id, name } = store.db.team();
-  const policy = result => { live.policy(); return result; };
-  if (action === "GET info") return { mode: "team", version: 1, id, name };
-  if (action === "POST login") {
-    const result = store.login(body);
-    live.policy();
-    return result;
-  }
-  if (action === "POST join") return policy(store.join(body));
-  if (action === "POST host/inspect" || action === "POST host/enroll") {
-    check(req.headers.origin === undefined, "forbidden", 403);
-    if (path === "host/enroll") return policy(store.enroll(body));
-    exact(body, ["code"]);
-    return store.findRegistration(body.code);
-  }
-
-  const actor = store.session(/^Bearer (\S+)$/.exec(req.headers.authorization || "")?.[1]);
-  check(actor, "unauthorized", 401);
-  context.actor = actor.id;
-  if (hasProof(body)) check(!limiter.blocked("admin", actor.id), "slow_down", 429);
-  if (action === "GET self") return online(store.self(actor), live);
-  if (action === "POST logout") {
-    exact(body, []);
-    store.logout(actor);
-    return policy({});
-  }
-  if (action === "GET members") return online(store.roster(actor), live);
-  if (action === "GET audit") {
-    requireAdmin(actor);
-    return { entries: store.db.auditPage(cursor(url)) };
-  }
-  if (action === "POST invites") return policy(store.invite(actor, body));
-  if (action === "POST projects") return policy(store.propose(actor, body));
-
-  const [resource, target, operation, child, ...rest] = path.split("/");
-  check(!rest.length && /^[a-f0-9]{32}$/.test(target), "missing", 404);
-  const method = req.method;
-  const update = (project, result) => {
-    live.refresh(project);
-    live.pump();
-    return result;
-  };
-  if (resource === "members" && child === undefined) {
-    if (method === "PATCH" && operation === undefined) return policy(store.edit(actor, target, body));
-    if (method === "POST" && operation === "reset") return policy(store.reset(actor, target, body));
-  }
-  if (resource === "projects") {
-    if (operation === undefined) {
-      if (method === "GET") return { ...store.overview(actor, target), pending: store.pending(actor, target) };
-      if (method === "DELETE") return policy(store.removeProject(actor, target, body));
-    }
-    if (method === "POST" && operation === "renew" && child === undefined) return policy(store.renewProject(actor, target, body));
-    if (method === "GET" && operation === "files" && /^[a-f0-9]{32}$/.test(child)) return store.file(actor, target, child);
-    if (method === "POST" && operation === "sessions" && child === undefined) return update(target, store.start(actor, target, body));
-  }
-  if (resource === "sessions" && child === undefined) {
-    if (operation === undefined && method === "GET") return store.history(actor, target, cursor(url));
-    const { project } = store.thread(actor, target);
-    if (operation === undefined && method === "DELETE") return update(project.id, store.removeThread(actor, target, body));
-    if (operation === "messages" && method === "POST") return update(project.id, store.submit(actor, target, body));
-  }
-  if (resource === "jobs" && operation === undefined && method === "POST") {
-    const result = store.decide(actor, target, body);
-    return update(store.db.one("SELECT project FROM jobs WHERE id=?", target).project, result);
-  }
-  throw new TeamError("missing", 404);
-}
-
+/** @param {http.ServerResponse} res @param {number} status @param {unknown} data */
 function reply(res, status, data) {
-  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-  res.end(JSON.stringify(data));
+  const body = Buffer.from(JSON.stringify(data));
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Content-Length": body.length,
+  });
+  res.end(body);
 }
 
-async function startTeamServer({ dir, host = "127.0.0.1", port = 8443, tls, publicOrigin, allowedOrigins = [], trustProxy = false, securityHeaders = true, requireAdminProof = false, rateLimitMax = LIMIT_MAX, rateLimitWindowMs = LIMIT_WINDOW_MS }) {
+/**
+ * @typedef {{dir: string, host?: string, port?: number, tls?: {cert: Buffer | string, key: Buffer | string},
+ *   publicOrigin?: string, allowedOrigins?: readonly string[], trustProxy?: boolean, securityHeaders?: boolean,
+ *   requireAdminProof?: boolean, rateLimitMax?: number, rateLimitWindowMs?: number}} ServerOptions
+ * @param {ServerOptions} options
+ */
+async function startTeamServer({ dir, host = "127.0.0.1", port = 8443, tls, publicOrigin, allowedOrigins = [], trustProxy = false, securityHeaders = true, requireAdminProof = true, rateLimitMax = LIMIT_MAX, rateLimitWindowMs = LIMIT_WINDOW_MS }) {
   check(local(host) || tls?.cert && tls?.key, "tls_required");
-  check(typeof trustProxy === "boolean");
+  check(typeof trustProxy === "boolean" && typeof requireAdminProof === "boolean");
   const canonical = publicOrigin && serverOrigin(publicOrigin);
-  const allowed = originPolicy(tls, publicOrigin, allowedOrigins);
-  const locks = acquireDataDirLock(privateDir(dir));
+  const allowed = originPolicy(tls, canonical, allowedOrigins);
   const webRoot = path.resolve(__dirname, "../web");
-  const serve = makeServeWeb(webRoot, { securityHeaders: false });
-  const webCsp = makeWebCspBuilder(webRoot, canonical, allowedOrigins, tls);
+  const serve = makeServeWeb(webRoot, {
+    securityHeaders: false,
+    contentSecurityPolicy: securityHeaders ? makeWebCspBuilder(webRoot, canonical, allowedOrigins, tls) : undefined,
+  });
   const limiter = authLimit({ trustProxy, max: rateLimitMax, windowMs: rateLimitWindowMs });
-  let db, live, server, closing;
-  const close = () => closing ||= (async () => {
-    live?.close();
-    if (server?.listening) {
-      const drained = new Promise(resolve => server.close(resolve));
-      server.closeAllConnections();
-      await drained;
-    }
-    try { db?.close(); } finally { releaseDataDirLock(locks); }
-  })();
+  const lifetime = serviceLifetime(privateDir(dir, { create: false }));
+  const { close, resources } = lifetime;
   try {
-    db = openTeam(dir);
-    const store = new TeamStore(db, { requireAdminProof: requireAdminProof === true });
-    live = new TeamLive(store, limiter);
+    const db = resources.db = openTeam(dir, { migrate: false });
+    const store = new TeamStore(db, { requireAdminProof });
+    // Reserve the listener before making persistent changes. No HTTP or
+    // WebSocket handler runs until the synchronous startup transaction commits.
+    const server = resources.server = tls ? https.createServer({ minVersion: "TLSv1.2", ...tls }) : http.createServer();
+    server.requestTimeout = 30_000;
+    server.headersTimeout = 15_000;
+    server.listen(port, host);
+    await once(server, "listening");
+    const address = server.address();
+    check(address && typeof address !== "string", "unavailable", 503);
+    const live = resources.live = new TeamLive(store, limiter);
+    db.prepareWriter(() => store.reconcile());
+
+    /** @param {http.IncomingMessage} req @param {http.ServerResponse} res */
     const handler = async (req, res) => {
       if (securityHeaders !== false) {
         res.setHeader("X-Content-Type-Options", "nosniff");
         res.setHeader("Referrer-Policy", "no-referrer");
         res.setHeader("X-Frame-Options", "DENY");
       }
-      const context = {};
+      const requestId = opaqueId();
+      /** @type {import("./request.mjs").RequestContext | undefined} */
+      let active;
+      let durable = false;
       const address = limiter.address(req);
       try {
-        check(req.url.startsWith("/") && !req.url.startsWith("//"));
+        check(req.url && req.url.startsWith("/") && !req.url.startsWith("//"));
         const url = new URL(req.url, "http://localhost");
         if (!url.pathname.startsWith("/team/")) {
           if (url.pathname === "/healthz") {
@@ -391,15 +112,16 @@ async function startTeamServer({ dir, host = "127.0.0.1", port = 8443, tls, publ
             res.writeHead(302, { Location: "/?team=1", "Cache-Control": "no-store" });
             return res.end();
           }
-          if (securityHeaders !== false) res.setHeader("Content-Security-Policy", webCsp(req));
           return serve(req, res);
         }
         if (securityHeaders !== false) res.setHeader("Content-Security-Policy", API_CSP);
-        check(url.pathname.startsWith(api), "missing", 404);
+        res.setHeader("X-Request-Id", requestId);
+        check(url.pathname.startsWith(BASE) && url.pathname === req.url.split("?")[0], "missing", 404);
         check(allowed(req), "origin_denied", 403);
         appendVary(res, "Origin");
         if (req.headers.origin) {
           res.setHeader("Access-Control-Allow-Origin", req.headers.origin);
+          res.setHeader("Access-Control-Expose-Headers", "Retry-After, X-Request-Id");
         }
         if (req.method === "OPTIONS") {
           res.writeHead(204, {
@@ -409,41 +131,61 @@ async function startTeamServer({ dir, host = "127.0.0.1", port = 8443, tls, publ
           });
           return res.end();
         }
-        check(["GET","POST","PATCH","DELETE"].includes(req.method), "method", 405);
-        check([...url.searchParams.keys()].every(key => key === "before" && req.method === "GET"));
-        const actionPath = url.pathname.slice(api.length);
-        const isLoginSurface = ["login","join","host/inspect","host/enroll"].includes(actionPath);
-        if (isLoginSurface) check(!limiter.blocked("login", address), "slow_down", 429);
-        const limit = actionPath === "host/enroll" ? 2400 * 1024 : 200 * 1024;
+        check(req.method && ["GET","POST","PUT","PATCH","DELETE"].includes(req.method), "method", 405);
+        if (req.method === "GET" && url.pathname === BASE + "openapi.json") {
+          check(!url.searchParams.size);
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+          return res.end(apiDescription);
+        }
+        const route = resolve(req.method, url);
+        durable = route.spec.durable;
+        if (["auth", "operator", "host"].includes(route.spec.surface)) {
+          check(!limiter.blocked("login", address), "slow_down", 429);
+        }
+        const limit = ["enrollHost", "publishSnapshots"].includes(route.operation) ? 2400 * 1024 : 200 * 1024;
         const body = req.method === "GET" ? null : await readBody(req, limit);
-        context.body = body;
-        check(!closing, "unavailable", 503);
-        reply(res, 200, route(store, live, limiter, req, url, body, context));
+        check(!lifetime.closing, "unavailable", 503);
+        const context = active = { ...route, store, live, requestId, outcome: {}, body };
+        reply(res, 200, db.withinRequest(requestId, () => execute(context, req, limiter)));
       } catch (err) {
+        const actor = active?.actor;
         const error = err instanceof TeamError ? err : new TeamError("unavailable", 503);
         if (["bad_key","bad_invite"].includes(error.code)) limiter.fail("login", address);
-        else if (error.code === "verify_key" && context.actor && hasProof(context.body)) limiter.fail("admin", context.actor);
-        if (context.actor && [403,404,409].includes(error.status)) {
-          try { db.audit(context.actor, "deny_" + error.code); } catch { /* still denied */ }
+        else if (error.code === "verify_key" && actor && hasProof(active?.body ?? null)) limiter.fail("admin", actor.id);
+        if (actor && [403,404,409].includes(error.status)) {
+          try {
+            db.withinRequest(requestId, () => db.audit(actor.id, "deny_" + error.code));
+            live.admin("audit");
+          } catch { /* still denied */ }
         }
-        if (!res.headersSent && !res.destroyed) reply(res, error.status, { error: error.code });
+        if (!res.headersSent && !res.destroyed) {
+          const limited = error.status === 429;
+          const retryable = limited || (error.status === 503 && (req.method === "GET" || req.method === "PUT" || durable));
+          /** @type {{code: string, retryable: boolean, retryAfterMs?: number}} */
+          const problem = { code: error.code, retryable };
+          if (limited) {
+            problem.retryAfterMs = actor ? limiter.remaining("admin", actor.id) : limiter.remaining("login", address);
+            res.setHeader("Retry-After", String(Math.max(1, Math.ceil(problem.retryAfterMs / 1000))));
+          }
+          const response = { ok: false, requestId, error: problem };
+          if (failure.is(response)) reply(res, error.status, response);
+          else reply(res, 503, { ...response, error: { code: "unavailable", retryable: false } });
+        }
       }
     };
-    server = tls ? https.createServer({ minVersion: "TLSv1.2", ...tls }, handler) : http.createServer(handler);
-    server.requestTimeout = 30_000;
-    server.headersTimeout = 15_000;
+    server.on("request", handler);
     server.on("upgrade", (req, socket, head) => {
-      const worker = req.url === api + "host";
-      if (closing || (!worker && req.url !== api + "events") || !allowed(req) ||
+      const worker = req.url === sockets.worker;
+      if (lifetime.closing || (!worker && req.url !== sockets.viewer) || !allowed(req) ||
           (worker && req.headers.origin !== undefined) || req.headers["sec-websocket-protocol"]) return socket.destroy();
       live.accept(req, socket, head, worker);
     });
-    server.listen(port, host);
-    await once(server, "listening");
-    store.reconcile();
-    return { port: server.address().port, close };
+    return { port: address.port, close };
   } catch (error) {
-    await close();
+    try { await close(); }
+    catch (failure) {
+      throw new AggregateError([error, failure], "Team startup and shutdown failed", { cause: error });
+    }
     throw error;
   }
 }

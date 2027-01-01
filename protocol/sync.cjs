@@ -1,5 +1,5 @@
 /**
- * Sync protocol/v4.json (single source of truth) to bundled copies:
+ * Sync protocol/v5.json (single source of truth) to bundled copies:
  *   relay/protocol.json                          relay deployments ship only the relay/ directory
  *   extension/pi-remote-sync.ts PROTOCOL block   the extension installs as a single file and cannot require repo files at runtime
  * Usage: node protocol/sync.cjs          write copies
@@ -10,7 +10,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const ROOT = path.resolve(__dirname, "..");
-const SOURCE = path.join(__dirname, "v4.json");
+const SOURCE = path.join(__dirname, "v5.json");
 const RELAY_COPY = path.join(ROOT, "relay", "protocol.json");
 const EXTENSION_SRC = path.join(ROOT, "extension", "src", "constants.ts");
 const EXTENSION = path.join(ROOT, "extension", "pi-remote-sync.ts");

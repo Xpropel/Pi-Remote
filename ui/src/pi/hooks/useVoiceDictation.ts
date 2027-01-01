@@ -3,7 +3,7 @@
  * - Prefers unified cloud STT on the relay server (hold to talk / record 16kHz PCM WAV -> POST /api/stt/transcribe -> insert into draft);
  * - Automatically falls back to the browser SpeechRecognition API when no STT key is configured on the relay.
  */
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react"
 import {
   collectRecognitionTranscript,
   dictationShortcutMatchesEvent,
@@ -15,16 +15,13 @@ import {
 import { hapticSuccess, hapticWarning } from "@/platform/haptics"
 import { startWavRecording, type WavRecordingOutput, type WavRecordingSession } from "@/platform/voice"
 import { isNativeApp } from "@/relay/relayEndpoint"
-import {
-  fetchSttConfig,
-  readCachedSttConfig,
-  subscribeSttConfigChange,
-  transcribeAudioViaRelay,
-  type SttConfigSnapshot,
-} from "@/relay/stt"
+import { fetchSttConfig, transcribeAudioViaRelay } from "@/relay/stt"
+import { useSttConfig } from "./useSttConfig"
 import { t, tpl } from "../../i18n/index.ts"
 
 export interface UseVoiceDictationOptions {
+  roomId: string | null
+  sessionId?: string
   enabled: boolean
   draft: string
   onDraftChange: (next: string) => void
@@ -53,6 +50,8 @@ export interface UseVoiceDictationResult {
 }
 
 export function useVoiceDictation({
+  roomId,
+  sessionId,
   enabled,
   draft,
   onDraftChange,
@@ -69,9 +68,9 @@ export function useVoiceDictation({
     () => speechRecognitionCtorOf(typeof window !== "undefined" ? (window as unknown as Record<string, unknown>) : null),
     [],
   )
-  const [sttConfig, setSttConfig] = useState<SttConfigSnapshot | null>(() =>
-    readCachedSttConfig({ relayUrl, token: relayToken }),
-  )
+  const active = enabled && !disabled && Boolean(roomId)
+  const configToken = active && relayAuthed ? relayToken : null
+  const sttConfig = useSttConfig(relayUrl, configToken)
   const [listening, setListening] = useState(false)
   const [transcribing, setTranscribing] = useState(false)
   const [recordingMs, setRecordingMs] = useState(0)
@@ -96,29 +95,16 @@ export function useVoiceDictation({
     onNotifyRef.current = onNotify
   })
 
-  useEffect(() => {
-    if (!relayAuthed || !relayToken) {
-      setSttConfig(null)
-      return
-    }
-    const cached = readCachedSttConfig({ relayUrl, token: relayToken })
-    if (cached) setSttConfig(cached)
+  useLayoutEffect(() => {
+    if (!configToken) return
     const ctrl = new AbortController()
-    void fetchSttConfig({ relayUrl, token: relayToken, signal: ctrl.signal })
-      .then((next) => {
-        if (!ctrl.signal.aborted) setSttConfig(next)
-      })
-      .catch(() => {
-        /* Silently fall back to browser speech when legacy relay lacks /api/stt/config */
-      })
-    const unsubscribe = subscribeSttConfigChange((next) => setSttConfig(next))
-    return () => {
-      ctrl.abort()
-      unsubscribe()
-    }
-  }, [relayAuthed, relayToken, relayUrl])
+    void fetchSttConfig({ relayUrl, token: configToken, signal: ctrl.signal }).catch(() => {
+      // Browser recognition remains available when the relay has no STT.
+    })
+    return () => ctrl.abort()
+  }, [configToken, relayUrl, sessionId])
 
-  const relayConfigured = Boolean(sttConfig?.configured && relayAuthed && relayToken)
+  const relayConfigured = Boolean(sttConfig?.configured)
   const mode: "relay" | "browser" = relayConfigured ? "relay" : "browser"
   const providerName = useMemo(() => {
     if (!sttConfig) return ""
@@ -134,10 +120,11 @@ export function useVoiceDictation({
         onNotifyRef.current?.(t("Recording too short; hold to speak and then release"), "warn")
         return
       }
-      if (!relayToken) return
+      if (!relayAuthed || !relayToken) return
       const ctrl = new AbortController()
       transcribeAbortRef.current?.abort()
       transcribeAbortRef.current = ctrl
+      transcribingRef.current = true
       setTranscribing(true)
       try {
         const res = await transcribeAudioViaRelay({
@@ -165,11 +152,12 @@ export function useVoiceDictation({
       } finally {
         if (transcribeAbortRef.current === ctrl) {
           transcribeAbortRef.current = null
+          transcribingRef.current = false
           setTranscribing(false)
         }
       }
     },
-    [relayUrl, relayToken, language],
+    [relayAuthed, relayUrl, relayToken, language],
   )
 
   const abortSession = useCallback(() => {
@@ -193,6 +181,8 @@ export function useVoiceDictation({
         // ignore abort errors after teardown
       }
     }
+    listeningRef.current = false
+    transcribingRef.current = false
     setListening(false)
     setTranscribing(false)
     setRecordingMs(0)
@@ -206,11 +196,22 @@ export function useVoiceDictation({
       setListening(false)
       setRecordingMs(0)
       setVoiceLevel(null)
-      void wav.stop().then((output) => submitWavForTranscription(output))
+      // Native stop may finish after logout, a server switch or a new
+      // recording. Never upload audio from a retired recording.
+      const seq = ++recordingStartSeqRef.current
+      void wav.stop().then((output) => {
+        if (recordingStartSeqRef.current === seq) return submitWavForTranscription(output)
+      }).catch(() => {
+        if (recordingStartSeqRef.current === seq) onNotifyRef.current?.(t("Voice dictation unavailable"), "warn")
+      })
       return
     }
     const rec = recognitionRef.current
     if (!rec) {
+      // The permission dialog might still be open. A pending start should
+      // cancel its session as soon as it resolves.
+      recordingStartSeqRef.current += 1
+      setVoiceLevel(null)
       setListening(false)
       return
     }
@@ -222,7 +223,7 @@ export function useVoiceDictation({
   }, [abortSession, submitWavForTranscription])
 
   const start = useCallback(() => {
-    if (!enabled || disabled || transcribingRef.current) return
+    if (!active || transcribingRef.current) return
     if (relayConfigured) {
       abortSession()
       const seq = recordingStartSeqRef.current
@@ -239,6 +240,7 @@ export function useVoiceDictation({
         },
         onAutoStop: (output) => {
           if (recordingStartSeqRef.current !== seq) return
+          recordingStartSeqRef.current += 1
           wavSessionRef.current = null
           setListening(false)
           setRecordingMs(0)
@@ -247,6 +249,7 @@ export function useVoiceDictation({
         },
         onError: (code) => {
           if (recordingStartSeqRef.current !== seq) return
+          recordingStartSeqRef.current += 1
           wavSessionRef.current = null
           setListening(false)
           setRecordingMs(0)
@@ -319,21 +322,21 @@ export function useVoiceDictation({
       setListening(false)
       onNotifyRef.current?.(t("Unable to start voice dictation"), "warn")
     }
-  }, [ctor, enabled, disabled, language, relayConfigured, sttConfig?.maxDurationSec, abortSession, submitWavForTranscription])
+  }, [ctor, active, language, relayConfigured, sttConfig?.maxDurationSec, abortSession, submitWavForTranscription])
 
   const toggle = useCallback(() => {
     if (listeningRef.current) stop()
     else start()
   }, [stop, start])
 
-  useEffect(() => {
-    if (!enabled || disabled) abortSession()
-  }, [enabled, disabled, abortSession])
+  // Stop callbacks before the new draft or login is visible to layout
+  // listeners, even if permission or native stop is still pending.
+  useLayoutEffect(() => {
+    if (active) return abortSession
+  }, [active, roomId, sessionId, relayAuthed, relayUrl, relayToken, abortSession])
 
-  useEffect(() => abortSession, [abortSession])
-
-  useEffect(() => {
-    if (!enabled || !supported || disabled || overlayBlocked || !shortcut) return
+  useLayoutEffect(() => {
+    if (!active || !supported || overlayBlocked || !shortcut) return
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as Element | null
       if (target && typeof target.closest === "function" && target.closest('[data-pi-part="shell-pane"], .xterm')) {
@@ -350,7 +353,7 @@ export function useVoiceDictation({
     }
     window.addEventListener("keydown", onKeyDown)
     return () => window.removeEventListener("keydown", onKeyDown)
-  }, [enabled, supported, disabled, overlayBlocked, shortcut, toggle, abortSession])
+  }, [active, supported, overlayBlocked, shortcut, toggle, abortSession])
 
   return {
     supported,

@@ -14,7 +14,7 @@ import type { PiContainerProps } from "./types"
  */
 export function LinkStatusContainer(props: PiContainerProps) {
   const { relay } = props
-  const now = useNow(1000)
+  const now = useNow(relay.authed && relay.browserOnline ? 0 : 1000)
   const info = useLinkState(relay, now)
   // Same rule as account area and composer: if the browser reports offline, treat as reconnecting (L16)
   const link = pageLinkView(relay, now)

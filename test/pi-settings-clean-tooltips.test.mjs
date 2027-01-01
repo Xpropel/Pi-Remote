@@ -115,9 +115,9 @@ test("UsageActivity page removes redundant guide copy and legends while keeping 
     assert.ok(!mobileUsage.includes(banned), `mobile UsagePage still contains redundant copy: ${banned}`)
   }
 
-  assert.match(desktopUsage, /usageCoverageText/)
+  assert.match(desktopUsage, /status\.coverage/)
   assert.match(desktopUsage, /tooltip=/)
-  assert.match(mobileUsage, /offlineCache/)
+  assert.match(mobileUsage, /status\.warning/)
   assert.match(mobileUsage, /tooltip=/)
 })
 
@@ -150,8 +150,8 @@ test("all settings pages remove obvious filler copy and keep 1.5s hover tooltips
     ["DevicesPage.tsx", "DEVICE_RTT_SCOPE"],
     ["IdentitySection.tsx", "IDENTITY_PHASE_NOTE"],
     ["NotificationsPage.tsx", "Send system notifications through the browser"],
-    ["PrivacyPage.tsx", "modify device data"],
-    ["AboutPage.tsx", "Clearing only removes this browser"],
+    ["PrivacyPage.tsx", "Open conversations remain visible"],
+    ["AboutPage.tsx", "CACHE_HINT"],
   ]) {
     const d = read(`ui/src/pi/settings/pages/${page}`)
     const m = read(`ui/src/pi/settings/mobile/pages/${page}`)

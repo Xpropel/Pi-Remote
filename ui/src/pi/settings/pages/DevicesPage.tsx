@@ -28,16 +28,18 @@
  * options live on the room). Presentation only; nothing here writes room
  * data or changes any policy.
  */
-import { Fragment, useEffect, useMemo, useRef, useState } from "react"
+import { Fragment, useEffect, useMemo, useState } from "react"
 import { ChevronRight, Laptop, Monitor, Plus, Server } from "lucide-react"
-import { adminTokenErrorText, adminTokenReady, canRevoke, deviceErrorText, ENC_FALLBACK_LABEL, ENC_REASON_LABELS, errorCode, type Device } from "@/relay/devices"
+import { adminTokenErrorText, registrationTarget, canRevoke, deviceErrorText, ENC_FALLBACK_LABEL, ENC_REASON_LABELS, errorCode, type Device } from "@/relay/devices"
 import { useNow } from "@/pi/hooks/useNow"
 import { useReducedMotion } from "@/pi/hooks/useReducedMotion"
 import { hapticSelection, hapticSuccess, hapticWarning } from "@/platform/haptics"
-import { useSettings } from "../SettingsContext"
+import { useSettings } from "../useSettings"
 import { usePreventSleepToggle } from "./deviceBehaviorHook"
 import { settingsCommandsReady, settingsFallbackDeviceIdOf } from "./settingsWrite.ts"
-import { useSettingsCommand, useSettingsPendingRestart } from "./settingsWriteHooks.ts"
+import { useSettingsCommand, useSettingsPendingRestartAt } from "./settingsWriteHooks.ts"
+import { settingsOpsPanelId, type DevicePanelChoice } from "./settingsPiRestart.ts"
+import { settingsSessionKey } from "./useSettingsOperationTarget.ts"
 import {
   SettingsGroup,
   SettingsPageTitle,
@@ -61,7 +63,6 @@ import {
 import { DeviceSystemOps } from "./DeviceSystemOps"
 import { IdentitySection } from "./IdentitySection"
 import { DesktopRemoteControllersSection } from "./RemoteControllersSection"
-import { deviceOpsSupportedOf } from "./systemOpsLogic"
 import "./devices.css"
 import { t, tpl } from "../../../i18n/index.ts"
 
@@ -131,37 +132,10 @@ export function DevicesPage() {
   const [revoking, setRevoking] = useState<string | null>(null)
   const [probes, setProbes] = useState<Record<string, DeviceProbe>>({})
   const [probingId, setProbingId] = useState<string | null>(null)
-  const [opsDeviceId, setOpsDeviceId] = useState<string | null>(null)
-  const pendingRestart = useSettingsPendingRestart(relay)
-  const initialAutoExpandedRef = useRef(false)
-  const autoExpandedRestartRef = useRef(false)
-
-  useEffect(() => {
-    if (initialAutoExpandedRef.current || opsDeviceId !== null) return
-    const onlineOps = devices.filter((d) => d.online && deviceOpsSupportedOf(d))
-    const target =
-      devices.find((d) => d.id === relay.selectedDeviceId && d.online && deviceOpsSupportedOf(d)) ??
-      (onlineOps.length === 1 ? onlineOps[0] : undefined)
-    if (target) {
-      initialAutoExpandedRef.current = true
-      setOpsDeviceId(target.id)
-    }
-  }, [opsDeviceId, devices, relay.selectedDeviceId])
-
-  useEffect(() => {
-    if (!pendingRestart) {
-      autoExpandedRestartRef.current = false
-      return
-    }
-    if (opsDeviceId !== null || autoExpandedRestartRef.current) return
-    const target =
-      devices.find((d) => d.id === relay.selectedDeviceId && d.online && deviceOpsSupportedOf(d)) ??
-      devices.find((d) => d.online && deviceOpsSupportedOf(d))
-    if (target) {
-      autoExpandedRestartRef.current = true
-      setOpsDeviceId(target.id)
-    }
-  }, [pendingRestart, opsDeviceId, devices, relay.selectedDeviceId])
+  const [panel, setPanel] = useState<DevicePanelChoice | null>(null)
+  const reminder = useSettingsPendingRestartAt(relay)
+  const scope = JSON.stringify([settingsSessionKey(relay), relay.selectedDeviceId])
+  const opsDeviceId = settingsOpsPanelId(relay, scope, reminder, panel)
 
   useEffect(() => {
     if (!armed) return
@@ -169,27 +143,27 @@ export function DevicesPage() {
     return () => window.clearTimeout(timer)
   }, [armed])
 
-  /** First click arms, second click actually calls device_revoke; opens pairing dialog if admin token is missing. */
+  /** First click arms, second click revokes that registration; opens pairing dialog if admin token is missing. */
   const revoke = (device: Device) => {
     if (revoking) return
-    if (armed !== device.id) {
+    if (armed !== registrationTarget(relay.viewerGrant.owner, device)) {
       hapticWarning()
-      setArmed(device.id)
+      setArmed(registrationTarget(relay.viewerGrant.owner, device))
       return
     }
     if (!relay.canManageDevices) {
       setArmed(null)
-      act.notify(t("The current server does not support device revocation (requires protocol v4)"), "warn")
+      act.notify(t("The current server does not support device revocation"), "warn")
       return
     }
-    if (!adminTokenReady(relay.adminToken)) {
+    if (relay.viewerGrant.mode !== "token" && relay.viewerGrant.mode !== "signature") {
       setArmed(null)
       act.notify(t("An administrator token is required to revoke devices. Please enter it under Pairing first."), "warn")
       act.openPairing()
       return
     }
     setRevoking(device.id)
-    void relay.revokeDevice(device.id, relay.adminToken).then(
+    void relay.revokeDevice(device.id, device.pairRef).then(
       () => {
         hapticSuccess()
         setArmed(null)
@@ -299,7 +273,7 @@ export function DevicesPage() {
             const current = device.id === relay.selectedDeviceId
             const isDefault = prefs.defaultDeviceId === device.id
             const name = deviceNameOf(device)
-            const removeLabel = revoking === device.id ? t("Revoking…") : armed === device.id ? t("Click again to remove") : t("Remove")
+            const removeLabel = revoking === device.id ? t("Revoking…") : armed === registrationTarget(relay.viewerGrant.owner, device) ? t("Click again to remove") : t("Remove")
             const probe = probes[device.id]
             const opsOpen = opsDeviceId === device.id
             return (
@@ -360,7 +334,7 @@ export function DevicesPage() {
                     title={device.online || opsOpen ? t("Version, update Pi, restart Pi, restart device service, update device components") : t("Device is offline; unable to perform system operations")}
                     onClick={() => {
                       hapticSelection()
-                      setOpsDeviceId(opsOpen ? null : device.id)
+                      setPanel({ scope, reminder, deviceId: opsOpen ? null : device.id, pairRef: device.pairRef })
                     }}
                   >{t("System operations")}</button>
                   {isDefault ? (

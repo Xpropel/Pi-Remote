@@ -5,60 +5,9 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
 const { ScheduleStore, ScheduleEngine, validateScheduleInput, scheduleCid, parseScheduleCid } = require("../relay/schedule");
-const { InboxStore } = require("../relay/inbox");
-
-const ACCT = "acct-test";
-const T0 = 1_700_000_000_000;
-
-function tmpDir() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), "pi-remote-schedule-"));
-}
-
-/** Fake world: controllable clock + room map + delivery log; uses real InboxStore to verify ledger contract. */
-function makeWorld(engineOpts = {}) {
-  const accountsDir = path.join(tmpDir(), "accounts");
-  let now = T0;
-  const clock = () => now;
-  const store = new ScheduleStore(accountsDir, { now: clock });
-  const inbox = new InboxStore(accountsDir, { now: clock });
-  const rooms = new Map();
-  const deliveries = [];
-  const engine = new ScheduleEngine({
-    store, inbox, now: clock, graceMs: 15 * 60 * 1000, startGraceMs: 0, ...engineOpts,
-  });
-  engine.bindHost({
-    peekRoom: (id) => rooms.get(id) || null,
-    deliver: (room, entry, fireNo, done) => { deliveries.push({ room, entry, fireNo, done }); },
-    flushInbox: () => {},
-    onDirty: () => {},
-  });
-  return {
-    accountsDir, store, inbox, engine, rooms, deliveries,
-    now: clock,
-    setNow(v) { now = v; },
-    advance(ms) { now += ms; },
-    addRoom(id, online = true, accountId = ACCT) {
-      const room = { id, accountId, online, deviceId: "dev-1" };
-      rooms.set(id, room);
-      return room;
-    },
-    inboxEntries() { return inbox.snapshot(); },
-  };
-}
-
-function createOnce(w, roomId, at, extra = {}) {
-  const res = w.engine.create(ACCT, { roomId, text: "Meeting reminder", segment: "steer", kind: "once", at, ...extra });
-  assert.ok(res.entry, JSON.stringify(res));
-  return res.entry;
-}
-function createEvery(w, roomId, intervalMs, extra = {}) {
-  const res = w.engine.create(ACCT, { roomId, text: "Heartbeat check", segment: "follow_up", kind: "every", intervalMs, ...extra });
-  assert.ok(res.entry, JSON.stringify(res));
-  return res.entry;
-}
+const { ACCT, T0, tmpDir, makeWorld, createOnce, createEvery } = require("./helpers/schedule");
 
 test("validation: min interval, target time, plain text, enums, and default expiration", () => {
   const now = T0;
@@ -109,6 +58,69 @@ test("persistence and recovery: primeAll restores armed entries and drops expire
   const store3 = new ScheduleStore(w.accountsDir, { now: w.now });
   store3.primeAll();
   assert.equal(store3.get(ACCT, "sch_deadbeefdeadbeef"), null);
+});
+
+test("a failed sharing check during recovery cannot publish or overwrite a partial schedule table", t => {
+  const w = makeWorld();
+  t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
+  const items = ["first", "second", "third"].map(roomId => {
+    w.addRoom(roomId);
+    return createOnce(w, roomId, T0 + 1000);
+  });
+  const file = w.store._file(ACCT);
+  const original = fs.readFileSync(file, "utf8");
+  const revision = "a".repeat(32);
+  let readable = false;
+  const store = new ScheduleStore(w.accountsDir, {
+    now: w.now,
+    access(entry) {
+      if (!readable && entry.roomId === "second") throw new Error("catalog temporarily unavailable");
+      return { shared: true, fenced: true, revision };
+    },
+  });
+  const engine = new ScheduleEngine({ store, now: w.now });
+  engine.bindHost(w.engine.host);
+  assert.doesNotThrow(() => store.primeAll());
+  assert.equal(store.unavailable(ACCT), true);
+  assert.equal(store.readPending, true);
+  assert.equal(store.writePending, false);
+  assert.deepEqual(store.armedEntries(), []);
+  assert.equal(store.get(ACCT, items[0].id), null);
+  assert.deepEqual(store.listRoom(ACCT, "first"), []);
+  assert.equal(engine.create(ACCT, { ...items[0], creationKey: "retry" }).code, "server_error");
+  w.advance(1000);
+  engine.tick();
+  assert.deepEqual(w.deliveries, []);
+  assert.deepEqual(store.drainDirtyRooms(), []);
+  assert.equal(fs.readFileSync(file, "utf8"), original);
+
+  readable = true;
+  store.retryWrites();
+  assert.equal(store.saved(ACCT), true);
+  assert.equal(store.readPending, false);
+  assert.deepEqual(store.drainDirtyRooms(), items.map(item => ACCT + "|" + item.roomId));
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).entries.map(item => [item.id, item.accessRevision]),
+    items.map(item => [item.id, revision]));
+  engine.tick();
+  assert.deepEqual(w.deliveries.map(delivery => delivery.entry.id), items.map(item => item.id));
+});
+
+test("startup reports pending reads while an unknown account's schedule table is unreadable", t => {
+  const w = makeWorld();
+  t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
+  w.addRoom("r1");
+  const entry = createOnce(w, "r1", T0 + 1000);
+  const file = w.store._file(ACCT);
+  const original = fs.readFileSync(file, "utf8");
+  fs.writeFileSync(file, "{");
+  const store = new ScheduleStore(w.accountsDir, { now: w.now });
+  store.primeAll();
+  assert.equal(store.readPending, true);
+  assert.deepEqual(store.armedEntries(), []);
+  fs.writeFileSync(file, original);
+  store.retryWrites();
+  assert.equal(store.readPending, false);
+  assert.deepEqual(store.armedEntries().map(item => item.id), [entry.id]);
 });
 
 test("list shape trimming: wire exposes textPreview/hasText only; disk preserves full text; textOf fetches full text", () => {
@@ -380,6 +392,44 @@ test("a failed cancellation is paused and automatically persisted on recovery", 
   assert.equal(w.store.listRoom(ACCT, "r1")[0].retireReason, "canceled");
 });
 
+for (const verdict of ["unknown", "failed"]) {
+  test("retrying an unsaved stop preserves a later host verdict and the rest of the account: " + verdict, t => {
+    const w = makeWorld();
+    t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
+    const room = w.addRoom("r1");
+    const timer = createEvery(w, room.id, 60000);
+    const sibling = createOnce(w, room.id, T0 + 120000);
+    w.advance(60000);
+    w.engine.tick();
+    w.deliveries[0].done({ ok: true, pending: true });
+    const blocked = t.mock.method(w.store, "_persist", () => false);
+    const stop = () => w.engine.cancel(ACCT, timer.id, w.now(), true);
+    assert.equal(stop().code, "server_error");
+    const cid = scheduleCid(timer, 1);
+    if (verdict === "unknown") assert.equal(w.engine.noteRemoteUnknown(cid, w.now(), room), true);
+    else assert.equal(w.engine.noteRemoteFailed(cid, "Injection failed", w.now(), room), true);
+    assert.equal(stop().code, "server_error");
+    blocked.mock.restore();
+    const saved = stop();
+    const store = new ScheduleStore(w.accountsDir, { now: w.now });
+    store.primeAll();
+    assert.equal(store.unavailable(ACCT), false);
+    assert.equal(saved.state, "failed", "retry saves the new verdict without replacing it with a cancellation");
+    assert.equal(store.get(ACCT, timer.id).retireReason, "delivery_failed");
+    const engine = new ScheduleEngine({ store, inbox: w.inbox, now: w.now });
+    engine.bindHost(w.engine.host);
+    engine.tick();
+    assert.equal(w.inboxEntries().length, 1);
+    engine.noteRemoteDelivered(cid, w.now(), room);
+    const final = store.get(ACCT, timer.id);
+    assert.equal(final.retireReason, verdict === "unknown" ? "confirmed_late" : "delivery_failed");
+    if (verdict === "failed") assert.equal(final.lastError, "Injection failed");
+    w.advance(60000);
+    engine.tick();
+    assert.deepEqual(w.deliveries.map(item => item.entry.id), [timer.id, sibling.id]);
+  });
+}
+
 test("dispatch waits for storage, and a lost post-dispatch write never replays the same prompt", (t) => {
   const w = makeWorld();
   w.addRoom("r1");
@@ -494,6 +544,54 @@ test("an in-flight schedule accepts receipts only from its original room and dev
   assert.equal(entry.retireReason, "max_fires");
 });
 
+for (const source of ["live receipt", "restored receipt", "host acknowledgement after stop"]) {
+  test("a matching schedule ID in another account cannot intercept a " + source, t => {
+    const w = makeWorld();
+    t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
+    const first = w.addRoom("first");
+    const other = w.addRoom("second", true, "other-account");
+    other.deviceId = "dev-2";
+    const timer = createEvery(w, first.id, 60000);
+    // Each file is valid by itself. Restoring an independent account
+    // must not require its timer IDs to be globally unique.
+    const raw = JSON.parse(fs.readFileSync(w.store._file(ACCT), "utf8"));
+    raw.accountId = other.accountId;
+    Object.assign(raw.entries[0], { accountId: other.accountId, roomId: other.id, deviceId: other.deviceId });
+    const file = w.store._file(other.accountId);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(raw));
+    const open = lookupReceipt => {
+      const store = new ScheduleStore(w.accountsDir, { now: w.now });
+      store.prime(ACCT);
+      store.prime(other.accountId);
+      const engine = new ScheduleEngine({ store, inbox: w.inbox, now: w.now });
+      engine.bindHost({ ...w.engine.host, lookupReceipt });
+      return engine;
+    };
+    let engine = open();
+    w.advance(60000);
+    engine.tick();
+    assert.equal(w.deliveries.length, 2);
+    const cid = scheduleCid(timer, 1);
+    if (source === "live receipt") engine.noteRemoteDelivered(cid, w.now(), other);
+    if (source === "restored receipt") {
+      for (const run of w.deliveries) run.done({ ok: true, pending: true });
+      engine = open(entry => entry.accountId === other.accountId ? { disposition: "delivered", at: w.now() } : null);
+      engine.tick();
+    }
+    if (source === "host acknowledgement after stop") {
+      assert.equal(engine.cancel(other.accountId, timer.id, w.now(), true).retireReason, "canceled");
+      w.deliveries[1].done({ ok: true, confirmed: true });
+    }
+    assert.equal(engine.store.get(ACCT, timer.id)._confirmedFire, undefined);
+    assert.equal(engine.store.get(other.accountId, timer.id)._confirmedFire, 1);
+    assert.equal(engine.noteRemoteFailed(cid, "ambiguous"), false);
+    assert.equal(engine.noteRemoteUnknown(cid, w.now(), first), true);
+    assert.equal(engine.noteRemoteCanceled(cid, w.now(), first), true);
+    assert.equal(engine.store.get(other.accountId, timer.id)._confirmedFire, 1);
+  });
+}
+
 test("canceling a host queue item settles the final schedule and leaves future intervals available", () => {
   const w = makeWorld();
   const room = w.addRoom("r1");
@@ -560,6 +658,76 @@ test("final schedule receipts time out without replay and can still reconcile a 
   assert.equal(w.inboxEntries().length,0);
   engine.tick();
   assert.equal(w.deliveries.length,1);
+});
+
+test("a stop or room reset before the first tick cannot cancel an interrupted run or corrupt its account", t => {
+  const w = makeWorld();
+  t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
+  const room = w.addRoom("r1");
+  w.addRoom("r2");
+  const once = createOnce(w, "r1", T0 + 60000);
+  const every = createEvery(w, "r1", 60000);
+  const other = createOnce(w, "r2", T0 + 120000);
+  w.advance(60000);
+  w.engine.tick();
+  assert.equal(w.deliveries.length, 2);
+  const restart = () => {
+    const store = new ScheduleStore(w.accountsDir, { now: w.now });
+    store.primeAll();
+    const engine = new ScheduleEngine({ store, inbox: w.inbox, now: w.now });
+    engine.bindHost(w.engine.host);
+    return engine;
+  };
+
+  const first = restart();
+  const stopped = first.cancel(ACCT, once.id, w.now(), true);
+  first.retireRoom(room.id);
+  first.store.retryWrites();
+  const second = restart();
+  assert.equal(second.store.unavailable(ACCT), false, "the entire table must remain readable after another restart");
+  assert.equal(stopped, null, "a stop cannot claim to have canceled an uncertain delivery");
+  assert.deepEqual(second.store.listRoom(ACCT, room.id).map(item => item.deliveryUnknown), [true, true]);
+  second.tick();
+  assert.equal(w.inboxEntries().length, 2);
+  second.noteRemoteDelivered(scheduleCid(once, 1), w.now(), room);
+  assert.equal(second.noteRemoteCanceled(scheduleCid(every, 1), w.now(), room), true);
+  assert.equal(w.inboxEntries().length, 0);
+  const final = restart();
+  assert.equal(final.store.get(ACCT, once.id).retireReason, "max_fires");
+  assert.equal(final.store.get(ACCT, every.id).retireReason, "canceled");
+  w.advance(60000);
+  final.tick();
+  assert.deepEqual(w.deliveries.map(run => run.entry.id), [once.id, every.id, other.id]);
+});
+
+test("a matching receipt arriving before the recovery tick resolves an interrupted run exactly once", t => {
+  const w = makeWorld();
+  t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
+  const room = w.addRoom("r1");
+  const jobs = Array.from({ length: 3 }, () => createEvery(w, "r1", 60000));
+  w.advance(60000);
+  w.engine.tick();
+  const store = new ScheduleStore(w.accountsDir, { now: w.now });
+  store.primeAll();
+  const engine = new ScheduleEngine({ store, inbox: w.inbox, now: w.now });
+  engine.bindHost(w.engine.host);
+  const [sent, canceled, failed] = jobs.map(job => scheduleCid(job, 1));
+  engine.noteRemoteDelivered(sent, w.now(), { ...room, deviceId: "different" });
+  assert.equal(store.get(ACCT, jobs[0].id).firedCount, 0);
+  engine.noteRemoteDelivered(sent, w.now(), room);
+  assert.equal(engine.noteRemoteCanceled(canceled, w.now(), room), true);
+  assert.equal(engine.noteRemoteFailed(failed, "not queued", w.now(), room), true);
+  assert.equal(engine.noteRemoteFailed(sent, "stale", w.now(), room), false);
+  assert.equal(engine.noteRemoteCanceled(canceled, w.now(), room), false);
+  engine.tick();
+  w.advance(60000);
+  engine.tick();
+  const restored = new ScheduleStore(w.accountsDir, { now: w.now });
+  assert.deepEqual(jobs.map(job => restored.get(ACCT, job.id).retireReason),
+    ["confirmed_late", "canceled", "delivery_failed"]);
+  assert.equal(restored.get(ACCT, jobs[2].id).lastError, "not queued");
+  assert.equal(w.inboxEntries().length, 1);
+  assert.equal(w.deliveries.length, 3);
 });
 
 test("an interrupted interval accepts a late confirmation but never silently resumes billing", () => {
@@ -737,6 +905,134 @@ test("recurring pending run blocks overlap through restart and resumes from a la
   assert.equal(w.deliveries.length,3);
 });
 
+for (const verdict of ["delivered", "canceled"]) {
+  for (const elapsed of [599_999, 600_000, 600_001]) {
+    test(`recurring ${verdict} at ${elapsed}ms has the same outcome before a tick, after a tick and after recovery`, () => {
+      const timely = elapsed < 600_000;
+      for (const order of ["receipt first", "tick first", "restart", "retry read"]) {
+        const w = makeWorld();
+        const room = w.addRoom("r");
+        const task = createEvery(w, room.id, 60_000);
+        const cid = scheduleCid(task, 1);
+        w.advance(60_000);
+        w.engine.tick();
+        w.deliveries[0].done({ ok: true, pending: true });
+        w.advance(elapsed);
+        const at = w.now();
+        let engine = w.engine;
+        if (order === "restart" || order === "retry read") {
+          w.setNow(task.lastFiredAt + 650_000);
+          const store = new ScheduleStore(w.accountsDir, { now: w.now });
+          store.primeAll();
+          engine = new ScheduleEngine({ store, inbox: w.inbox, now: w.now });
+          let readable = order === "restart";
+          engine.bindHost({
+            ...w.engine.host,
+            lookupReceipt(entry, requested) {
+              assert.equal(requested, cid);
+              return readable ? { disposition: verdict, at } : undefined;
+            },
+          });
+          if (!readable) {
+            engine.tick();
+            assert.equal(w.deliveries.length, 1);
+            w.advance(1000);
+            readable = true;
+          }
+        } else {
+          if (order === "tick first") engine.tick();
+          if (verdict === "delivered") engine.noteRemoteDelivered(cid, at, room);
+          else assert.ok(engine.noteRemoteCanceled(cid, at, room));
+        }
+        engine.tick();
+        assert.equal(w.deliveries.length, 1, order);
+        assert.equal(w.inboxEntries().length, 0, order);
+        const saved = new ScheduleStore(w.accountsDir, { now: w.now }).listRoom(ACCT, room.id)[0];
+        assert.equal(saved.state, timely ? "armed" : "retired", order);
+        assert.equal(saved.retireReason, timely ? undefined : verdict === "delivered" ? "confirmed_late" : "canceled", order);
+        assert.equal(saved.lastDelivery, verdict, order);
+        assert.equal(saved.firedCount, 1, order);
+        assert.equal(saved.deliveryPending, undefined, order);
+        if (timely) assert.equal(saved.nextAt, w.now() + 60_000, order);
+        w.advance(60_000);
+        engine.noteRemoteDelivered(cid, w.now(), room);
+        engine.tick();
+        assert.equal(w.deliveries.length, timely ? 2 : 1, order);
+      }
+    });
+  }
+}
+
+test("a replay already waiting at the deadline cannot raise a false alarm for a stopped timer", () => {
+  const w = makeWorld(), room = w.addRoom("r");
+  const closed = w.addRoom("closed");
+  const once = createOnce(w, room.id, T0 + 60_000);
+  const every = createEvery(w, room.id, 60_000, { expireAt: T0 + 65_000 });
+  const ended = createEvery(w, closed.id, 60_000);
+  w.advance(60_000);
+  w.engine.tick();
+  for (const run of w.deliveries) run.done({ ok: true, pending: true });
+  w.engine.retireRoom(closed.id);
+  const [notice] = w.inboxEntries();
+  assert.match(notice.title, /session ended.*check/i);
+  const alerts = [];
+  w.inbox.onTransition(change => alerts.push(change.type));
+  w.advance(599_999);
+  const receivedAt = w.now();
+  const replay = new Set(w.deliveries.map(run => scheduleCid(run.entry, run.fireNo)));
+  w.engine.host.replayPending = (_entry, cid) => replay.has(cid);
+  w.advance(1);
+  w.engine.tick();
+  assert.deepEqual(w.inboxEntries(), [notice]);
+  for (const run of w.deliveries) {
+    w.engine.noteRemoteDelivered(scheduleCid(run.entry, run.fireNo), w.now(), run.room, receivedAt);
+  }
+  replay.clear();
+  w.engine.tick();
+  assert.deepEqual(alerts, ["updated"]);
+  assert.match(w.inboxEntries()[0].title, /session ended.*Pi received/i);
+  const saved = new ScheduleStore(w.accountsDir, { now: w.now });
+  assert.equal(saved.get(ACCT, ended.id).retireReason, "session_ended");
+  const outcomes = new Map(saved.listRoom(ACCT, room.id).map(row => [row.id, [row.retireReason, row.lastDelivery]]));
+  assert.deepEqual(outcomes.get(once.id), ["max_fires", "delivered"]);
+  assert.deepEqual(outcomes.get(every.id), ["expired", "delivered"]);
+  assert.equal(w.deliveries.length, 3);
+});
+
+test("an unreadable receipt defers active and final timeouts only for the bounded recovery window", () => {
+  const w = makeWorld();
+  const room = w.addRoom("r");
+  const task = createEvery(w, room.id, 60_000);
+  const once = createOnce(w, room.id, T0 + 60_000);
+  w.advance(60_000);
+  w.engine.tick();
+  for (const run of w.deliveries) run.done({ ok: true, pending: true });
+  w.advance(650_000);
+  const store = new ScheduleStore(w.accountsDir, { now: w.now });
+  store.primeAll();
+  const engine = new ScheduleEngine({ store, inbox: w.inbox, now: w.now });
+  engine.bindHost({ ...w.engine.host, lookupReceipt: () => undefined });
+  engine.tick();
+  w.advance(599_999);
+  engine.tick();
+  assert.equal(store.get(ACCT, task.id).deliveryPending, true);
+  assert.equal(store.get(ACCT, once.id).deliveryPending, true);
+  assert.equal(w.inboxEntries().length, 0);
+  w.advance(1);
+  engine.tick();
+  const saved = new ScheduleStore(w.accountsDir, { now: w.now });
+  assert.deepEqual(saved.listRoom(ACCT, room.id).map(row => row.deliveryUnknown), [true, true]);
+  assert.equal(w.inboxEntries().length, 2);
+  engine.noteRemoteDelivered(scheduleCid(task, 1), w.now(), room);
+  engine.noteRemoteDelivered(scheduleCid(once, 1), w.now(), room);
+  assert.equal(store.get(ACCT, task.id).retireReason, "confirmed_late");
+  assert.equal(store.get(ACCT, once.id).retireReason, "max_fires");
+  assert.equal(w.inboxEntries().length, 0);
+  w.advance(60_000);
+  engine.tick();
+  assert.equal(w.deliveries.length, 2);
+});
+
 test("recurring pending run stops on timeout with no automatic restart after a late injection", () => {
   const w=makeWorld(),room=w.addRoom("r");
   const task=createEvery(w,"r",60000);
@@ -748,65 +1044,9 @@ test("recurring pending run stops on timeout with no automatic restart after a l
   assert.equal(w.store.listRoom(ACCT,"r")[0].deliveryUnknown,true);
   w.engine.noteRemoteDelivered(scheduleCid(task,1),w.now(),room);
   assert.equal(task.retireReason,"confirmed_late");
-  assert.ok(!task.deliveryPending);
   assert.equal(w.inboxEntries().length,0);
   w.advance(60000);w.engine.tick();
   assert.equal(w.deliveries.length,1);
-});
-
-test("recurring pending run stops regardless of whether late receipt arrives before or after overdue tick", () => {
-  for (const tickFirst of [true, false]) {
-    const w = makeWorld(), room = w.addRoom("r");
-    const task = createEvery(w, "r", 60000);
-    w.advance(60000);
-    w.engine.tick();
-    w.deliveries[0].done({ ok: true, pending: true });
-    w.advance(600001);
-    if (tickFirst) w.engine.tick();
-    w.engine.noteRemoteDelivered(scheduleCid(task, 1), w.now(), room);
-    assert.equal(task.state, "retired");
-    assert.equal(task.retireReason, "confirmed_late");
-    assert.ok(!task.deliveryPending);
-    w.engine.tick();
-    w.advance(60000);
-    w.engine.tick();
-    assert.equal(w.deliveries.length, 1);
-  }
-  // Overdue cancel before tick also retires instead of re-arming.
-  const wc = makeWorld(), rc = wc.addRoom("r");
-  const tc = createEvery(wc, "r", 60000);
-  wc.advance(60000); wc.engine.tick();
-  wc.deliveries[0].done({ ok: true, pending: true });
-  wc.advance(600001);
-  assert.equal(wc.engine.noteRemoteCanceled(scheduleCid(tc, 1), wc.now(), rc), true);
-  assert.equal(tc.retireReason, "canceled");
-  assert.ok(!tc.deliveryPending);
-  wc.advance(60000); wc.engine.tick();
-  assert.equal(wc.deliveries.length, 1);
-});
-
-test("receipt recovery evaluates the 10-minute deadline against receipt.at rather than recovery time", () => {
-  for (const [offsetMs, expectedState] of [[599999, "armed"], [600001, "retired"]]) {
-    const w = makeWorld();
-    w.addRoom("r");
-    const task = createEvery(w, "r", 60000);
-    w.advance(60000); w.engine.tick();
-    w.deliveries[0].done({ ok: true, pending: true });
-    const receiptAt = task.lastFiredAt + offsetMs;
-    const store = new ScheduleStore(w.accountsDir, { now: w.now });
-    store.primeAll();
-    const engine = new ScheduleEngine({ store, inbox: w.inbox, now: w.now, startGraceMs: 0 });
-    engine.bindHost({
-      ...w.engine.host,
-      lookupReceipt: (_entry, cid) => (cid === scheduleCid(task, 1) ? { disposition: "delivered", at: receiptAt } : null),
-    });
-    const loaded = store.get(ACCT, task.id);
-    loaded._checkReceiptUntil = task.lastFiredAt + 700000;
-    w.setNow(task.lastFiredAt + 650000);
-    engine.tick();
-    assert.equal(loaded.state, expectedState, `offsetMs=${offsetMs}`);
-    if (expectedState === "retired") assert.equal(loaded.retireReason, "confirmed_late");
-  }
 });
 
 test("recurring pending run can be stopped or expire while its last queued prompt awaits confirmation", () => {
@@ -826,6 +1066,91 @@ test("recurring pending run can be stopped or expire while its last queued promp
     w.advance(180000);w.engine.tick();
     assert.equal(w.deliveries.length,1);
   }
+});
+
+for (const reason of ["canceled", "session_ended", "expired", "max_fires"]) {
+  test(`a delayed confirmation preserves ${reason} through timeout, an uncertain verdict and restart`, () => {
+    for (const order of ["receipt first", "timeout first", "restart", "unknown"]) {
+      const w = makeWorld(), room = w.addRoom("r");
+      const task = createEvery(w, room.id, 60_000, {
+        ...(reason === "expired" && { expireAt: T0 + 65_000 }),
+        ...(reason === "max_fires" && { maxFires: 1 }),
+      });
+      w.advance(60_000);
+      w.engine.tick();
+      w.deliveries[0].done({ ok: true, pending: true });
+      const cid = scheduleCid(task, 1);
+      const firedAt = w.now();
+      if (reason === "canceled") w.engine.cancel(ACCT, task.id);
+      if (reason === "session_ended") w.engine.retireRoom(room.id);
+      let engine = w.engine;
+      if (order === "unknown") {
+        w.advance(5000);
+        assert.equal(engine.noteRemoteUnknown(cid, w.now(), room), true);
+      }
+      w.setNow(firedAt + 600_001);
+      if (order !== "receipt first") {
+        engine.tick();
+        const waiting = w.store.listRoom(ACCT, room.id)[0];
+        assert.equal(waiting.deliveryUnknown, true);
+        assert.equal(waiting.retireReason, "delivery_failed");
+        assert.equal(w.inboxEntries().length, 1);
+        if (order === "restart") {
+          const store = new ScheduleStore(w.accountsDir, { now: w.now });
+          store.primeAll();
+          engine = new ScheduleEngine({ store, inbox: w.inbox, now: w.now });
+          engine.bindHost(w.engine.host);
+          engine.tick();
+        }
+      }
+      engine.noteRemoteDelivered(cid, w.now(), room);
+      engine.noteRemoteDelivered(cid, w.now(), room);
+      w.advance(60_000);
+      engine.tick();
+      const saved = new ScheduleStore(w.accountsDir, { now: w.now }).listRoom(ACCT, room.id)[0];
+      assert.equal(saved.state, "retired", order);
+      assert.equal(saved.retireReason, reason, order);
+      assert.equal(saved.lastDelivery, "delivered", order);
+      assert.equal(saved.deliveryUnknown, undefined);
+      assert.equal(saved.lastFiredAt, firedAt, order);
+      assert.equal(w.deliveries.length, 1);
+      const alerts = w.inboxEntries();
+      assert.equal(alerts.length, reason === "session_ended" ? 1 : 0, order);
+      if (alerts.length) assert.match(alerts[0].title, /session ended.*Pi received/i);
+    }
+  });
+}
+
+test("when a long pause spans expiry and confirmation, the earlier deadline determines the outcome", () => {
+  for (const untilExpiry of [599_999, 600_000, 600_001]) {
+    for (const tickFirst of [true, false]) {
+      const w = makeWorld(), room = w.addRoom("r");
+      const task = createEvery(w, room.id, 60_000, { expireAt: T0 + 60_000 + untilExpiry });
+      w.advance(60_000);
+      w.engine.tick();
+      w.deliveries[0].done({ ok: true, pending: true });
+      w.advance(650_000);
+      if (tickFirst) w.engine.tick();
+      w.engine.noteRemoteDelivered(scheduleCid(task, 1), w.now(), room);
+      assert.equal(task.retireReason, untilExpiry <= 600_000 ? "expired" : "confirmed_late");
+      assert.equal(w.deliveries.length, 1);
+    }
+  }
+});
+
+test("a receipt from before expiry cannot publish an armed timer after expiry", () => {
+  const w = makeWorld(), room = w.addRoom("r");
+  const task = createEvery(w, room.id, 60_000, { expireAt: T0 + 65_000 });
+  w.advance(60_000);
+  w.engine.tick();
+  w.deliveries[0].done({ ok: true, pending: true });
+  w.advance(6000);
+  w.engine.noteRemoteDelivered(scheduleCid(task, 1), w.now(), room, T0 + 64_999);
+  const saved = new ScheduleStore(w.accountsDir, { now: w.now }).listRoom(ACCT, room.id)[0];
+  assert.equal(saved.state, "retired");
+  assert.equal(saved.retireReason, "expired");
+  assert.equal(saved.lastDelivery, "delivered");
+  assert.equal(w.store.armedCount(ACCT), 0);
 });
 
 test("offline lifetime: missing bound hosts use the once grace and expiry, with no early cancellation", t => {
@@ -972,6 +1297,89 @@ test("schedule input rejects timestamps outside the JavaScript calendar", () => 
   ]) assert.equal(validateScheduleInput({ ...fields, ...timing }, T0).code, "bad_args");
 });
 
+for (const operation of ["close", "expire", "missed", "reconnect", "timeout", "changed device"]) {
+  test("simultaneous timer maintenance saves each affected account once: " + operation, t => {
+    const w = makeWorld();
+    t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
+    const room = w.addRoom("r1", operation !== "reconnect");
+    const tasks = Array.from({ length: 6 }, () => operation === "reconnect"
+      ? createEvery(w, room.id, 60000)
+      : createOnce(w, room.id, T0 + 1000, operation === "expire" ? { expireAt: T0 + 1500 } : {}));
+    if (operation === "reconnect") {
+      w.advance(65000);
+      w.engine.tick();
+      room.online = true;
+    } else if (operation === "timeout") {
+      w.advance(1000);
+      w.engine.tick();
+      for (const delivery of w.deliveries) delivery.done({ ok: true, pending: true });
+      w.advance(600000);
+    } else {
+      if (operation === "changed device") room.deviceId = "other";
+      w.advance(operation === "missed" ? 1000000 : 2000);
+    }
+    const persist = t.mock.method(w.store, "_persist");
+    const alerts = t.mock.method(w.inbox, "_persist");
+    if (operation === "close") assert.equal(w.engine.retireRoom(room.id), tasks.length);
+    else w.engine.tick();
+    assert.equal(persist.mock.callCount(), 1);
+    assert.equal(w.deliveries.length, operation === "timeout" ? tasks.length : 0);
+    assert.equal(w.inboxEntries().length, ["expire", "reconnect"].includes(operation) ? 0 : tasks.length);
+    assert.equal(alerts.mock.callCount(), w.inboxEntries().length ? 1 : 0);
+    const restored = new ScheduleStore(w.accountsDir, { now: w.now });
+    restored.primeAll();
+    assert.equal(restored.readPending, false);
+    for (const task of tasks) {
+      const saved = restored.get(ACCT, task.id);
+      assert.equal(saved.state, task.state);
+      assert.equal(saved.retireReason, task.retireReason);
+      assert.equal(saved.nextAt, task.nextAt);
+      if (operation === "reconnect") assert.equal(saved.nextAt, w.now() + 60000);
+      if (operation === "timeout") assert.equal(saved._unconfirmedFire, 1);
+    }
+  });
+}
+
+test("a failed grouped timer save remains pending through retry and never sends an expired job", t => {
+  const w = makeWorld();
+  t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
+  const room = w.addRoom("r1");
+  const tasks = Array.from({ length: 4 }, () => createOnce(w, room.id, T0 + 1000, { expireAt: T0 + 1500 }));
+  const blocked = t.mock.method(w.store, "_persist", () => false);
+  w.advance(2000);
+  w.engine.tick();
+  assert.equal(blocked.mock.callCount(), 1);
+  assert.equal(w.store.writePending, true);
+  blocked.mock.restore();
+  w.engine.tick();
+  assert.equal(w.store.saved(ACCT), true);
+  const restored = new ScheduleStore(w.accountsDir, { now: w.now });
+  assert.ok(tasks.every(task => restored.get(ACCT, task.id).retireReason === "expired"));
+  assert.equal(w.deliveries.length, 0);
+});
+
+test("a later room lookup error still commits the processed timers in each account", t => {
+  const w = makeWorld();
+  t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
+  w.addRoom("first");
+  w.addRoom("other", true, "second-account");
+  w.addRoom("unavailable", true, "second-account");
+  const expired = createOnce(w, "first", T0 + 1000, { expireAt: T0 + 1500 });
+  const second = w.engine.create("second-account", { ...expired, roomId: "other" }).entry;
+  const unresolved = w.engine.create("second-account", {
+    ...expired, roomId: "unavailable", expireAt: T0 + 60000,
+  }).entry;
+  w.engine.host.peekRoom = () => { throw new Error("lookup interrupted"); };
+  w.advance(2000);
+  const persist = t.mock.method(w.store, "_persist");
+  assert.throws(() => w.engine.tick(), /lookup interrupted/);
+  assert.deepEqual(persist.mock.calls.map(call => call.arguments[0]), [ACCT, "second-account"]);
+  const restored = new ScheduleStore(w.accountsDir, { now: w.now });
+  for (const item of [expired, second]) assert.equal(restored.get(item.accountId, item.id).retireReason, "expired");
+  assert.equal(restored.get(unresolved.accountId, unresolved.id).state, "armed");
+  assert.equal(w.deliveries.length, 0);
+});
+
 test("a failed handoff barrier leaves only the sent prefix uncertain, and the untouched suffix retries once", t => {
   const w = makeWorld();
   t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
@@ -1004,6 +1412,54 @@ test("a failed handoff barrier leaves only the sent prefix uncertain, and the un
   assert.equal(w.inboxEntries().length, 0);
   assert.ok(jobs.every(job => next.get(ACCT, job.id)._confirmedFire === 1));
 });
+
+for (const [mode, count, blocked] of [
+  ["one timer", 1, false],
+  ["several timers", 3, false],
+  ["blocked group rollback", 3, true],
+  ["clean shutdown after blocked rollback", 1, true],
+]) {
+  test("a failed dispatch marker directory sync does not strand known unsent work: " + mode, t => {
+    const w = makeWorld();
+    t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
+    w.addRoom("room");
+    const jobs = Array.from({ length: count }, () => createOnce(w, "room", T0 + 1000));
+    const table = w.store._file(ACCT);
+    const open = fs.openSync, rename = fs.renameSync;
+    let installed = false, failed = false;
+    const directory = t.mock.method(fs, "openSync", (target, flags, ...args) => {
+      if (installed && !failed && target === path.dirname(table) && flags === "r") {
+        failed = true;
+        throw Object.assign(Error("unable to sync directory"), { code: "EIO" });
+      }
+      return open(target, flags, ...args);
+    });
+    const restore = t.mock.method(fs, "renameSync", (from, to) => {
+      if (installed && to === table && blocked) throw Object.assign(Error("temporarily read-only"), { code: "EROFS" });
+      rename(from, to);
+      if (to === table) installed = true;
+    });
+    w.advance(1000);
+    w.engine.tick();
+    directory.mock.restore();
+    restore.mock.restore();
+    assert.equal(failed, true);
+    assert.equal(w.deliveries.length, 0);
+    assert.equal(w.store.writePending, blocked);
+    if (blocked && count === 1) w.engine.stop();
+    // For a group, simulate an abrupt exit before the failed rollback
+    // could retry. Only exact, unspent tickets can authorize those runs.
+    const store = new ScheduleStore(w.accountsDir, { now: w.now });
+    store.primeAll();
+    assert.equal(store.armedCount(ACCT), count);
+    const engine = new ScheduleEngine({ store, inbox: w.inbox, now: w.now });
+    engine.bindHost(w.engine.host);
+    engine.tick();
+    engine.tick();
+    assert.deepEqual(w.deliveries.map(delivery => delivery.entry.id), jobs.map(job => job.id));
+    assert.equal(w.inboxEntries().length, 0);
+  });
+}
 
 test("a torn, missing or stale handoff record never authorizes another send", t => {
   const { prepareHandoff } = require("../relay/scheduleHandoff");
@@ -1091,4 +1547,190 @@ test("a partial file cannot replace a schedule, late directory errors roll back 
   const reopened = new ScheduleStore(w.accountsDir, { now: w.now });
   assert.equal(reopened.findCreation(ACCT, "new", T0).id, acknowledged.id);
   assert.equal(reopened.listRoom(ACCT, "r").length, 2);
+});
+
+for (const stage of ["dispatch", "queued", "restart"]) {
+  test("an uncertain " + stage + " receipt stops repeats, allows late correction and never reschedules", t => {
+    const w = makeWorld();
+    t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
+    const room = w.addRoom("r1");
+    let task = createEvery(w, "r1", 60000);
+    const cid = scheduleCid(task, 1);
+    let { engine, store } = w;
+    w.advance(60000);
+    engine.tick();
+    assert.equal(w.deliveries.length, 1);
+    assert.equal(engine.noteRemoteUnknown(cid, w.now(), { ...room, deviceId: "other" }), false);
+    assert.equal(engine.noteRemoteUnknown(scheduleCid(task, 2), w.now(), room), false);
+    if (stage === "queued") w.deliveries[0].done({ ok: true, pending: true });
+    if (stage === "restart") {
+      store = new ScheduleStore(w.accountsDir, { now: w.now });
+      engine = new ScheduleEngine({ store, inbox: w.inbox, now: w.now, startGraceMs: 0 });
+      engine.bindHost({
+        peekRoom: () => room,
+        deliver() { assert.fail("a recovered uncertain run was sent again"); },
+        lookupReceipt: () => ({ disposition: "unknown", at: w.now() }),
+      });
+      task = store.get(ACCT, task.id);
+      engine.tick();
+    } else {
+      assert.equal(engine.noteRemoteUnknown(cid, w.now(), room), true);
+    }
+    assert.equal(engine.noteRemoteUnknown(cid, w.now(), room), false);
+    if (stage === "dispatch") w.deliveries[0].done({ ok: true, pending: true });
+    assert.equal(task.state, "failed");
+    assert.equal(store.listRoom(ACCT, "r1")[0].deliveryUnknown, true);
+    assert.equal(task.deliveryPending, undefined);
+    assert.equal(w.inboxEntries().length, 1);
+    w.advance(60000);
+    engine.tick();
+    engine.noteRemoteDelivered(cid, w.now(), room);
+    assert.equal(task.retireReason, "confirmed_late");
+    assert.equal(task.firedCount, 1);
+    assert.equal(w.inboxEntries().length, 0);
+    assert.equal(engine.noteRemoteUnknown(cid, w.now(), room), false);
+    w.advance(120000);
+    engine.tick();
+    assert.equal(w.deliveries.length, 1);
+  });
+}
+
+test("a recovered timer holds its slot and its body until a reviewed replacement commits", t => {
+  const { holdAfterRestore, inspectSchedules } = require("../relay/scheduleRecovery");
+  const { safeKey } = require("../relay/index");
+  const w = makeWorld();
+  t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
+  w.addRoom("selected");
+  const saved = [];
+  for (let i = 0; i < 10; i++) {
+    saved.push(createOnce(w, "selected", T0 + 150000, { creationKey: "key-number-" + i }));
+  }
+  const file = path.join(w.accountsDir, safeKey(ACCT), "schedules.json");
+  const original = JSON.parse(fs.readFileSync(file, "utf8"));
+  original.entries[0].inFlight = true;
+  original.entries[0].handoff = "a".repeat(32);
+  fs.writeFileSync(file, JSON.stringify(original));
+  assert.equal(holdAfterRestore(w.accountsDir), 10);
+  assert.equal(holdAfterRestore(w.accountsDir), 0);
+  assert.deepEqual(inspectSchedules(file), { armed: 0, held: 10 });
+  const held = fs.readFileSync(file, "utf8");
+  assert.doesNotMatch(held, /handoff|inFlight/);
+  let now = Date.now() + 7 * 86400000;
+  const store = new ScheduleStore(w.accountsDir, { now: () => now });
+  const engine = new ScheduleEngine({ store, now: () => now });
+  const room = w.rooms.get("selected");
+  engine.bindHost({ peekRoom: id => w.rooms.get(id), deliver: () => assert.fail("a held message was sent") });
+  store.primeAll();
+  engine.tick();
+  assert.equal(store.listRoom(ACCT, room.id).length, 10, "a normal expiration sweep cannot silently clear a held copy");
+  const create = { kind: "once", roomId: room.id, at: now + 120000, segment: "steer", text: "Review it" };
+  assert.equal(engine.create(ACCT, create).code, "queue_locked");
+  const request = { ...create, creationKey: "reviewed-creation", replaces: saved[0].id };
+  assert.equal(engine.create(ACCT, { ...request, creationKey: undefined }).code, "bad_args");
+  w.addRoom("unrelated");
+  assert.equal(engine.create(ACCT, { ...request, roomId: "unrelated" }).code, "not_found");
+  const realDevice = room.deviceId;
+  room.deviceId = "desk-new";
+  assert.equal(engine.create(ACCT, request).code, "not_found");
+  room.deviceId = realDevice;
+
+  const rename = fs.renameSync;
+  const fault = t.mock.method(fs, "renameSync", (src, target) => {
+    if (target === file) throw Object.assign(new Error("simulated full disk"), { code: "ENOSPC" });
+    return rename(src, target);
+  });
+  try { assert.equal(engine.create(ACCT, request).code, "server_error"); }
+  finally { fault.mock.restore(); }
+  assert.equal(store.get(ACCT, saved[0].id).state, "held");
+  assert.equal(fs.readFileSync(file, "utf8"), held, "a failed review keeps every recovered body");
+  const replacement = engine.create(ACCT, request).entry;
+  assert.ok(replacement && replacement.id !== saved[0].id);
+  assert.equal(store.armedCount(ACCT), 1);
+  assert.deepEqual(inspectSchedules(file), { armed: 1, held: 9 });
+  const again = new ScheduleStore(w.accountsDir, { now: () => now });
+  const next = new ScheduleEngine({ store: again, now: () => now });
+  next.bindHost({ peekRoom: id => w.rooms.get(id) });
+  assert.equal(next.create(ACCT, request).entry.id, replacement.id);
+  assert.equal(next.create(ACCT, { ...request, replaces: saved[1].id }).code, "bad_args");
+  assert.equal(next.create(ACCT, { ...request, creationKey: "different-operation" }).code, "not_found");
+  assert.equal(again.listRoom(ACCT, room.id).length, 10);
+  assert.equal(again.listRoom(ACCT, room.id).some(item => item.id === saved[0].id), false);
+  assert.equal(next.cancel(ACCT, saved[1].id).state, "retired");
+  assert.equal(next.create(ACCT, create).entry.state, "armed");
+  now += 1000;
+  assert.deepEqual(inspectSchedules(file), { armed: 2, held: 8 });
+});
+
+test("a withdrawn intent stays reserved through a new grant and cannot make the table unreadable", t => {
+  const root = tmpDir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let visible = true;
+  let revision = "a".repeat(32);
+  const scope = { access: () => ({ shared: visible, revision, fenced: true }), now: () => T0 };
+  const open = () => {
+    const store = new ScheduleStore(root, scope);
+    const engine = new ScheduleEngine({ store, now: scope.now });
+    engine.bindHost({ peekRoom: id => ({ id, deviceId: "pc", accountId: ACCT }) });
+    store.prime(ACCT);
+    return { engine, store };
+  };
+  const { engine, store } = open();
+  const input = { roomId: "s1", text: "prior draft", segment: "steer", kind: "once",
+    at: T0 + 60000, creationKey: "previous-intent-01" };
+  const first = engine.create(ACCT, input);
+  assert.ok(first.entry);
+  visible = false;
+  store.restrict(ACCT, "pc");
+  assert.equal(engine.textOf(ACCT, first.entry.id), null);
+  visible = true;
+  revision = "b".repeat(32);
+  store.restrict(ACCT, "pc");
+  const duplicate = engine.create(ACCT, input);
+  const changed = engine.create(ACCT, { ...input, text: "second copy" });
+  assert.equal(engine.priorCreation(ACCT, input).code, "session_switched");
+  assert.deepEqual(store.findCreation(ACCT, input.creationKey, T0), { withdrawn: true });
+  const fresh = engine.create(ACCT, { ...input, creationKey: "next-creation-0001" });
+  assert.ok(fresh.entry);
+  const restarted = open();
+  assert.equal(restarted.store.unavailable(ACCT), false, "a retry must never persist duplicate creation keys");
+  assert.equal(duplicate.code, "session_switched");
+  assert.equal(changed.code, "session_switched");
+  assert.equal(restarted.engine.create(ACCT, input).code, "session_switched");
+  assert.deepEqual(restarted.store.listRoom(ACCT, input.roomId).map(row => row.id), [fresh.entry.id]);
+  assert.equal(restarted.engine.textOf(ACCT, first.entry.id), null);
+});
+
+test("indexed room projections follow moves, rollbacks, live receipts and purge without retaining stale previews", t => {
+  const w = makeWorld();
+  t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
+  const room = w.addRoom("first");
+  w.addRoom("second");
+  const affected = createEvery(w, "first", 60000, { creationKey: "intent-a" });
+  const survivor = createEvery(w, "second", 60000, { creationKey: "intent-b" });
+  const rows = (id = "first") => w.store.listRoom(ACCT, id, w.now(), "dev-1");
+  const intent = key => w.store.findCreation(ACCT, key, w.now());
+  assert.deepEqual(rows().map(r => r.id), [affected.id]);
+  assert.equal(intent("intent-a"), affected);
+  assert.equal(w.store.keepsRoom(room), true);
+  const persist = t.mock.method(w.store, "_persist", () => false);
+  assert.equal(w.engine.create(ACCT, { ...affected, roomId: "second", creationKey: "refused" }).code, "server_error");
+  persist.mock.restore();
+  assert.equal(intent("refused"), null);
+  assert.deepEqual(rows("second").map(r => r.id), [survivor.id]);
+  assert.equal(w.engine.cancel(ACCT, affected.id), affected);
+  assert.equal(rows()[0].retireReason, "canceled");
+  assert.equal(w.store.keepsRoom(room), false);
+  const active = createEvery(w, "first", 60000, { creationKey: "intent-c" });
+  assert.deepEqual(w.store.armedOfRoom("first"), [active]);
+  assert.equal(w.store.armedCount(ACCT, "first"), 1);
+  assert.equal(w.store.purgeSessions(ACCT, item => item.roomId === "first"), 2);
+  assert.deepEqual(rows(), []);
+  assert.equal(intent("intent-c"), null);
+  assert.equal(intent("intent-a"), null);
+  assert.equal(intent("intent-b"), survivor);
+  assert.equal(w.store.keepsRoom(room), false);
+  assert.deepEqual(w.store.armedOfRoom("first"), []);
+  const replacement = createEvery(w, "first", 60000, { creationKey: "intent-a" });
+  assert.equal(intent("intent-a"), replacement);
+  assert.deepEqual(rows().map(r => r.id), [replacement.id]);
 });

@@ -5,11 +5,10 @@ import type { PiTheme, PiLayout, PiStageSize } from "@/components/pi/shared/view
  * Dev gallery screen registry (plan P2.4, D6, D7). Merged and rewritten from replica's src/app/registry/pi.ts (types, glob)
  * and piScreens.ts (validation, sorting); used only by gallery.html -> dev/main.tsx, excluded from prod builds. Conventions: R/pi/shell-changes.md §3–§4.
  *
- * Screen files: src/pi/dev/screens/<area>/<screen-id>.tsx (area = a | b | c, optional subdirs), must export:
- *   export const piScreen: PiScreenMeta
- *   export default function Screen({ viewport, theme }: PiScreenProps) { … }
- * Paths with an underscore-prefixed segment (e.g. screens/b/_lightbox/lightbox.tsx) are dev screens: still registered, routable, and listed in #/pi,
- * but only captured by the screenshot script when explicitly named via --screens, and excluded from the 32-screen count. Underscore files without piScreen are treated as helpers and ignored.
+ * Each directory pairs its _catalog.ts entries with <id>.tsx default components.
+ * Keeping metadata out of the component modules preserves React Fast Refresh.
+ * Paths containing an underscore-prefixed segment are dev-only screens, still
+ * registered and routable. Files such as _frame.tsx are shared helpers.
  *
  * Route: #/pi/<screen-id>?vp=1440x900|390x844&theme=light|dark
  */
@@ -19,7 +18,7 @@ export type { PiTheme, PiLayout, PiStageSize }
 /** Design area: a = shell & lists, b = transcript & right pane, c = composer, menus, dialogs, settings */
 export type PiArea = "a" | "b" | "c"
 
-/** `export const piScreen` metadata on a screen file */
+/** One entry in a screen directory’s _catalog.ts. */
 export interface PiScreenMeta {
   /** = filename (without .tsx), also used for route and screenshot filenames: alphanumeric joined by single - or _ (no --) */
   id: string
@@ -40,10 +39,10 @@ export interface PiScreenMeta {
 export interface PiScreenProps {
   viewport: PiLayout
   theme: PiTheme
+  keyboard: boolean
 }
 
 export interface PiScreenModule {
-  piScreen: PiScreenMeta
   default: ComponentType<PiScreenProps>
 }
 
@@ -97,12 +96,28 @@ export interface RegisteredPiScreen {
 }
 
 const modules = import.meta.glob<PiScreenModule>("./screens/**/*.tsx", { eager: true })
+const catalogs = import.meta.glob<PiScreenMeta[]>("./screens/**/_catalog.ts", { eager: true, import: "default" })
 
 /** Registration problems: console.warn only (dev/main.tsx); screenshot script reads window.__PI_GALLERY__.errors to fail */
 export const piErrors: PiGalleryProblem[] = []
 
 const NAME_RE = /^[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*$/
 const list: RegisteredPiScreen[] = []
+
+const metadata = new Map<string, PiScreenMeta>()
+for (const [catalog, entries] of Object.entries(catalogs)) {
+  const where = catalog.replace(/^\.\//, "src/pi/dev/")
+  for (const entry of entries) {
+    const file = catalog.slice(0, -"_catalog.ts".length) + entry.id + ".tsx"
+    if (!Object.hasOwn(modules, file)) {
+      piErrors.push({ where, message: `No screen component for "${entry.id}" in this directory` })
+    } else if (metadata.has(file)) {
+      piErrors.push({ where, message: `Duplicate catalog entry for "${entry.id}"` })
+    } else {
+      metadata.set(file, entry)
+    }
+  }
+}
 
 for (const [file, mod] of Object.entries(modules)) {
   const rel = file.replace(/^\.\/screens\//, "")
@@ -111,25 +126,24 @@ for (const [file, mod] of Object.entries(modules)) {
   const dirArea = segments.length > 1 && (PI_AREAS as string[]).includes(segments[0]) ? (segments[0] as PiArea) : null
   const where = `src/pi/dev/screens/${rel}`
   const err = (message: string) => piErrors.push({ where, message })
-  const meta = mod?.piScreen
+  const filename = segments[segments.length - 1]
+  const meta = metadata.get(file)
   if (!meta) {
-    if (!hidden) err("Screen file must export `export const piScreen: PiScreenMeta` and `export default function Screen(props: PiScreenProps)`; place helpers in src/components/pi/ or prefix filename with _")
+    if (!filename.startsWith("_")) err("Add this screen to the adjacent _catalog.ts or prefix the helper filename with _")
     continue
   }
   if (typeof mod.default !== "function") {
     err("Missing `export default function Screen(props: PiScreenProps)`")
     continue
   }
-  const id = segments[segments.length - 1].replace(/\.tsx$/, "")
-  if (meta.id !== id) err(`piScreen.id "${meta.id}" does not match filename "${id}"`)
-  if (!NAME_RE.test(meta.id ?? "")) err(`piScreen.id "${meta.id}" must be alphanumeric joined by single - or _`)
+  if (!NAME_RE.test(meta.id ?? "")) err(`Screen id "${meta.id}" must be alphanumeric joined by single - or _`)
   if (!(PI_AREAS as string[]).includes(meta.area)) {
-    err(`piScreen.area "${meta.area}" is not a / b / c`)
+    err(`Screen area "${meta.area}" is not a / b / c`)
     continue
   }
-  if (dirArea && dirArea !== meta.area) err(`piScreen.area "${meta.area}" does not match directory ${dirArea}/`)
+  if (dirArea && dirArea !== meta.area) err(`Screen area "${meta.area}" does not match directory ${dirArea}/`)
   if (!dirArea && !hidden) err("Screen files must live under src/pi/dev/screens/<a|b|c>/ (area filter uses directory)")
-  if (!meta.title) err("Missing piScreen.title")
+  if (!meta.title) err("Missing screen title")
   const themes = meta.themes?.length ? [...meta.themes] : (["light"] as PiTheme[])
   for (const t of themes) if (!(PI_THEMES as string[]).includes(t)) err(`themes entry "${t}" is not light / dark`)
   if (new Set(themes).size !== themes.length) err("themes contains duplicates")

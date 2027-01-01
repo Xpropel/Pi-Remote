@@ -16,7 +16,7 @@ const WebSocket = require("ws");
 const { startRelay } = require("../relay/server.js");
 const { DEFAULT_CONFIG, loadConfig, sanitizeTypedConfig } = require("../relay/config.js");
 const { purgeSessions } = require("../relay/purge.js");
-const { ARCHIVE_MAX_SESSIONS, storeSessionArchive, broadcastSessionArchive } = require("../relay/sessionArchive.js");
+const { ARCHIVE_MAX_SESSIONS, ArchiveCache, sanitizeArchive } = require("../relay/sessionArchive.js");
 const { keepaliveSweep } = require("../relay/conn.js");
 const { send } = require("../relay/wire.js");
 const { pruneDedupe, dedupeKeyOf } = require("../relay/commands.js");
@@ -94,22 +94,33 @@ function wsClient(port) {
 
 async function authedLocal(relay) {
   const c = await wsClient(relay.localPort);
-  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 4, client: { kind: "extension", version: "4.0.0", platform: "macos" } });
+  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5, client: { kind: "extension", version: "4.0.0", platform: "macos" } });
   const auth = await c.type("auth_result", (f) => f.ok === true);
   assert.equal(auth.ok, true);
   return c;
 }
 
-async function localRoom(relay, roomId = ROOM) {
+async function commandTarget(t, relay) {
+  const device = await authedLocal(relay);
+  t.after(() => device.close());
+  const deviceId = "test-computer";
+  device.send({ type: "device_register", device: {
+    sessionAccess: "all", id: deviceId, name: "Computer", platform: "linux", projects: ["/tmp"], requiresSealedContent: false,
+  } });
+  const list = await device.type("room_list", f => f.devices?.some(d => d.id === deviceId && d.accessRevision));
+  return { deviceId, enc: false, accountId: "admin", accessRevision: list.devices.find(d => d.id === deviceId).accessRevision };
+}
+
+async function localRoom(relay, roomId = ROOM, deviceId) {
   const c = await authedLocal(relay);
-  c.send({ type: "room_register", room: { id: roomId, label: roomId, cwd: "/tmp", epoch: 1, instance: "inst-" + roomId } });
+  c.send({ type: "room_register", room: { id: roomId, deviceId, label: roomId, cwd: "/tmp", epoch: 1, instance: "inst-" + roomId } });
   await c.type("room_registered");
   return c;
 }
 
 async function authedViewer(relay) {
   const v = await wsClient(relay.viewerPort);
-  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 4, caps: ["err.v4", "session.purge"] });
+  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 5, caps: ["err.v5", "session.purge"] });
   const auth = await v.type("auth_result");
   assert.equal(auth.ok, true);
   return v;
@@ -140,12 +151,14 @@ function purgeHarness({ roomFileExists, drop } = {}) {
   };
   const room = { id, accountId: "admin", online: false, viewers: new Set([viewer]) };
   const rooms = {
-    viewers: new Set([viewer]),
+    viewers: new Set([viewer]), sessionPolicy: () => ({ revision: "a".repeat(32) }),
     map: new Map([[id, room]]),
     peek(rid) { return this.map.get(rid) || null; },
     broadcastRoomList() { this.listBroadcasts = (this.listBroadcasts || 0) + 1; },
   };
-  const archive = new Map([[id, { id }]]);
+  const device = {};
+  rooms.archiveCache = new ArchiveCache();
+  rooms.archiveCache.put(device, { id, messages: [] }, "revision-1");
   const store = {
     _file(rid) { return path.join(dir, rid + ".jsonl"); },
     drop(rid) {
@@ -155,7 +168,7 @@ function purgeHarness({ roomFileExists, drop } = {}) {
   };
   const indexCalls = [];
   const index = { forgetSession(accountId, deviceId, sid) { indexCalls.push([accountId, deviceId, sid]); return true; } };
-  const devices = new Map([["dev-1", { archives: archive }]]);
+  const devices = new Map([["dev-1", device]]);
   return { dir, id, file, frames, viewer, room, rooms, store, index, indexCalls, devices };
 }
 
@@ -190,7 +203,7 @@ test("relay mid-4: broadcasts and removes index/archive/room only once transcrip
     assert.equal(h.devices.get("dev-1").archives.has(h.id), false);
     assert.deepEqual(h.indexCalls, [["admin", "dev-1", h.id]]);
     assert.equal(h.rooms.map.has(h.id), false);
-    assert.ok(h.frames.some((f) => f.type === "session_removed" && f.ids.includes(h.id)), "broadcasts session_removed");
+    assert.ok(h.frames.some((f) => f.type === "update" && f.op === "sessions.check" && f.data.removed.includes(h.id)), "broadcasts session_removed");
     assert.ok(h.frames.some((f) => f.type === "room_offline"), "marks room offline for viewers first");
     assert.equal(h.rooms.listBroadcasts, 1);
   } finally {
@@ -198,37 +211,53 @@ test("relay mid-4: broadcasts and removes index/archive/room only once transcrip
   }
 });
 
-/* ---------------- relay mid-16: viewer disconnect keeps keyless in-flight onResult ---------------- */
-
-test("relay mid-16: keyless in-flight command still invokes onResult after viewer disconnects", async (t) => {
+test("an accepted delete still commits after its viewer disconnects and cannot run again", async t => {
   const relay = await boot();
-  const dir = relay.cfg.dataDir;
-  t.after(async () => {
-    try { await relay.close(); } catch {}
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-  const c = await localRoom(relay);
-  const v = await authedViewer(relay);
-  t.after(() => { try { c.close(); } catch {} });
   const target = "sess-deleted-while-offline";
+  const deviceId = "desktop";
+  const host = await authedLocal(relay);
+  const viewer = await authedViewer(relay);
+  t.after(async () => {
+    host.close();
+    viewer.close();
+    await relay.close();
+    fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true });
+  });
+  const { page } = require("./helpers/catalog.cjs");
+  const auth = host.frames.find(frame => frame.type === "auth_result");
+  const { generation } = auth.manifestBatch;
+  host.send({ type: "device_register", device: { sessionAccess: "all", id: deviceId, name: "Private", platform: "linux" } });
+  const fileRevision = "v1";
+  host.send(page(generation, 1, [{ id: target, fileRevision }], { deviceId }));
+  assert.ok((await host.type("session_manifest_applied")).ok);
   relay.store.seedOrMerge(target, [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }]);
   relay.store.flushAll();
   const file = relay.store._file(target);
-  assert.equal(fs.existsSync(file), true, "transcript written to disk");
-
-  v.send({
-    type: "command", id: "del-offline", room: ROOM, command: "delete_session",
-    args: { sessionPath: `/tmp/1700000000000_${target}.jsonl` },
-  });
-  const fwd = await c.type("command", (f) => f.command === "delete_session");
-  assert.deepEqual(fwd.args, { sessionPath: `/tmp/1700000000000_${target}.jsonl` });
-
-  // Viewer disconnects before result returns (intentionally no dedupeKey)
-  v.close();
-  await until(() => relay.rooms.viewers.size === 0, "viewer removed from room");
-  c.send({ type: "command_result", id: fwd.id, ok: true, data: { status: "deleted" } });
-  await until(() => !fs.existsSync(file), "server copy cleaned up after delete", 4000);
-  assert.equal(relay.store.exists(target), false, "session removed from store");
+  assert.ok(fs.existsSync(file));
+  const intent = {
+    type: "mutation", id: "del", op: "sessions.delete", idempotencyKey: "unique-delete-key",
+    params: { deviceId, sessionId: target, fileRevision, clearedAt: 0, requireTrash: false,
+      accessRevision: relay.index.sessionPolicy("admin", deviceId).revision },
+  };
+  viewer.send(intent);
+  const request = await host.type("session_file");
+  assert.equal(request.op, intent.op);
+  assert.equal(request.sessionId, target);
+  assert.equal(Object.hasOwn(request, "path"), false);
+  viewer.close();
+  await until(() => relay.rooms.viewers.size === 0, "viewer removed");
+  host.send(page(generation, 2, [], { deviceId, removed: [target] }));
+  assert.ok((await host.type("session_manifest_applied")).ok);
+  host.send({ type: "session_file_result", requestId: request.requestId, deviceId, ok: true,
+    data: { deviceId, sessionId: target, fileRevision, method: "unlink" } });
+  await until(() => !fs.existsSync(file), "server copy cleaned up after delete");
+  assert.equal(relay.store.exists(target), false);
+  assert.equal(relay.index.getSession("admin", deviceId, target).deleted, true);
+  const reopened = await authedViewer(relay);
+  t.after(() => reopened.close());
+  reopened.send(intent);
+  assert.ok((await reopened.type("result", f => f.id === intent.id)).ok);
+  assert.equal(host.frames.filter(f => f.type === "session_file").length, 1);
 });
 
 test("a lost viewer before dispatch can verify its exact unsent message, without a lookup ever sending it", async (t) => {
@@ -307,10 +336,11 @@ test("a parked write stays result_unknown across host reconnect, while interrupt
     await relay.close();
     fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true });
   });
-  const host = await localRoom(relay);
+  const target = await commandTarget(t, relay);
+  const host = await localRoom(relay, ROOM, target.deviceId);
   const viewer = await authedViewer(relay);
   const bootId = viewer.frames.find((f) => f.type === "auth_result").boot;
-  channel.attach(viewer.ws);
+  channel.attach(viewer.ws, () => target);
   channel.connected(bootId, viewer.frames.find(f => f.type === "auth_result").caps.includes("command.lookup"));
   const pending = channel.command(ROOM, "compact", {}, "lost", "once");
   const outcome = pending.catch((e) => e.code);
@@ -326,11 +356,11 @@ test("a parked write stays result_unknown across host reconnect, while interrupt
   host.close();
   await until(() => !relay.rooms.commandWaiters.size, "host disconnect cleared all wire IDs");
 
-  const host2 = await localRoom(relay);
+  const host2 = await localRoom(relay, ROOM, target.deviceId);
   const viewer2 = await authedViewer(relay);
   const nextBoot = viewer2.frames.find((f) => f.type === "auth_result").boot;
   assert.equal(nextBoot, bootId);
-  channel.attach(viewer2.ws);
+  channel.attach(viewer2.ws, () => target);
   channel.connected(nextBoot, viewer2.frames.find(f => f.type === "auth_result").caps.includes("command.lookup"));
   const retry = await viewer2.wait((f) => f.id === accepted.id);
   assert.equal(retry.type, "ack");
@@ -378,6 +408,30 @@ test("relay mid-8: dedupe eviction drops completed entries only and retains wait
   assert.equal(rooms.dedupe.has(ROOM + "|get_state|abc|old0"), false);
 });
 
+test("a burst of completed commands is evicted in a bounded pass past pending work on other hosts", () => {
+  let visited = 0;
+  class CountedMap extends Map {
+    *[Symbol.iterator]() {
+      for (const pair of super[Symbol.iterator]()) {
+        visited++;
+        yield pair;
+      }
+    }
+  }
+  const rooms = { dedupe: new CountedMap(), commandWaiters: new Map() };
+  const now = Date.now();
+  for (let i = 0; i < 2200; i++) {
+    const entry = { wireId: "request-" + i, at: now, done: i >= 2050, waiters: i === 2050 ? [{}] : [] };
+    rooms.dedupe.set(i, entry);
+    rooms.commandWaiters.set(entry.wireId, entry);
+  }
+  pruneDedupe(rooms, { dedupeTtlMs: 600000 });
+  assert.equal(rooms.dedupe.size, 2051);
+  assert.equal(rooms.commandWaiters.size, 2051);
+  assert.ok(rooms.dedupe.has(0) && rooms.dedupe.has(2050) && !rooms.dedupe.has(2199));
+  assert.ok(visited <= 3 * 2200, "avoid rescanning in-flight requests for every eviction, visited " + visited);
+});
+
 /* ---------------- relay low-10: dedupe key binds command and args ---------------- */
 
 test("relay low-10: reusing dedupeKey with different command or args does not replay previous result", async (t) => {
@@ -397,8 +451,8 @@ test("relay low-10: reusing dedupeKey with different command or args does not re
   assert.deepEqual((await v.type("ack", (f) => f.id === "q1")).data, { n: 1 });
 
   // Same key, different command: must forward as new command
-  v.send({ type: "command", id: "q2", room: ROOM, command: "get_sessions", args: {}, dedupeKey: "same" });
-  const f2 = await c.type("command", (f) => f.command === "get_sessions");
+  v.send({ type: "command", id: "q2", room: ROOM, command: "get_session_stats", args: {}, dedupeKey: "same" });
+  const f2 = await c.type("command", (f) => f.command === "get_session_stats");
   c.send({ type: "command_result", id: f2.id, ok: true, data: { n: 2 } });
   const ack2 = await v.type("ack", (f) => f.id === "q2");
   assert.equal(ack2.dedup, undefined, "new command is not a dedupe replay");
@@ -423,40 +477,36 @@ test("relay low-10: reusing dedupeKey with different command or args does not re
 
 test("relay mid-6: session archive enforces LRU cap and refreshes recency on re-push", () => {
   const dev = {};
+  const cache = new ArchiveCache();
   for (let i = 0; i <= ARCHIVE_MAX_SESSIONS; i++) {
-    storeSessionArchive(dev, { id: "s" + i, messages: [] });
+    cache.put(dev, { id: "s" + i, messages: [] });
   }
   assert.equal(dev.archives.size, ARCHIVE_MAX_SESSIONS);
   assert.equal(dev.archives.has("s0"), false, "oldest entry evicted");
   assert.equal(dev.archives.has("s" + ARCHIVE_MAX_SESSIONS), true);
   // Re-push s1 -> becomes most recent; next insert evicts s2 instead
-  storeSessionArchive(dev, { id: "s1", messages: [] });
-  storeSessionArchive(dev, { id: "s-new", messages: [] });
+  cache.put(dev, { id: "s1", messages: [] });
+  cache.put(dev, { id: "s-new", messages: [] });
   assert.equal(dev.archives.has("s1"), true, "refreshed entry is not evicted first");
   assert.equal(dev.archives.has("s2"), false);
 });
 
-test("relay mid-6: live archive broadcast sanitizes extra fields and drops payloads over 200KB", () => {
-  const frames = [];
-  const viewer = { readyState: 1, bufferedAmount: 0, send(data) { frames.push(JSON.parse(data)); } };
-  const rooms = { viewers: new Set([viewer]) };
-  const raw = {
-    id: "s1",
-    internalSecret: "do not broadcast",
-    messages: [{ id: "m1", role: "user", text: "hi", secret: "x" }],
-  };
-  assert.equal(broadcastSessionArchive(rooms, "dev-1", raw, {}), true);
-  assert.equal(frames.length, 1);
-  assert.equal(frames[0].session.id, "s1");
-  assert.equal(frames[0].session.internalSecret, undefined, "extra fields stripped");
-  assert.deepEqual(frames[0].session.messages, [{ id: "m1", role: "user", text: "hi" }]);
-
-  const huge = {
-    id: "s2",
-    messages: Array.from({ length: 30 }, (_, i) => ({ id: "m" + i, role: "user", text: "x".repeat(8000) })),
-  };
-  assert.equal(broadcastSessionArchive(rooms, "dev-1", huge, {}), false, "archives over 200KB are not broadcast");
-  assert.equal(frames.length, 1);
+test("relay mid-6: archive admission rejects private extras and payloads over 200 KiB before caching", () => {
+  const cache = new ArchiveCache();
+  const device = {};
+  const record = { id: "s1", messages: [{ id: "m1", role: "user", text: "hi" }] };
+  assert.ok(cache.put(device, record, "v1"));
+  assert.deepEqual(cache.get(device, "s1", "v1"), record);
+  for (const raw of [
+    { ...record, internalSecret: "do not transmit" },
+    { ...record, messages: [{ ...record.messages[0], secret: "x" }] },
+    { ...record, messages: Array.from({ length: 30 }, (_, i) => ({ id: "m" + i, role: "user", text: "x".repeat(8000) })) },
+  ]) {
+    assert.equal(sanitizeArchive(raw), null);
+    assert.equal(cache.put(device, raw, "v2"), false);
+    assert.equal(cache.get(device, record.id, "v1"), null);
+    assert.equal(cache.bytes, 0);
+  }
 });
 
 /* ---------------- relay mid-7: keepalive guards missing _state ---------------- */
@@ -642,36 +692,40 @@ test("relay mid-15: config.example.json covers all DEFAULT_CONFIG keys", () => {
 
 /* ---------------- relay mid-14: compaction failure must not report write failure ---------------- */
 
-test("relay mid-14: index compaction failure only warns; append succeeds and temp file is cleaned up", async () => {
+test("relay mid-14: roster compaction failure preserves the append and cleans up only its own temporary file", async t => {
   const dir = tmpDir("pi-index-compact-");
   const realWarn = console.warn;
   const warnings = [];
   try {
     const index = new AccountIndex(dir);
-    const file = index._sessionsFile("admin", "dev");
+    const file = index._devicesFile("admin");
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const rows = [];
     for (let i = 0; i < 300; i++) {
-      rows.push(JSON.stringify({ kind: "session", id: "s" + i, name: "x".repeat(900), updatedAt: 1 }));
+      rows.push(JSON.stringify({ kind: "device", id: "s" + i, name: "x".repeat(900), updatedAt: 1 }));
     }
     fs.writeFileSync(file, rows.join("\n") + "\n");
     assert.ok(fs.statSync(file).size >= 256 * 1024, "file exceeds compaction threshold");
 
-    // Force temp file write failure via dangling symlink (fails even as root)
-    const tmp = file + ".tmp";
-    fs.symlinkSync(path.join(dir, "no-such-dir", "target"), tmp);
-    console.warn = (...a) => warnings.push(a.join(" "));
-
-    const res = index.applyManifest("admin", "dev", {
-      sessions: [{ id: "new", name: "New session", updatedAt: Date.now() }],
-      updatedAt: Date.now(),
+    const other = file + ".tmp";
+    fs.writeFileSync(other, "unrelated");
+    let tmp;
+    const rename = fs.renameSync;
+    t.mock.method(fs, "renameSync", (from, to) => {
+      if (to !== file) return rename(from, to);
+      tmp = from;
+      throw Object.assign(new Error("simulated read-only filesystem"), { code: "EROFS" });
     });
+    console.warn = (...a) => warnings.push(a.join(" "));
+    const res = index.upsertDevice("admin", { id: "new", name: "New device" });
     assert.equal(res.ok, true, "row is already appended; must not return write_failed");
     assert.equal(res.reason, undefined);
     // Rewrite is deferred past the write path: yield one event loop tick before asserting
     await new Promise((resolve) => setImmediate(resolve));
     assert.match(warnings.join("\n"), /index compaction failed/);
+    assert.ok(tmp && tmp !== other);
     assert.equal(fs.existsSync(tmp), false, "temp file cleaned up");
+    assert.equal(fs.readFileSync(other, "utf8"), "unrelated");
     const text = fs.readFileSync(file, "utf8");
     assert.match(text, /"id":"new"/, "appended row remains in file");
     assert.ok(text.split("\n").filter(Boolean).length >= 300, "existing rows preserved");
@@ -687,7 +741,7 @@ function usageSnapshot(offsetMinutes = -300) {
   const day = "2026-10-20";
   return {
     v: "usage.activity.v1",
-    generatedAt: Date.now(),
+    generatedAt: Date.parse(day + "T12:00:00Z") - offsetMinutes * 60000,
     deviceId: "dev-usage",
     timezone: { id: offsetMinutes < 0 ? "America/New_York" : "Asia/Shanghai", offsetMinutes },
     range: { firstDay: day, lastDay: day, days: 1 },
@@ -700,7 +754,7 @@ function usageSnapshot(offsetMinutes = -300) {
     summary: {
       totals: { tokens: 10, messagesUser: 1, messagesAssistant: 1, sessions: 1, activeDays: 1 },
       streaks: { current: 1, longest: 1 },
-      peaks: { tokens: { date: day, value: 10 }, messages: { date: day, value: 2 } },
+      peaks: { tokens: { date: day, value: 10 }, messages: { date: day, value: 1 } },
       models: [],
       modelsWindowDays: 30,
     },
@@ -726,6 +780,7 @@ test("purge removes offline session timers, scheduled text and inbox metadata ac
   const accountId = "admin";
   const deviceId = "purge-host";
   const relay = await boot({ dataDir });
+  relay.index.upsertDevice(accountId, { id: deviceId, sessionAccess: "all", platform: "linux" });
   const id = "to-delete";
   const other = "to-keep";
   const ids = [];
@@ -751,7 +806,7 @@ test("purge removes offline session timers, scheduled text and inbox metadata ac
     assert.equal(room.viewers.size, 1);
     const done = purgeSessions({ ...relay, config: relay.cfg, accountId, deviceId, ids: [id] });
     assert.deepEqual(done, [id]);
-    await watcher.type("session_removed");
+    await watcher.type("update", f => f.op === "sessions.check");
     assert.equal(relay.rooms.scheduleText(accountId, ids[0]), null);
     assert.equal(relay.inbox.snapshot().some(x => x.roomId === id), false);
     for (const file of before.keys()) {
@@ -787,15 +842,15 @@ test("purge never drops an offline room owned by a different device", () => {
 });
 
 test("bulk session removal splits notifications at the viewer parser limit", async () => {
-  const { parseSessionRemoved, SESSION_REMOVED_MAX_IDS } = await import("../ui/src/relay/sessionRemoved.ts");
+  const { parseSessionUpdate, SESSION_REMOVED_MAX_IDS } = await import("../ui/src/relay/sessionRemoved.ts");
   const ids = Array.from({ length: 403 }, (_, i) => "old-" + i);
   const h = purgeHarness({ drop() { return true; } });
   try {
     const purged = purgeSessions({ ...h, accountId: "admin", deviceId: "dev-1", ids, config: {} });
     assert.deepEqual(purged, ids);
-    const frames = h.frames.filter(f => f.type === "session_removed");
-    assert.ok(frames.every(f => f.ids.length <= SESSION_REMOVED_MAX_IDS));
-    assert.deepEqual(frames.flatMap(f => parseSessionRemoved(f).ids), ids);
+    const frames = h.frames.filter(f => f.type === "update" && f.op === "sessions.check");
+    assert.ok(frames.every(f => f.data.removed.length <= SESSION_REMOVED_MAX_IDS));
+    assert.deepEqual(frames.flatMap(f => parseSessionUpdate(f).removed), ids);
   } finally { fs.rmSync(h.dir, { recursive: true, force: true }); }
 });
 
@@ -892,11 +947,12 @@ test("lost ack after result eviction never repeats a viewer write, including on 
   const { CommandChannel } = await import("../ui/src/relay/commands.ts");
   const relay = await boot({ dedupeTtlMs: 15 });
   t.after(async () => { await relay.close(); fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true }); });
-  const host = await localRoom(relay);
+  const target = await commandTarget(t, relay);
+  const host = await localRoom(relay, ROOM, target.deviceId);
   const v = await authedViewer(relay);
   const ch = new CommandChannel({ acceptTimeoutMs: 500, graceMs: 1000 });
   t.after(() => ch.dispose());
-  ch.attach(v.ws);
+  ch.attach(v.ws, () => target);
   ch.connected(relay.rooms.boot, true);
   const outcome = ch.command(ROOM, "prompt", { message: "one test", cid: "once" })
     .then(() => "success", e => e.code);
@@ -911,7 +967,7 @@ test("lost ack after result eviction never repeats a viewer write, including on 
   pruneDedupe(relay.rooms, relay.cfg);
   assert.equal(relay.rooms.dedupe.size, 0);
   const again = await authedViewer(relay);
-  ch.attach(again.ws);
+  ch.attach(again.ws, () => target);
   ch.connected(relay.rooms.boot, true);
   const reply = await again.wait(f => f.id === accepted.id);
   assert.equal(reply.type, "ack", "a lookup cannot start a new model call after eviction");
@@ -929,7 +985,7 @@ test("repeated in-flight requests from one socket do not multiply waiters, timer
   t.after(async () => { await relay.close(); fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true }); });
   const host = await localRoom(relay);
   const v = await authedViewer(relay);
-  const frame = { type: "command", id: "same", room: ROOM, command: "prompt", args: {message:"once"}, dedupeKey:"one" };
+  const frame = { type: "command", id: "same", room: ROOM, command: "prompt", args: {message:"once", cid:"one-pending"}, dedupeKey:"one" };
   v.send(frame);
   const original = await host.type("command");
   await v.type("command_accepted");
@@ -949,7 +1005,7 @@ test("repeated in-flight requests from one socket do not multiply waiters, timer
   const cached = await v.type("ack", f => f.id === "late");
   assert.equal(cached.dedup, true);
   assert.equal(cached.data.n, 1);
-  for (const replace of [{ dedupeKey: null }, { dedupeKey: "missing" }, { args: {message:"other"} }]) {
+  for (const replace of [{ dedupeKey: null }, { dedupeKey: "missing" }, { args: {message:"other", cid:"one-pending"} }]) {
     v.send({ ...frame, ...replace, id: "no-match", lookupOnly: true });
     const r = await v.wait(f => f.id === "no-match");
     assert.equal(r.type, "ack");
@@ -986,11 +1042,15 @@ test("pending cid blocks a second send from another tab before and after queue a
   assert.equal((await first.type("ack")).ok, true);
   assert.equal((await second.type("ack")).data.disposition, "queued");
   await refused({ ...frame, id: "different-key", command: "steer", dedupeKey: "other-key" });
-  await refused({ type: "message", id: "legacy", room: ROOM, cid: frame.args.cid, text: frame.args.message });
-  second.send({ type: "message", id: "new-legacy", room: ROOM, cid: "next", text: frame.args.message });
-  assert.equal((await second.type("ack")).ok, true);
-  await host.type("message");
-  await refused({ ...frame, id: "after-legacy", args: { ...frame.args, cid: "next" } });
+  for (const cid of [frame.args.cid, "next"]) {
+    second.send({ type: "message", id: "retired", room: ROOM, cid, text: frame.args.message });
+    assert.equal((await second.type("error", f => f.id === "retired")).code, "unknown_type");
+  }
+  second.send({ ...frame, id: "fresh", command: "steer", args: { ...frame.args, cid: "next" } });
+  const fresh = await host.type("command", f => f.args.cid === "next");
+  host.send({ type: "command_result", id: fresh.id, room: ROOM, ok: true });
+  assert.equal((await second.type("ack", f => f.id === "fresh")).ok, true);
+  await refused({ ...frame, id: "cross-mode", args: { ...frame.args, cid: "next" } });
   second.send({ ...frame, id: "new", args: { ...frame.args, cid: "another" } });
   const next = await host.type("command");
   assert.equal(next.args.cid, "another");
@@ -998,6 +1058,41 @@ test("pending cid blocks a second send from another tab before and after queue a
   await second.type("ack");
   assert.equal(host.frames.filter(f => f.type === "command" || f.type === "message").length, 3);
 });
+
+for (const [problem, result] of [
+  ["a missing status", { room: ROOM }],
+  ["a non-boolean status", { room: ROOM, ok: "false" }],
+  ["a different room", { room: "other-room", ok: false, code: "room_offline" }],
+]) {
+  test("a host reply with " + problem + " cannot confirm or release a message ID", async t => {
+    const relay = await boot();
+    t.after(async () => { await relay.close(); fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true }); });
+    const host = await localRoom(relay);
+    const first = await authedViewer(relay);
+    const second = await authedViewer(relay);
+    const request = { type: "command", room: ROOM, command: "prompt", args: { message: "once", cid: "uncertain" } };
+    first.send({ ...request, id: "first" });
+    const original = await host.type("command");
+    host.send({ type: "command_result", id: original.id, ...result });
+    const ack = await first.type("ack");
+    second.send({ ...request, command: "steer", id: "again" });
+    const retry = await second.wait(frame => frame.id === "again");
+    assert.equal(retry.type, "ack", "another tab cannot forward a possibly executed request");
+    assert.equal(retry.code, "result_unknown");
+    assert.equal(ack.ok, false);
+    assert.equal(ack.code, "result_unknown");
+    assert.equal(host.frames.filter(frame => frame.type === "command").length, 1);
+    await relay.close();
+    const restarted = await boot({ dataDir: relay.cfg.dataDir });
+    try {
+      const reconnected = await localRoom(restarted);
+      const client = await authedViewer(restarted);
+      client.send({ ...request, id: "restored" });
+      assert.equal((await client.wait(frame => frame.id === "restored")).code, "result_unknown");
+      assert.equal(reconnected.frames.some(frame => frame.type === "command"), false);
+    } finally { await restarted.close(); }
+  });
+}
 
 test("a failed handoff leaves its cid usable by a later successful attempt", async (t) => {
   const relay = await boot();
@@ -1180,13 +1275,13 @@ test("configuration faults and device key errors do not quote the offending data
   // messages independently of the exact path the user needs to repair.
   const file = path.join(temp, "private input.json");
   const { loadDeviceKeys } = require("../deploy/lib/attach-keys.cjs");
-  for (const raw of ["private-value[invalid", '{"viewerToken":"never-echo-this", "payload": private-value}']) {
+  for (const raw of ["distinctive-user-value[invalid", '{"viewerToken":"never-echo-this", "payload": distinctive-user-value}']) {
     fs.writeFileSync(file, raw);
     for (const parse of [loadConfig, loadDeviceKeys]) {
       assert.throws(() => parse(file), error => {
         const message = error.message.replaceAll(file, "");
         assert.match(message, /parse|corrupted/);
-        assert.doesNotMatch(message, /private|never-echo|viewerToken|payload/);
+        assert.doesNotMatch(message, /distinctive-user|never-echo|viewerToken|payload/);
         return true;
       });
       assert.equal(fs.readFileSync(file, "utf8"), raw);
@@ -1226,6 +1321,148 @@ test("serialized snapshot budget respects UTF-8, LRU, oversize replies, expiry a
   rooms.dispose();
 });
 
+test("receipt removal failures remain in the backlog until retried, including during shutdown", async t => {
+  const { inspectRelay } = require("../relay/readiness.js");
+  const relay = await boot({ localHost: "127.0.0.1", viewerHost: "127.0.0.1" });
+  const { receipts } = relay.rooms;
+  const file = receipts._file("admin", "pc", ROOM);
+  const cfg = { ...relay.cfg, localPort: relay.localPort, viewerPort: relay.viewerPort };
+  const inspect = () => inspectRelay(cfg, { web: false });
+  const unlink = fs.unlinkSync;
+  let blocked = true;
+  t.after(async () => {
+    blocked = false;
+    await relay.close().catch(error => assert.equal(error.code, "METADATA_UNFLUSHED"));
+    fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true });
+  });
+  t.mock.method(fs, "unlinkSync", name => {
+    if (blocked && name === file) throw Object.assign(new Error("private-marker"), { code: "EROFS" });
+    return unlink(name);
+  });
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, "{}");
+  assert.equal(receipts.remove("admin", "pc", [ROOM]), false);
+  assert.equal(receipts.writePending, true);
+  assert.equal((await inspect()).storage?.writes, 1);
+  blocked = false;
+  receipts.retry();
+  assert.equal(receipts.writePending, false);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal((await inspect()).storage?.state, "cleared");
+  blocked = true;
+  fs.writeFileSync(file, "{}");
+  assert.equal(receipts.remove("admin", "pc", [ROOM]), false);
+  await assert.rejects(relay.close(), { code: "METADATA_UNFLUSHED", stores: ["receipts"] });
+  assert.equal(fs.existsSync(file), true);
+});
+
+test("storage reports count real retries, exclude ordinary buffers and clear when the disk recovers", async t => {
+  const { inspectRelay } = require("../relay/readiness.js");
+  const relay = await boot({ localHost: "127.0.0.1", viewerHost: "127.0.0.1", flushIntervalMs: 60000 });
+  const cfg = { ...relay.cfg, localPort: relay.localPort, viewerPort: relay.viewerPort };
+  const inspect = () => inspectRelay(cfg, { web: false });
+  const { store, inbox } = relay;
+  const append = store._appendBatch;
+  const rename = fs.renameSync;
+  let blocked = false;
+  t.after(async () => {
+    blocked = false;
+    await relay.close();
+    fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true });
+  });
+  t.mock.method(store, "_appendBatch", function (...args) {
+    return blocked ? { ok: false, writtenLines: 0, error: new Error("private-marker") } : append.apply(this, args);
+  });
+  t.mock.method(fs, "renameSync", (from, to) => {
+    if (blocked && to === inbox._file("admin")) throw Object.assign(new Error("private-marker"), { code: "EROFS" });
+    return rename(from, to);
+  });
+  for (const id of ["first", "second"]) store.record(id, { type: "remote_message", text: "private-marker" });
+  assert.equal((await inspect()).storage, undefined);
+  blocked = true;
+  store.flushAll();
+  store.flushAll();
+  inbox.upsertScheduleError({ accountId: "admin", roomId: "first", deviceId: "pc", key: "sched:offline", at: Date.now() });
+  assert.equal(inbox.writePending, true);
+  const failed = await inspect();
+  assert.equal(failed.state, "ready");
+  assert.equal(failed.metadataPending, true);
+  assert.equal(failed.storage?.state, "pending");
+  assert.equal(failed.storage.writes, 1);
+  assert.equal(failed.storage.reads, 0);
+  assert.equal(failed.storage.transcripts, 2);
+  assert.ok(Number.isSafeInteger(failed.storage.observedSeconds));
+  assert.ok(!JSON.stringify(failed).includes("private-marker"));
+  assert.equal((await inspectRelay({ ...cfg, dataDir: cfg.dataDir + "-other" })).storage, undefined);
+  const publicBody = await (await fetch(`http://127.0.0.1:${relay.viewerPort}/healthz`)).json();
+  assert.ok(!("storage" in publicBody) && !("metadataPending" in publicBody));
+  blocked = false;
+  inbox.retryWrites();
+  const writing = await inspect();
+  assert.equal(writing.metadataPending, undefined);
+  assert.equal(writing.storage.writes, 0);
+  assert.equal(writing.storage.transcripts, 2);
+  store.flushAll();
+  const cleared = await inspect();
+  assert.equal(cleared.storage.state, "cleared");
+  for (const id of ["first", "second"]) {
+    assert.equal(fs.readFileSync(store._file(id), "utf8").split("private-marker").length - 1, 1);
+  }
+});
+
+test("storage reports use elapsed time, keep no history of files and forget an old recovery", () => {
+  const { StorageMonitor } = require("../relay/storageStatus.js");
+  let now = 0, reads = 0, writes = 0, transcripts = 0;
+  const monitor = new StorageMonitor(() => ({ reads, writes, transcripts }), () => now);
+  assert.equal(monitor.sample(), undefined);
+  reads = 2;
+  assert.deepEqual(monitor.sample(), { state: "pending", reads: 2, writes: 0, transcripts: 0, observedSeconds: 0 });
+  now = 12500;
+  writes = 1;
+  reads = 0;
+  assert.deepEqual(monitor.sample(), { state: "pending", reads: 0, writes: 1, transcripts: 0, observedSeconds: 12 });
+  now = 21600;
+  writes = 0;
+  assert.deepEqual(monitor.sample(), { state: "cleared", observedSeconds: 21 });
+  now += 299999;
+  assert.deepEqual(monitor.sample(), { state: "cleared", observedSeconds: 21 });
+  now++;
+  assert.equal(monitor.sample(), undefined);
+  transcripts = 1;
+  assert.deepEqual(monitor.sample(), { state: "pending", reads: 0, writes: 0, transcripts: 1, observedSeconds: 0 });
+});
+
+test("local diagnostics distinguish an empty computer list from a read failure and recovery", async t => {
+  const { inspectRelay } = require("../relay/readiness.js");
+  const relay = await boot({ localHost: "127.0.0.1", viewerHost: "127.0.0.1", persistTranscripts: false });
+  t.after(async () => { await relay.close(); fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true }); });
+  const cfg = { ...relay.cfg, localPort: relay.localPort, viewerPort: relay.viewerPort };
+  const inspect = () => inspectRelay(cfg, { web: false });
+  const read = async () => {
+    const res = await fetch(`http://127.0.0.1:${relay.viewerPort}/healthz`);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    assert.ok(!("deviceListUnavailable" in body));
+    assert.ok(!JSON.stringify(body).includes("private-marker"));
+    return body.devices;
+  };
+  assert.equal((await inspect()).deviceListUnavailable, undefined);
+  assert.deepEqual(await read(), { online: 0, total: 0 });
+  relay.index.upsertDevice("admin", { id: "old", name: "private-marker", platform: "linux" });
+  assert.deepEqual(await read(), { online: 0, total: 1 });
+  const file = relay.index._devicesFile("admin");
+  fs.renameSync(file, file + ".saved");
+  const affected = await inspect();
+  assert.equal(affected.state, "ready");
+  assert.equal(affected.deviceListUnavailable, true);
+  assert.ok(!JSON.stringify(affected).includes("private-marker"));
+  assert.deepEqual(await read(), { online: 0, total: 0 });
+  fs.renameSync(file + ".saved", file);
+  assert.equal((await inspect()).deviceListUnavailable, undefined);
+  assert.deepEqual(await read(), { online: 0, total: 1 });
+});
+
 test("local diagnostics report retained pressure only for a verified listener pair and clear after release", async t => {
   const { inspectRelay } = require("../relay/readiness.js");
   const relay = await boot({ localHost: "127.0.0.1", viewerHost: "127.0.0.1", persistTranscripts: false, cacheTotalMaxBytes: 1 });
@@ -1251,7 +1488,7 @@ test("slow viewers recover only live content, preserve command order and honor c
     await relay.close();
     fs.rmSync(relay.cfg.dataDir, { force: true, recursive: true });
   });
-  current.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 4, caps: ["viewer.live-replay"] });
+  current.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 5, caps: ["viewer.live-replay"] });
   assert.ok((await current.type("auth_result")).caps.includes("viewer.live-replay"));
   host.send({ type: "snapshot", room: ROOM, messages: [{ role: "user", content: "hello", timestamp: 1 }] });
   await until(() => relay.store.info(ROOM).seq === 1, "history");
@@ -1423,8 +1660,8 @@ test("an unavailable session index cannot resurrect an erased timer or silently 
   assert(initial.index.forgetSession(accountId, deviceId, "deleted"));
   await initial.close();
   const raw = fs.readFileSync(table);
-  const read = fs.readFileSync;
-  const blocked = t.mock.method(fs, "readFileSync", (name, ...args) => {
+  const read = fs.lstatSync;
+  const blocked = t.mock.method(fs, "lstatSync", (name, ...args) => {
     if (name === indexFile) throw Object.assign(Error("volume not ready"), { code: "EIO" });
     return read(name, ...args);
   });
@@ -1460,7 +1697,7 @@ test("activation errors after binding both channels release the data lease and a
 });
 
 // Hold just one outbound journal flush. No artificial delay on unrelated I/O.
-for (const scenario of ["order", "switch", "readonly", "stop", "write-error"]) {
+for (const scenario of ["order", "switch", "reopened", "switch-back", "readonly", "stop", "write-error"]) {
   test("delivery during a slow journal flush preserves scope and order: " + scenario, async t => {
     const relay = await boot();
     const host = await localRoom(relay);
@@ -1488,8 +1725,9 @@ for (const scenario of ["order", "switch", "readonly", "stop", "write-error"]) {
     });
     v.send({ id: "first", room: ROOM, type: "command", command: "prompt", args: { cid: "first", message: "one" } });
     await until(() => release, "first flush");
-    v.send({ id: "side", type: "message", room: "another", cid: "side", text: "two" });
-    await other.type("message");
+    v.send({ id: "side", type: "command", command: "prompt", room: "another", args: { cid: "side", message: "two" } });
+    const side = await other.type("command", f => f.args.cid === "side");
+    other.send({ type: "command_result", room: "another", id: side.id, ok: true });
     await v.type("ack", f => f.ok && f.id === "side");
     assert.ok(!host.frames.some(f => f.type === "command"));
     assert.ok(!v.frames.some(f => f.id === "first"));
@@ -1500,12 +1738,17 @@ for (const scenario of ["order", "switch", "readonly", "stop", "write-error"]) {
       release();
       await closing;
     } else if (scenario === "order") {
-      v.send({ id: "abort", type: "abort", room: ROOM });
-      v.send({ id: "ordered", type: "message", room: ROOM, cid: "next", text: "three" });
+      v.send({ id: "abort", type: "command", command: "abort", room: ROOM });
+      v.send({ id: "ordered", type: "command", command: "follow_up", room: ROOM, args: { cid: "next", message: "three" } });
       release();
       const f = await host.type("command");
-      await host.type("message");
-      assert.deepEqual(host.frames.map(f => f.type).filter(x => ["message", "command", "abort"].includes(x)), ["command", "abort", "message"]);
+      const tail = await host.type("command", frame => frame.command === "follow_up");
+      assert.deepEqual(host.frames.filter(f => f.type === "command").map(f => f.command), ["prompt", "abort", "follow_up"]);
+      host.send({ type: "command_result", room: ROOM, id: tail.id, ok: true });
+      await v.type("ack", x => x.id === "ordered" && x.ok);
+      const abort = await host.type("command", event => event.command === "abort");
+      host.send({ type: "command_result", room: ROOM, id: abort.id, ok: true });
+      await v.type("ack", x => x.id === "abort" && x.ok);
       host.send({ type: "command_result", room: ROOM, id: f.id, ok: true });
       await v.type("ack", f => f.id === "first" && f.ok);
     } else {
@@ -1514,8 +1757,18 @@ for (const scenario of ["order", "switch", "readonly", "stop", "write-error"]) {
         host.send({ type: "room_register", room: { id: ROOM, epoch: 2, instance: "inst-" + ROOM } });
         await host.type("room_registered");
       }
+      if (scenario === "reopened" || scenario === "switch-back") {
+        if (scenario === "reopened") host.send({ type: "room_closed", room: ROOM });
+        else {
+          host.send({ type: "room_register", room: { id: "elsewhere", epoch: 1, instance: "elsewhere" } });
+          await host.type("room_registered");
+        }
+        host.send({ type: "room_register", room: { id: ROOM, epoch: 1, instance: "inst-" + ROOM } });
+        await host.type("room_registered");
+      }
       release();
-      const failure = await v.type("ack", f => f.id === "first");
+      const failure = await v.wait(f => f.id === "first");
+      assert.equal(failure.type, "ack");
       assert.equal(failure.ok, false);
       assert.equal(failure.code, scenario === "write-error" ? "busy" : "session_switched");
     }
@@ -1560,6 +1813,89 @@ for (const saved of [false, true]) {
     await dispatcher.drain();
     assert.deepEqual([dispatcher.count, dispatcher.bytes, dispatcher.active.size], [0, 0, 0]);
     assert.deepEqual([starts, released, route.mock.callCount(), replies.length], [0, saved ? 1 : 0, 1, 3]);
+  });
+}
+
+for (const phase of ["reserve", "release"]) {
+  test("a caller can retry a known rejection after send journal directory sync fails on " + phase, async t => {
+    const relay = await boot();
+    t.after(async () => { await relay.close(); fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true }); });
+    const host = await localRoom(relay);
+    const client = await authedViewer(relay);
+    const record = relay.rooms.receipts.bound.get(relay.rooms.peek(ROOM));
+    const ledger = require("../relay/sendLedger").fileOf(record.file);
+    const request = { type: "command", room: ROOM, command: "prompt", args: { message: "check", cid: "try-this" } };
+    const original = fs.openSync;
+    const blockParent = () => t.mock.method(fs, "openSync", (target, flags, ...options) => {
+      if (target === path.dirname(ledger) && flags === "r" && fs.existsSync(ledger)) {
+        throw Object.assign(new Error("directory unavailable"), { code: "EIO" });
+      }
+      return original(target, flags, ...options);
+    });
+    let fault = phase === "reserve" ? blockParent() : null;
+    client.send({ ...request, id: "first" });
+    if (phase === "release") {
+      const sent = await host.type("command");
+      fault = blockParent();
+      host.send({ type: "command_result", room: ROOM, id: sent.id, ok: false, code: "room_offline" });
+    }
+    const rejected = await client.type("ack", f => f.id === "first");
+    assert.equal(rejected.code, phase === "reserve" ? "busy" : "room_offline");
+    assert.equal(host.frames.filter(f => f.type === "command").length, phase === "reserve" ? 0 : 1);
+    fault.mock.restore();
+    client.send({ ...request, id: "again" });
+    assert.equal((await client.wait(f => f.id === "again")).type, "command_accepted");
+    const accepted = await host.type("command");
+    host.send({ type: "command_result", room: ROOM, id: accepted.id, ok: true, data: { disposition: "queued" } });
+    assert.equal((await client.type("ack", f => f.id === "again")).ok, true);
+    client.send({ ...request, id: "repeat" });
+    assert.equal((await client.wait(f => f.id === "repeat")).code, "result_unknown");
+  });
+}
+
+for (const fault of ["late rejection", "release", "sync claim", "async claim"]) {
+  test("SendLedger recovers only a proven unsent ID after a storage fault: " + fault, async t => {
+    const { SendLedger } = require("../relay/sendLedger");
+    const dir = tmpDir("pi-ledger-");
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, "room.jsonl");
+    const open = () => new SendLedger(file, 600000);
+    const ledger = open();
+    const now = Date.now();
+    const fail = () => Object.assign(new Error("storage fault"), { code: "EIO" });
+    const rejected = { ok: false, code: "room_offline" };
+    assert.equal(ledger.claim("other", now).state, "reserved");
+    const prior = fault.endsWith("claim") ? null : ledger.claim("retry", now + 1);
+    if (fault === "late rejection") {
+      const flush = t.mock.method(fs, "fsync", (fd, callback) => callback(fail()));
+      assert.equal(await ledger.claim("unsaved", now + 2, true).ready, false);
+      flush.mock.restore();
+      prior.onResult(rejected);
+    } else {
+      // The replacement is already visible but its directory entry
+      // has not been flushed. A subsequent read must verify all IDs.
+      const original = fs.openSync;
+      const parent = t.mock.method(fs, "openSync", (target, flags, ...options) => {
+        if (target === dir && flags === "r") throw fail();
+        return original(target, flags, ...options);
+      });
+      if (fault === "release") prior.onResult(rejected);
+      if (fault === "sync claim") assert.equal(ledger.claim("retry", now + 1).state, "failed");
+      if (fault === "async claim") assert.equal(await ledger.claim("retry", now + 1, true).ready, false);
+      parent.mock.restore();
+    }
+    const saved = fs.readFileSync(ledger.file);
+    fs.writeFileSync(ledger.file, "");
+    assert.equal(ledger.claim("fresh", now + 3).state, "unknown", "an unrelated handoff is missing");
+    assert.equal(fs.statSync(ledger.file).size, 0);
+    fs.writeFileSync(ledger.file, saved);
+    assert.equal(ledger.claim("fresh", now + 4).state, "reserved");
+    const retry = ledger.claim("retry", now + 5, true);
+    assert.equal(retry.state, "reserved");
+    assert.equal(await retry.ready, true);
+    prior?.onResult(rejected);
+    const restored = open();
+    for (const cid of ["other", "fresh", "retry"]) assert.equal(restored.claim(cid, now + 6).state, "duplicate");
   });
 }
 
@@ -1618,4 +1954,273 @@ test("SendLedger retains deferred releases across failed async flush and syncs p
   assert.equal(ledger.claim("cid-1", now + 4, false).state, "reserved", "deferred release must survive failed async flush");
   assert.equal(fs.existsSync(ledger.file), true);
   assert.equal(origFsyncSync !== undefined && origFsync !== undefined, true);
+});
+
+test("an unwatched reply needs no viewer encoding but its first viewer catches up to the complete draft", async t => {
+  const relay = await boot({ persistTranscripts: false });
+  t.after(async () => { await relay.close(); fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true }); });
+  const host = await localRoom(relay);
+  const viewer = await authedViewer(relay);
+  t.after(() => { host.close(); viewer.close(); });
+  const write = event => host.send({ type: "event", room: ROOM, event });
+  const stringify = JSON.stringify;
+  let encodes = 0;
+  t.mock.method(JSON, "stringify", (value, ...args) => {
+    if (value?.type === "message_update" && value.assistantMessageEvent?.delta === "fragment ") encodes++;
+    return stringify(value, ...args);
+  });
+  host.send({ type: "state", room: ROOM, busy: true });
+  write({ type: "message_start", message: { role: "assistant", content: [], timestamp: Date.now() } });
+  const fragment = { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "fragment " } };
+  for (let i = 0; i < 128; i++) write(fragment);
+  const ready = new Promise(resolve => host.ws.once("pong", resolve));
+  host.ws.ping("caught-up");
+  await ready;
+  assert.equal(encodes, 0);
+  viewer.send({ type: "subscribe", room: ROOM });
+  await viewer.type("snapshot");
+  const start = await viewer.type("room_event", f => f.event?.type === "message_start");
+  assert.equal(start.event.message.content[0].text, "fragment ".repeat(128));
+  write(fragment);
+  const update = await viewer.type("room_event", f => f.event?.type === "message_update");
+  assert.equal(update.event.assistantMessageEvent.delta, "fragment ");
+  assert.equal(encodes, 1);
+});
+
+test("metadata retries sync all newly created parent directories before publishing the first file", {
+  skip: process.platform === "win32",
+}, t => {
+  const { writeMetadata } = require("../relay/metadata");
+  const root = tmpDir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "account", "settings", "profile.json");
+  const parent = path.join(root, "account");
+  const originalOpen = fs.openSync, originalSync = fs.fsyncSync, originalRename = fs.renameSync;
+  const names = new Map();
+  const events = [];
+  let fault = parent;
+  t.mock.method(fs, "openSync", (name, ...args) => {
+    const fd = originalOpen(name, ...args);
+    names.set(fd, name);
+    return fd;
+  });
+  t.mock.method(fs, "fsyncSync", fd => {
+    if (fs.fstatSync(fd).isDirectory()) {
+      const dir = names.get(fd);
+      events.push(dir);
+      if (dir === fault) throw Object.assign(new Error("temporary failure"), { code: "EIO" });
+    }
+    return originalSync(fd);
+  });
+  t.mock.method(fs, "renameSync", (from, to) => {
+    if (to === file) events.push("published");
+    originalRename(from, to);
+  });
+  const save = () => writeMetadata(file, { v: 1, ready: true });
+  assert.throws(save, { code: "EIO" });
+  assert.equal(fs.existsSync(file), false);
+  fault = root;
+  assert.throws(save, { code: "EIO" });
+  assert.equal(fs.existsSync(file), false);
+  fault = null;
+  save();
+  assert.deepEqual(events, [parent, parent, root, root, "published", path.dirname(file)]);
+  events.length = 0;
+  save();
+  assert.deepEqual(events, ["published", path.dirname(file)], "a healthy existing tree only needs its normal rename sync");
+});
+
+test("metadata decoding rejects invalid bytes before validation and preserves genuine replacement characters", t => {
+  const { readMetadata } = require("../relay/metadata");
+  const root = tmpDir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "metadata.json");
+  const doc = { v: 1, description: "� – 好" };
+  const good = Buffer.from(JSON.stringify(doc));
+  let checks = 0;
+  const validate = () => { checks++; return true; };
+  for (const sequence of [[0xff], [0xe2, 0x82], [0xed, 0xa0, 0x80]]) {
+    const start = good.indexOf("�");
+    const bytes = Buffer.concat([good.subarray(0, start), Buffer.from(sequence), good.subarray(start + 3)]);
+    fs.writeFileSync(file, bytes);
+    assert.equal(readMetadata(file, validate, true), undefined);
+    assert.ok(fs.readFileSync(file).equals(bytes));
+  }
+  assert.equal(checks, 0);
+  fs.writeFileSync(file, good);
+  assert.deepEqual(readMetadata(file, validate), doc);
+  assert.equal(checks, 1);
+});
+
+test("a missing dependency during validation cannot turn an existing metadata file into an absent one", t => {
+  const { readMetadata, writeMetadata } = require("../relay/metadata");
+  const root = tmpDir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "saved.json");
+  assert.equal(readMetadata(file, () => true), null);
+  writeMetadata(file, { v: 1, saved: true });
+  const original = fs.readFileSync(file);
+  assert.throws(() => writeMetadata(file, { toJSON: () => undefined }), /serialize metadata/);
+  assert.equal(readMetadata(file, () => { throw Object.assign(new Error("lookup"), { code: "ENOENT" }); }, true), undefined);
+  assert.deepEqual(fs.readFileSync(file), original);
+  assert.deepEqual(readMetadata(file, () => true), { v: 1, saved: true });
+});
+
+test("a conflicting metadata replacement cleans up its own staging file and leaves the old table intact", t => {
+  const { writeMetadata } = require("../relay/metadata");
+  const root = tmpDir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "saved.json");
+  writeMetadata(file, { v: 1, old: true });
+  const fail = () => { throw Object.assign(new Error("changed"), { code: "EEXIST" }); };
+  assert.throws(() => writeMetadata(file, { v: 1, next: true }, { verifyCurrent: fail }), { code: "EEXIST" });
+  assert.deepEqual(fs.readdirSync(root), ["saved.json"]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), { v: 1, old: true });
+  // A collision during exclusive creation belongs to another writer.
+  const write = fs.writeFileSync;
+  let other;
+  const mock = t.mock.method(fs, "writeFileSync", (path, ...args) => {
+    other = path;
+    write(path, "unrelated");
+    return write(path, ...args);
+  });
+  assert.throws(() => writeMetadata(file, { v: 1, next: true }), { code: "EEXIST" });
+  mock.mock.restore();
+  assert.equal(fs.readFileSync(other, "utf8"), "unrelated");
+});
+
+for (const change of ["moved", "replaced"]) {
+  test("profile ownership is not rebound when the marker is " + change + " during startup", t => {
+    const { personalDataDir } = require("../relay/personalData");
+    const dir = tmpDir();
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const source = path.join(dir, ".pi-remote-profile.json"), saved = path.join(dir, "saved");
+    const original = JSON.stringify({ v: 1, owner: "a".repeat(64) });
+    const incoming = JSON.stringify({ v: 1, owner: "b".repeat(64) });
+    fs.writeFileSync(source, original);
+    const read = fs.readFileSync;
+    let moved = false;
+    const hook = t.mock.method(fs, "readFileSync", (file, ...args) => {
+      if (source === file && !moved) {
+        moved = true;
+        fs.renameSync(source, saved);
+        if (change === "replaced") fs.writeFileSync(source, incoming);
+      }
+      return read(file, ...args);
+    });
+    const result = () => personalDataDir({ dataDir: dir, accountId: "home" }, { accountIds: () => ["home"] });
+    assert.throws(result, /transcript directory owner/);
+    hook.mock.restore();
+    assert.equal(fs.readFileSync(saved, "utf8"), original);
+    if (change === "moved") assert.equal(fs.existsSync(source), false);
+    else assert.equal(fs.readFileSync(source, "utf8"), incoming);
+    assert.equal(fs.existsSync(path.join(dir, ".profiles")), false);
+  });
+}
+
+test("a profile marker arriving during the first write is preserved and can be read on retry", t => {
+  const { personalDataDir } = require("../relay/personalData");
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, ".pi-remote-profile.json");
+  const earlier = JSON.stringify({ v: 1, owner: "a".repeat(64) });
+  const write = fs.writeFileSync;
+  const arriving = t.mock.method(fs, "writeFileSync", (target, ...args) => {
+    write(target, ...args);
+    if (typeof target === "string" && target.startsWith(file + ".")) write(file, earlier);
+  });
+  const open = () => personalDataDir({ dataDir: dir, accountId: "my-profile" }, { accountIds: () => [] });
+  assert.throws(open, /owner|changed/);
+  arriving.mock.restore();
+  assert.deepEqual(fs.readdirSync(dir), [".pi-remote-profile.json"]);
+  assert.equal(fs.readFileSync(file, "utf8"), earlier);
+  assert.notEqual(open(), dir);
+  assert.equal(fs.readFileSync(file, "utf8"), earlier);
+});
+
+for (const mode of ["synchronous", "asynchronous", "compaction"]) {
+  test("SendLedger checks the installed snapshot after replacement during " + mode + " writes", async t => {
+    const { SendLedger } = require("../relay/sendLedger");
+    const dir = tmpDir("pi-ledger-install-");
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const open = () => new SendLedger(path.join(dir, "room.json"), 600000);
+    const active = open();
+    const now = Date.now();
+    assert.equal(active.claim("original", now).state, "reserved");
+    const stable = fs.readFileSync(active.file);
+    if (mode === "compaction") fs.appendFileSync(active.file, "[");
+    const rename = fs.renameSync;
+    const conflict = t.mock.method(fs, "renameSync", (from, to) => {
+      rename(from, to);
+      if (to !== active.file) return;
+      // A sync client publishes its own complete copy in the same directory.
+      const saved = path.join(dir, "restored");
+      fs.writeFileSync(saved, stable);
+      rename(saved, active.file);
+    });
+    const claim = active.claim("never-forwarded", now + 1, mode === "asynchronous");
+    if (mode === "asynchronous") assert.equal(await claim.ready, false);
+    else assert.equal(claim.state, mode === "compaction" ? "unknown" : "failed");
+    conflict.mock.restore();
+    assert.deepEqual(fs.readFileSync(active.file), stable);
+    assert.equal(active.claim("original", now + 2).state, "duplicate");
+    assert.equal(active.claim("never-forwarded", now + 3).state, "reserved");
+    assert.equal(open().claim("never-forwarded", now + 4).state, "duplicate");
+    assert.equal(fs.readdirSync(dir).length, 1);
+  });
+}
+
+test("SendLedger appends a burst without re-encoding settled rows and rechecks them after replacement", async t => {
+  const { SendLedger } = require("../relay/sendLedger");
+  const dir = tmpDir("pi-ledger-append-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const open = () => new SendLedger(path.join(dir, "room.json"), 600000);
+  const ledger = open();
+  const now = Date.now();
+  const known = Array.from({ length: 200 }, (_, i) => [ledger._digest("prior-" + i), now - i]);
+  fs.writeFileSync(ledger.file, known.map(row => JSON.stringify(row) + "\n").join(""));
+  const first = ledger.claim("queued", now);
+  assert.equal(first.state, "reserved");
+  let encodedAgain = 0;
+  const native = JSON.stringify;
+  const track = t.mock.method(JSON, "stringify", (value, ...rest) => {
+    if (Array.isArray(value) && value.length === 2 && value[0] === known[0][0]) encodedAgain++;
+    return native(value, ...rest);
+  });
+  for (let i = 1; i <= 20; i++) {
+    const next = ledger.claim("next-" + i, now + i, i % 2 === 0);
+    assert.equal(next.state, "reserved");
+    if (next.ready) assert.ok(await next.ready);
+  }
+  track.mock.restore();
+  assert.equal(encodedAgain, 0);
+  const outside = open();
+  assert.equal(outside.claim("also-saved", now + 30).state, "reserved");
+  assert.equal(ledger.claim("after-restore", now + 40).state, "reserved");
+  first.onResult({ ok: false, code: "rejected" });
+  assert.equal(ledger.claim("after-release", now + 50).state, "reserved");
+  const resumed = open();
+  for (const cid of ["prior-0", "prior-199", "next-1", "next-20", "also-saved", "after-restore", "after-release"]) {
+    assert.equal(resumed.claim(cid, now + 60).state, "duplicate", cid);
+  }
+  assert.equal(resumed.claim("queued", now + 60).state, "reserved");
+});
+
+test("SendLedger writes a single row on ID reuse and drops expired rows after a sweep", async t => {
+  const { SendLedger } = require("../relay/sendLedger");
+  const dir = tmpDir("pi-ledger-reuse-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const ledger = new SendLedger(path.join(dir, "room.json"), 600000);
+  const now = Date.now();
+  const old = ledger.claim("repeat", now);
+  for (let i = 0; i < 120; i++) assert.equal(ledger.claim("old-" + i, now + 1).state, "reserved");
+  const fresh = ledger.claim("repeat", now + 600000, true);
+  assert.equal(await fresh.ready, true);
+  old.onResult({ ok: false, code: "offline" });
+  const rows = () => fs.readFileSync(ledger.file, "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
+  assert.equal(rows().length, 121);
+  assert.equal(rows().filter(([id]) => id === ledger._digest("repeat")).length, 1);
+  ledger.sweep(now + 600001);
+  assert.equal(ledger.claim("next", now + 600002).state, "reserved");
+  assert.deepEqual(rows(), [[ledger._digest("repeat"), now + 600000], [ledger._digest("next"), now + 600002]]);
 });

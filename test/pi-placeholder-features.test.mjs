@@ -85,13 +85,12 @@ test("extensionsLogic: resource prefixes, built-in toggles, custom resources, an
   assert.deepEqual(extLogic.removePackageEntry(pkgs, 0), [{ source: "npm:pi-b", skills: ["s1"] }])
 })
 
-test("approvalData: ask mode mapping and allowlist command safety validation", () => {
-  assert.equal(approvalData.approvalAskModeOf(false, false), "never")
-  assert.equal(approvalData.approvalAskModeOf(false, true), "never")
-  assert.equal(approvalData.approvalAskModeOf(true, true), "allowlist")
-  assert.equal(approvalData.approvalAskModeOf(true, false), "ask")
-
-  assert.deepEqual(approvalData.validateAllowlistCommand("  git status "), { ok: true, value: "git status" })
+test("approval command patterns reject hidden characters, whitespace and compound commands", () => {
+  assert.deepEqual(approvalData.validateAllowlistCommand("git status"), { ok: true, value: "git status" })
+  assert.deepEqual(approvalData.validateAllowlistCommand("a".repeat(160)), { ok: true, value: "a".repeat(160) })
+  for (const bad of [" git status", "git status ", "a\u007fb", "a\u0085b", "a\u009fb", "a\u2028b", "a\u2029b"]) {
+    assert.equal(approvalData.validateAllowlistCommand(bad).ok, false)
+  }
   assert.deepEqual(approvalData.validateAllowlistCommand("npm test *"), { ok: true, value: "npm test *" })
   assert.equal(approvalData.validateAllowlistCommand("   ").ok, false)
   assert.equal(approvalData.validateAllowlistCommand("a".repeat(161)).ok, false)

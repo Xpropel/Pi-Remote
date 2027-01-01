@@ -10,7 +10,7 @@
  * DOM focus only, no business logic; triggers are remembered by aria-label so focus restores cleanly when the phone top bar remounts on exit.
  */
 import { translate } from "@/i18n"
-import { useEffect, useLayoutEffect, useRef } from "react"
+import { useEffect, useEffectEvent, useLayoutEffect, useRef } from "react"
 
 export interface SettingsRootRef {
   readonly current: HTMLElement | null
@@ -26,21 +26,32 @@ export const SETTINGS_FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(",")
 
-/** Visible, Tab-reachable elements within settings root; excludes entire inert subtrees. */
-export function focusableWithin(root: HTMLElement | null): HTMLElement[] {
-  if (!root) return []
+/** Find just the wrapping edge. A single provider can add hundreds
+ * of controls, and measuring each one on every Tab forces layout reads. */
+export function focusBoundary(root: HTMLElement, last = false): HTMLElement | null {
   const nodes = root.querySelectorAll<HTMLElement>(SETTINGS_FOCUSABLE_SELECTOR)
-  const out: HTMLElement[] = []
-  for (const node of nodes) {
-    if (node.closest("[inert]")) continue
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[last ? nodes.length - 1 - i : i]
+    if (node.tabIndex < 0 || node.matches(":disabled") || node.closest("[inert]")) continue
     if (node.getAttribute("aria-hidden") === "true") continue
     const style = window.getComputedStyle(node)
     if (style.display === "none" || style.visibility === "hidden") continue
     const rect = node.getBoundingClientRect()
-    if (rect.width <= 0 || rect.height <= 0) continue
-    out.push(node)
+    if (rect.width > 0 && rect.height > 0) return node
   }
-  return out
+  return null
+}
+
+/** Leave ordinary Tab moves to the browser. On wrap, let focus reveal
+ * the destination even when it is at the far end of a scrolling list. */
+export function trapSettingsTab(root: HTMLElement, event: KeyboardEvent) {
+  if (event.defaultPrevented) return
+  const active = document.activeElement
+  if (active instanceof HTMLElement && root.contains(active) && active.tabIndex >= 0 &&
+      active !== focusBoundary(root, !event.shiftKey)) return
+  event.preventDefault()
+  const target = focusBoundary(root, event.shiftKey) ?? root
+  target.focus()
 }
 
 /**
@@ -131,10 +142,8 @@ export function useSettingsDialogFocus({
   onEscape,
   escapeBlocked,
 }: SettingsDialogFocusOptions): void {
-  const escapeRef = useRef(onEscape)
-  const blockedRef = useRef(escapeBlocked)
-  escapeRef.current = onEscape
-  blockedRef.current = escapeBlocked
+  const close = useEffectEvent(onEscape)
+  const isBlocked = useEffectEvent(() => escapeBlocked?.() === true)
   const restoreFrame = useRef(0)
   const returnFocus = useRef<HTMLElement | null>(null)
   /** Track in capture phase whether Esc belongs to a higher overlay (some overlays close without preventDefault). */
@@ -151,7 +160,7 @@ export function useSettingsDialogFocus({
     }
     const first =
       (initialFocusSelector ? root.querySelector<HTMLElement>(initialFocusSelector) : null) ??
-      focusableWithin(root)[0] ??
+      focusBoundary(root) ??
       root
     first.focus({ preventScroll: true })
     return () => {
@@ -173,18 +182,19 @@ export function useSettingsDialogFocus({
     const onKeyDownCapture = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return
       const target = event.target instanceof Element ? event.target : null
-      // Shortcut capture / IME composition: Esc belongs to the control itself, don't close settings.
-      if (target?.closest('.settings-keycap-capture[aria-pressed="true"]') || event.isComposing) {
+      // Let controls with an open local detail handle Escape before
+      // deciding to leave settings. A second Escape can close the dialog.
+      if (target?.closest('.settings-keycap-capture[aria-pressed="true"], [data-settings-local-escape]') || event.isComposing) {
         escapeClaimed.current = true
         return
       }
-      const claimed = blockedRef.current?.() === true || hasOpenNestedOverlay(root)
+      const claimed = isBlocked() || hasOpenNestedOverlay(root)
       escapeClaimed.current = claimed
       if (claimed || event.defaultPrevented) return
       event.preventDefault()
       // Prevent mobile / desktop shell bubble listeners from closing settings a second time.
       event.stopPropagation()
-      escapeRef.current()
+      close()
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
@@ -196,27 +206,7 @@ export function useSettingsDialogFocus({
       if (event.key !== "Tab") return
       // Higher overlays manage their own focus (Radix dialogs trap focus internally).
       if (hasOpenNestedOverlay(root)) return
-      const focusables = focusableWithin(root)
-      if (focusables.length === 0) {
-        event.preventDefault()
-        root.focus({ preventScroll: true })
-        return
-      }
-      const active = document.activeElement as HTMLElement | null
-      const index = active ? focusables.indexOf(active) : -1
-      if (event.shiftKey) {
-        // Shift+Tab from first item (or outside settings) wraps to last item.
-        if (index <= 0) {
-          event.preventDefault()
-          focusables[focusables.length - 1].focus({ preventScroll: true })
-        }
-        return
-      }
-      // Tab from last item (or outside settings) wraps to first item.
-      if (index === -1 || index === focusables.length - 1) {
-        event.preventDefault()
-        focusables[0].focus({ preventScroll: true })
-      }
+      trapSettingsTab(root, event)
     }
     window.addEventListener("keydown", onKeyDownCapture, true)
     window.addEventListener("keydown", onKeyDown)

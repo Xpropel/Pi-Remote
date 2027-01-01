@@ -2,6 +2,7 @@
 // Directly imports ui/src/platform/windowMetrics.ts and ui/src/pi/tablet/formFactor.ts in Node.
 import { describe, test } from "node:test"
 import assert from "node:assert/strict"
+import { setNativeAppActive } from "../ui/src/platform/appVisibility.ts"
 import {
   PI_WINDOW_METRICS_PLUGIN_NAME,
   WINDOW_METRICS_CHANGE_EVENT,
@@ -195,6 +196,183 @@ describe("resolveFormFactor (6-tier state machine + +/-16px hysteresis)", () => 
 })
 
 describe("windowMetrics bridge (native plugin contract + Web/Node fallback)", () => {
+  function viewport(plugin) {
+    const frames = new Map()
+    const document = Object.assign(new EventTarget(), { hidden: false })
+    const visualViewport = Object.assign(new EventTarget(), { height: 720, offsetTop: 0 })
+    let queries = 0
+    let id = 0
+    const win = Object.assign(new EventTarget(), {
+      innerWidth: 1114, innerHeight: 720, visualViewport, document,
+      Capacitor: { Plugins: { PiWindowMetrics: plugin } },
+      getWindowSegments() { queries++; return [] },
+      requestAnimationFrame(fn) { frames.set(++id, fn); return id },
+      cancelAnimationFrame(key) { frames.delete(key) },
+    })
+    const flush = () => {
+      for (const [key, fn] of [...frames]) {
+        frames.delete(key)
+        fn()
+      }
+    }
+    const hide = hidden => {
+      document.hidden = hidden
+      document.dispatchEvent(new Event("visibilitychange"))
+    }
+    return { win, frames, hide, flush, queries: () => queries }
+  }
+
+  test("the newest native event and subsequent web bounds survive a delayed metrics read", async () => {
+    const first = Promise.withResolvers()
+    let change
+    const app = viewport({
+      getMetrics: () => first.promise,
+      addListener(_event, cb) { change = cb; return { remove() {} } },
+    })
+    const seen = []
+    const stop = subscribeWindowMetrics(snapshot => seen.push(snapshot), { win: app.win })
+    const next = {
+      platform: "android", deviceClass: "foldable", width: 1114, height: 720, windowMode: "split",
+      foldingFeatures: [DUO_HINGE], hardwareKeyboardConnected: true, keyboardInsetBottom: 248,
+    }
+    change(next)
+    app.win.innerHeight = 694
+    app.win.dispatchEvent(new Event("resize"))
+    app.flush()
+    assert.deepEqual(seen.at(-1), { ...next, height: 694 })
+
+    first.resolve({ ...next, windowMode: "full", keyboardInsetBottom: 0 })
+    await first.promise
+    app.flush()
+    assert.equal(seen.length, 2)
+    assert.equal(seen.at(-1).windowMode, "split")
+    stop()
+  })
+
+  test("viewport bursts read the latest geometry once and paused pages recover without hidden work", () => {
+    const app = viewport()
+    const seen = []
+    const stop = subscribeWindowMetrics(snapshot => seen.push(snapshot), { win: app.win })
+    const resize = () => app.win.visualViewport.dispatchEvent(new Event("resize"))
+    for (let i = 0; i < 60; i++) {
+      app.win.visualViewport.height -= 2
+      resize()
+      app.win.visualViewport.dispatchEvent(new Event("scroll"))
+    }
+    assert.equal(app.queries(), 1)
+    assert.equal(app.frames.size, 1)
+    app.flush()
+    assert.equal(app.queries(), 2)
+    assert.equal(seen.at(-1).keyboardInsetBottom, 120)
+    resize()
+    app.hide(true)
+    app.win.dispatchEvent(new Event("pagehide"))
+    app.win.visualViewport.height = 540
+    resize()
+    app.hide(false)
+    assert.equal(app.frames.size, 0)
+    assert.equal(app.queries(), 2)
+    app.win.dispatchEvent(new Event("pageshow"))
+    app.flush()
+    assert.equal(seen.at(-1).keyboardInsetBottom, 180)
+    assert.equal(app.queries(), 3)
+    stop()
+    app.hide(true)
+    app.hide(false)
+    assert.equal(app.frames.size, 0)
+  })
+
+  test("foreground recovery uses the newest bridge state and does not roll back a WebView resize", async () => {
+    const reads = []
+    let change
+    const app = viewport({
+      getMetrics() { const gate = Promise.withResolvers(); reads.push(gate); return gate.promise },
+      addListener(_event, cb) { change = cb; return { remove() {} } },
+    })
+    const seen = []
+    const stop = subscribeWindowMetrics(snapshot => seen.push(snapshot), { win: app.win })
+    const initial = { width: 1114, height: 720, windowMode: "split", platform: "android" }
+    app.hide(true)
+    change({ ...initial, windowMode: "dex" })
+    app.win.dispatchEvent(new Event("resize"))
+    assert.equal(app.frames.size, 0)
+    app.hide(false)
+    app.flush()
+    assert.equal(seen.at(-1).windowMode, "dex")
+    assert.equal(reads.length, 1)
+
+    app.hide(true)
+    app.hide(false)
+    app.hide(false)
+    assert.equal(reads.length, 2)
+    app.win.innerWidth = 390
+    app.win.dispatchEvent(new Event("resize"))
+    app.flush()
+    reads[1].resolve({ ...initial, windowMode: "freeform" })
+    await reads[1].promise
+    app.flush()
+    assert.equal(seen.at(-1).windowMode, "freeform")
+    assert.equal(seen.at(-1).width, 390)
+
+    // A keyboard event queued just before suspension belongs to the
+    // cancelled frame. Only an event received while hidden can replace
+    // the fresh metrics read when the WebView resumes.
+    change({ ...initial, keyboardInsetBottom: 216 })
+    app.hide(true)
+    app.hide(false)
+    assert.equal(reads.length, 3)
+    app.flush()
+    assert.equal(seen.at(-1).keyboardInsetBottom, 0)
+    reads[2].resolve({ ...initial, windowMode: "full", keyboardInsetBottom: 0 })
+    await reads[2].promise
+    app.flush()
+    assert.equal(seen.at(-1).windowMode, "full")
+    stop()
+    reads[0].resolve(initial)
+    await reads[0].promise
+    assert.equal(app.frames.size, 0)
+  })
+
+  test("a synchronous native bridge failure still allows WebView resizes", () => {
+    const unavailable = () => { throw new Error("Unsupported on this WebView") }
+    const app = viewport({ getMetrics: unavailable, addListener: unavailable })
+    app.win.getWindowSegments = unavailable
+    const seen = []
+    const stop = subscribeWindowMetrics(snapshot => seen.push(snapshot), { win: app.win })
+    app.win.innerWidth = 390
+    app.win.dispatchEvent(new Event("resize"))
+    app.flush()
+    assert.equal(seen.at(-1).width, 390)
+    stop()
+  })
+
+  test("Android and document activity can resume in either order", () => {
+    const app = viewport()
+    const seen = []
+    const stop = subscribeWindowMetrics(snapshot => seen.push(snapshot), { win: app.win })
+    try {
+      for (const nativeFirst of [true, false]) {
+        setNativeAppActive(false)
+        app.win.innerWidth -= 30
+        app.win.dispatchEvent(new Event("resize"))
+        assert.equal(app.frames.size, 0)
+        app.hide(true)
+        if (nativeFirst) setNativeAppActive(true)
+        else app.hide(false)
+        assert.equal(app.frames.size, 0)
+        if (nativeFirst) app.hide(false)
+        else setNativeAppActive(true)
+        assert.equal(app.frames.size, 1)
+        app.flush()
+        assert.equal(seen.at(-1).width, app.win.innerWidth)
+      }
+      assert.equal(seen.length, 3)
+    } finally {
+      stop()
+      setNativeAppActive(true)
+    }
+  })
+
   test("exports frozen Capacitor plugin and event names", () => {
     assert.equal(PI_WINDOW_METRICS_PLUGIN_NAME, "PiWindowMetrics")
     assert.equal(WINDOW_METRICS_CHANGE_EVENT, "windowMetricsChange")

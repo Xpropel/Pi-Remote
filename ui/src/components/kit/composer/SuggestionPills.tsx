@@ -1,35 +1,10 @@
-import type { ComponentProps, ReactNode } from "react"
-import type { Forced } from "@/components/kit/types"
-import { Pill } from "@/components/kit"
-import { AgentPlaneIcon } from "@/components/kit/icons"
+import type { ComponentProps } from "react"
+import { Pill } from "../controls/Pill"
+import { EMPTY_STATE_SUGGESTIONS, type SuggestionPill } from "./suggestions"
 import { cn } from "@/lib/utils"
 import { subId } from "../stream/util"
 
-/** One suggestion pill: primary = black bg with white text (the sole black primary suggestion in the frame, #16); otherwise transparent with a hairline outline */
-export interface SuggestionPill {
-  /** Also used as the suffix of child element data-cw-id: `<id>-<key>` */
-  key: string
-  label: ReactNode
-  primary?: boolean
-  /** Leading icon (paper plane on the black pill) */
-  icon?: ReactNode
-  /** Trailing raw shortcut label ('⇧Tab') */
-  kbd?: string
-  /** Static hover / pressed state (inferred: slightly lighter bg for black pill, --cw-row-hover for outlined pill) */
-  forced?: Forced
-}
-
-/** #16 empty-state-composer: Set up Agent Demos (black) + Plan New Idea ⇧Tab (outline) */
-export const EMPTY_STATE_SUGGESTIONS: SuggestionPill[] = [
-  { key: "agent-demos", label: "Set up Agent Demos", primary: true, icon: <AgentPlaneIcon strokeWidth={2} /> },
-  { key: "plan", label: "Plan New Idea", kbd: "⇧Tab" },
-]
-
-/** #17 run-on-menu: Plan New Idea ⇧Tab + Multitask (two outlined pills, no black pill in this frame) */
-export const RUN_ON_SUGGESTIONS: SuggestionPill[] = [
-  { key: "plan", label: "Plan New Idea", kbd: "⇧Tab" },
-  { key: "multitask", label: "Multitask" },
-]
+export type { SuggestionPill } from "./suggestions"
 
 export interface SuggestionPillsProps extends Omit<ComponentProps<"div">, "children"> {
   /** Defaults to the two pills from #16 */

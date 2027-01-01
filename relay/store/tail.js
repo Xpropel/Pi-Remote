@@ -6,6 +6,12 @@
 const fs = require("node:fs");
 const { fileStamp, sameVersion } = require("./pressure");
 
+/**
+ * @typedef {Pick<import("./pressure").CacheRoom, "id" | "file">} TailRoom
+ * @typedef {{active: {stamp: import("./pressure").FileStamp | null, size?: number}, sealedBytes: number, total?: number}} TailLayout
+ */
+
+/** @param {number} size @param {number} minimum */
 function* tailRanges(size, minimum) {
   // Healthy files require a single byte, even for a multi-megabyte record.
   if (size > minimum) yield { position: size - 1, length: 1 };
@@ -16,12 +22,21 @@ function* tailRanges(size, minimum) {
   }
 }
 
+/** @param {Buffer} buf @param {number} bytesRead @param {number} position */
 function newlineEnd(buf, bytesRead, position) {
   if (bytesRead !== buf.length) throw new Error("Short read during transcript tail repair");
   const index = buf.lastIndexOf(0x0a);
   return index < 0 ? -1 : position + index + 1;
 }
 
+/**
+ * @param {TailRoom} room
+ * @param {number} fd
+ * @param {fs.Stats} original
+ * @param {number} cut
+ * @param {TailLayout} [layout]
+ * @param {number} [expectedEnd]
+ */
 function finish(room, fd, original, cut, layout, expectedEnd) {
   // A live writer can discard only an unfinished suffix directly after its
   // own last confirmed newline. Never trim through someone else's append.
@@ -48,14 +63,22 @@ function finish(room, fd, original, cut, layout, expectedEnd) {
   return true;
 }
 
+/** @param {TailRoom} room @param {unknown} error */
 function failed(room, error) {
-  console.warn("[store] failed to repair file tail:", room.id, error.message);
+  console.warn("[store] failed to repair file tail:", room.id, error instanceof Error ? error.message : "unknown error");
   return false;
 }
 
 // A checkpoint boundary is only meaningful in the file it came from.
 // null asks the caller to inspect the replacement before trying any repair.
 // A positive minimum is the byte after a previously verified checkpoint.
+/**
+ * @param {TailRoom} room
+ * @param {number} [minimum]
+ * @param {TailLayout} [layout]
+ * @param {number} [expectedEnd]
+ * @returns {boolean | null}
+ */
 function repairTail(room, minimum = 0, layout, expectedEnd) {
   let fd;
   try {
@@ -75,6 +98,11 @@ function repairTail(room, minimum = 0, layout, expectedEnd) {
   }
 }
 
+/**
+ * @param {{staging: TailRoom, layout: TailLayout, cancelled: boolean}} job
+ * @param {number} minimum
+ * @returns {Promise<boolean | null>}
+ */
 async function repairTailAsync(job, minimum) {
   const room = job.staging;
   let handle;

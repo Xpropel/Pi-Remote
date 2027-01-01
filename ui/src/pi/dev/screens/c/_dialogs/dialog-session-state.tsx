@@ -1,16 +1,7 @@
-import type { PiScreenMeta, PiScreenProps } from "@/pi/dev/registry"
+import type { PiScreenProps } from "@/pi/dev/registry"
 import { PiSessionStateDialog } from "@/components/pi/composer"
 import { sessionStateRowsOf } from "@/pi/model/dialogsData"
 import { DIALOG_SESSION_TITLE, DialogStage } from "./_frame"
-
-export const piScreen: PiScreenMeta = {
-  id: "dialog-session-state",
-  area: "c",
-  title: "Current state (G17, dev)",
-  themes: ["light", "dark"],
-  states: ["Loading", "Load failed · Retry"],
-  notes: "Added in P5 track c; layout inferred (design §2 H: key-value rows, muted label / dark right-aligned value, 480). Mocked get_state payload formatted by sessionStateRowsOf. Excluded from 80 screenshot diffs.",
-}
 
 const STATE = {
   sessionName: "Fix composer jump when mobile keyboard dismisses",

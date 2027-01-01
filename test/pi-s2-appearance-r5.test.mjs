@@ -86,7 +86,10 @@ test("appearanceAttrsOf: default values (violet / standard / compact / system) o
 })
 
 test("PiSettingsHost: mirrors to <html> via layout effect, removes defaults and cleans up on unmount; imports font packages", () => {
-  const src = code(read("src/pi/hooks/PiSettingsHost.tsx"))
+  const src = code(read("src/pi/hooks/useAppearance.ts"))
+  for (const owner of ["src/pi/PiApp.tsx", "src/pi/hooks/PiSettingsHost.tsx"]) {
+    assert.match(code(read(owner)), /useAppearance\(ui, act, prefs\)/)
+  }
   assert.match(src, /import "@fontsource-variable\/inter\/wght\.css"/)
   assert.match(src, /import "@fontsource-variable\/geist\/wght\.css"/)
   const at = src.indexOf("const { accent, fontSize, density, uiFont } = prefs")

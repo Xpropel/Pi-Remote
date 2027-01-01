@@ -4,7 +4,7 @@
  * P9 C (spec §5.5): widens "allowed" folders from Device.projects to folderAllowed (allow-list + browseRoots),
  * and adds deviceScopeLabel ("On this Mac") and homeShort (`~/` display).
  */
-import { cwdInProjects, folderAllowed, pathKeyOf, pickDefaultDevice, roomDeviceId, samePath, underRoots, type Device, type RoomInfo, type SessionEntry } from "../../relay/devices.ts"
+import { folderAllowed, pathKeyOf, pickDefaultDevice, roomDeviceId, samePath, underRoots, type Device, type RoomInfo, type SessionEntry } from "../../relay/devices.ts"
 import { t, tpl } from "../../i18n/index.ts"
 
 /** Comparison key for folder exclusion sets: the shared device-path rule
@@ -44,7 +44,11 @@ export function newSessionDefaultsOf(
   const excluded = excludedKeysOf(exclude, device.platform)
   const kept = (cwd: string | undefined): cwd is string => !!cwd && !(excluded && excluded.has(folderKeyOf(cwd, device.platform)))
   const recent = recentFoldersOf(input.sessionsByDevice[device.id] ?? [], device, Infinity, exclude)
-  const idle = (cwd: string) => !hasRunningRoom(input.rooms, device.id, cwd, device.platform)
+  const active = new Set<string>()
+  for (const room of input.rooms) {
+    if (room.online && room.cwd && roomDeviceId(room) === device.id) active.add(folderKeyOf(room.cwd, device.platform))
+  }
+  const idle = (cwd: string) => !active.has(folderKeyOf(cwd, device.platform))
   const pick = recent.find(idle) ?? device.projects.find((cwd) => kept(cwd) && idle(cwd))
   return { deviceId, folder: pick ?? recent[0] ?? device.projects.find(kept) ?? device.browseRoots?.find(kept) ?? null }
 }
@@ -65,20 +69,22 @@ export function hasRunningRoom(rooms: readonly Pick<RoomInfo, "online" | "device
  */
 export type FolderScope = Pick<Device, "projects" | "browseRoots" | "platform"> | string[]
 
-function allowedByScope(scope: FolderScope, cwd: string): boolean {
-  return Array.isArray(scope) ? cwdInProjects(scope, cwd) : folderAllowed(scope, cwd)
-}
-
 /** "Recent": this device's session folders sorted by updatedAt desc and deduplicated (e.g. D:/x and D:\x keep only the newest), keeping only folderAllowed folders;
  *  `exclude` (F3) also drops folders proven missing. */
 export function recentFoldersOf(sessions: readonly Pick<SessionEntry, "cwd" | "updatedAt">[], scope: FolderScope, limit = 5, exclude?: ReadonlySet<string>): string[] {
   const platform = Array.isArray(scope) ? null : scope.platform
   const excluded = excludedKeysOf(exclude, platform)
-  const sorted = [...sessions].filter((s) => !!s.cwd).sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+  const projects = Array.isArray(scope) ? scope : scope.projects
+  const roots = Array.isArray(scope) ? undefined : scope.browseRoots
+  const allowed = new Set((projects ?? []).map(path => folderKeyOf(path, platform)))
+  const seen = new Set<string>()
+  const sorted = sessions.filter(s => s.cwd).sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
   const out: string[] = []
   for (const s of sorted) {
-    if (out.some((cwd) => samePath(cwd, s.cwd, platform)) || !allowedByScope(scope, s.cwd)) continue
-    if (excluded && excluded.has(folderKeyOf(s.cwd, platform))) continue
+    const key = folderKeyOf(s.cwd, platform)
+    if (!key || seen.has(key) || excluded?.has(key)) continue
+    seen.add(key)
+    if (!allowed.has(key) && !underRoots(roots, s.cwd, platform)) continue
     out.push(s.cwd)
     if (out.length >= limit) break
   }
@@ -86,9 +92,17 @@ export function recentFoldersOf(sessions: readonly Pick<SessionEntry, "cwd" | "u
 }
 
 /** Session count per device (gray count on device menu rows; also used in display options device rows) */
-export function sessionCountsOf(sessionsByDevice: Readonly<Record<string, readonly unknown[]>>, devices: readonly Pick<Device, "id">[]): Record<string, number> {
+export function sessionCountsOf(
+  sessionsByDevice: Readonly<Record<string, readonly unknown[]>>,
+  devices: readonly Pick<Device, "id">[],
+  pages: Readonly<Record<string, { loaded: number; total: number }>> = {},
+): Record<string, number> {
   const out: Record<string, number> = {}
-  for (const d of devices) out[d.id] = sessionsByDevice[d.id]?.length ?? 0
+  for (const d of devices) {
+    const page = pages[d.id]
+    const remaining = page ? Math.max(0, page.total - page.loaded) : 0
+    out[d.id] = (sessionsByDevice[d.id]?.length ?? 0) + remaining
+  }
   return out
 }
 

@@ -7,16 +7,22 @@
  * Pure string middle-truncation helper preserving prefix + critical suffix/extension.
  */
 export function middleTruncateText(text: string, maxChars = 32, tailChars?: number): string {
-  if (!text) return ""
-  const chars = [...text]
-  if (chars.length <= maxChars || maxChars < 5) return text
-  const budget = maxChars - 1
-  const tailLen =
-    tailChars != null
-      ? Math.max(2, Math.min(tailChars, budget - 2))
-      : Math.max(4, Math.min(Math.floor(budget * 0.44), 14))
-  const headLen = Math.max(2, budget - tailLen)
-  return `${chars.slice(0, headLen).join("")}…${chars.slice(chars.length - tailLen).join("")}`
+  const limit = Math.floor(maxChars)
+  if (!text || text.length <= limit) return text
+  if (!(limit > 0)) return ""
+  // Never expand a whole long path to read a short head and tail. Each
+  // Unicode code point needs at most two UTF-16 code units.
+  const prefix = Array.from(text.slice(0, 2 * limit))
+  if (text.length <= 2 * limit && prefix.length <= limit) return text
+  if (limit === 1) return "…"
+  const budget = limit - 1
+  const minSide = Math.min(2, Math.floor(budget / 2))
+  const preferred = tailChars != null && Number.isFinite(tailChars)
+    ? Math.floor(tailChars) : Math.max(4, Math.min(Math.floor(budget * 0.44), 14))
+  const tailLen = Math.max(1, minSide, Math.min(preferred, budget - minSide))
+  const head = prefix.slice(0, budget - tailLen)
+  const tail = Array.from(text.slice(-2 * tailLen)).slice(-tailLen)
+  return head.join("") + "…" + tail.join("")
 }
 
 /**
@@ -39,9 +45,9 @@ export function splitMiddleTruncate(text: string, tailChars?: number, minSplitLe
       }
     }
   }
-  const safeTail = Math.max(1, Math.min(tailLen, text.length - 4))
-  return {
-    head: text.slice(0, text.length - safeTail),
-    tail: text.slice(text.length - safeTail),
-  }
+  const safeTail = Math.max(1, Math.min(Math.floor(tailLen), text.length - 4))
+  let boundary = text.length - safeTail
+  const first = text.charCodeAt(boundary)
+  if (first >= 0xdc00 && first <= 0xdfff) boundary--
+  return { head: text.slice(0, boundary), tail: text.slice(boundary) }
 }

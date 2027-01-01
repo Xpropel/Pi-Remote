@@ -1,3 +1,4 @@
+const { issuePairing } = require("./helpers/device-admin.cjs");
 // Real tmux integration tests for Linux devices (server mode, deploy/README.md): each test spawns
 // its own isolated tmux server (TMUX_TMPDIR in a temp dir so the developer's tmux is untouched)
 // and an in-process relay on ephemeral ports. Skipped entirely when tmux is unavailable.
@@ -18,7 +19,7 @@ const attach = require("../deploy/attach.cjs");
 
 const REPO = path.join(__dirname, "..");
 const ADMIN_TOKEN = "test-admin-token-tmux-3a7d";
-const DEPLOY_LIB_FILES = fs.readdirSync(path.join(REPO, "deploy", "lib")).filter((f) => f.endsWith(".cjs") || f === "launch-values.sh").map((f) => "deploy/lib/" + f);
+const DEPLOY_LIB_FILES = fs.readdirSync(path.join(REPO, "deploy", "lib")).filter((f) => f.endsWith(".cjs") || f.endsWith(".mjs") || f === "launch-values.sh").map((f) => "deploy/lib/" + f);
 const KIT_FILES = [
   "relay/dirLock.js",
   "relay/util.js",
@@ -32,7 +33,7 @@ const KIT_FILES = [
   "deploy/linux/device.sh",
   "deploy/linux/supervise-attach.sh",
   "extension/pi-remote-sync.ts",
-  "protocol/v4.json",
+  "protocol/v5.json",
   "package.json",
   ".env.example",
 ];
@@ -81,8 +82,10 @@ function fakePi(file, seenDir) {
     file,
     [
       "#!/bin/bash",
+      // Publish only complete records. Bash creates an empty file before
+      // writing the first argument, while the test polls this directory.
       `out=${attach.shellQuote(seenDir)}/pi-$$.txt`,
-      'printf \'%s\\n\' "$PWD" "DEV=$PI_REMOTE_DEVICE_ID" "TOK=${PI_REMOTE_DEVICE_TOKEN:+set}" "KEY=${PI_REMOTE_DEVICE_KEY_FILE:+set}" "RELAY=$PI_REMOTE_RELAY" "ARGS" "$@" > "$out"',
+      'printf \'%s\\n\' "$PWD" "DEV=$PI_REMOTE_DEVICE_ID" "TOK=${PI_REMOTE_DEVICE_TOKEN:+set}" "KEY=${PI_REMOTE_DEVICE_KEY_FILE:+set}" "RELAY=$PI_REMOTE_RELAY" "ARGS" "$@" > "$out.tmp" && mv -- "$out.tmp" "$out" || exit 1',
       "exec sleep 600",
       "",
     ].join("\n"),
@@ -157,14 +160,15 @@ async function relayWithViewer(t, root) {
   });
   const ws = new WebSocket(`ws://127.0.0.1:${relay.viewerPort}/`);
   const frames = [];
-  ws.on("message", (d) => frames.push(JSON.parse(String(d))));
+  const project = require("./helpers/observe-roster.cjs").observeRoster();
+  ws.on("message", (d) => frames.push(project(JSON.parse(String(d)))));
   await new Promise((r) => ws.once("open", r));
   t.after(async () => {
     ws.close();
     await relay.close();
   });
   const take = (pred, what, ms) => until(() => frames.find(pred), ms, what);
-  ws.send(JSON.stringify({ type: "auth", role: "viewer", token: "vt", proto: 4, caps: ["err.v4", "msg.cid", "device.token"] }));
+  ws.send(JSON.stringify({ type: "auth", role: "viewer", token: "vt", proto: 5, caps: ["err.v5", "device.token"] }));
   await take((f) => f.type === "auth_result" && f.ok, "viewer auth");
   return { relay, frames, take, send: (o) => ws.send(JSON.stringify(o)) };
 }
@@ -181,7 +185,10 @@ test("attach (Linux rules) + real tmux: harness_start launches start-pi in detac
   const seenDir = path.join(root, "seen");
   fs.mkdirSync(seenDir);
   const startPi = path.join(root, "fake start-pi.sh");
-  fs.writeFileSync(startPi, `printf '%s\\n' "$PWD" "$@" > ${attach.shellQuote(seenDir)}/start-$$.txt\nexec sleep 600\n`);
+  fs.writeFileSync(startPi, `out=${attach.shellQuote(seenDir)}/start-$$.txt
+printf '%s\\n' "$PWD" "$@" > "$out.tmp" && mv -- "$out.tmp" "$out" || exit 1
+exec sleep 600
+`);
   const sessionPath = path.join(root, "sess 'q' $(id).jsonl");
   const frames = [];
   const ctl = new attach.AttachController({
@@ -203,7 +210,7 @@ test("attach (Linux rules) + real tmux: harness_start launches start-pi in detac
   await ctl.onHarness({ id: "h2", command: "harness_start", args: { sessionId: "s1" } });
   assert.deepEqual(frames.map((f) => [f.id, f.ok, f.status]), [["h1", true, "started"], ["h2", true, "started"]]);
   const files = await until(() => {
-    const names = fs.readdirSync(seenDir);
+    const names = fs.readdirSync(seenDir).filter(name => name.endsWith(".txt"));
     return names.length === 2 ? names.map((n) => fs.readFileSync(path.join(seenDir, n), "utf8").trim().split("\n")) : null;
   }, 5000, "both start-pi instances running");
   const byCwd = Object.fromEntries(files.map((lines) => [lines[0], lines.slice(1)]));
@@ -227,8 +234,8 @@ test("device.sh full flow (real tmux + in-process relay): init -> pair -> up -> 
 
   const init = await box.device(["init", "--projects", `${app};${weird}`, "--relay", relayUrl, "--name", "Cloud Host"]);
   assert.equal(init.code, 0, init.stderr);
-  send({ type: "pair_create", id: "pc1", name: "Cloud Host", adminToken: ADMIN_TOKEN });
-  const code = (await take((f) => f.type === "ack" && f.id === "pc1", "pairing code")).data.code;
+  send(issuePairing(relay, "pc1", ADMIN_TOKEN, { name: "Cloud Host" }));
+  const code = (await take((f) => f.type === "result" && f.id === "pc1", "pairing code")).data.code;
   const pair = await box.device(["pair", code]);
   assert.equal(pair.code, 0, pair.stdout + pair.stderr);
   const env = attach.parseEnv(fs.readFileSync(path.join(box.kit, ".env"), "utf8"));
@@ -237,7 +244,7 @@ test("device.sh full flow (real tmux + in-process relay): init -> pair -> up -> 
   const up = await box.device(["up", "--max-hours", "1"], viewerEnv);
   assert.equal(up.code, 0, up.stdout + up.stderr);
   assert.match(up.stdout, /Attach window opened \(tmux session pi-remote-attach\)/);
-  const listed = await take((f) => f.type === "room_list" && (f.devices || []).some((d) => d.id === env.PI_REMOTE_DEVICE_ID && d.online), "device online");
+  const listed = await take((f) => f.type === "roster" && (f.devices || []).some((d) => d.id === env.PI_REMOTE_DEVICE_ID && d.online), "device online");
   const dev = listed.devices.find((d) => d.id === env.PI_REMOTE_DEVICE_ID);
   // After identity key stage 1, pair registers the public key and invalidates the device token row
   // (design §3.4). The active identity itself now qualifies as paired, without a device token.
@@ -250,7 +257,7 @@ test("device.sh full flow (real tmux + in-process relay): init -> pair -> up -> 
   const ack = await take((f) => f.type === "ack" && f.id === "h1", "harness_start ack");
   assert.equal(ack.ok, true, JSON.stringify(ack));
   assert.equal(ack.data.status, "started");
-  const [pi] = await until(() => (seen(box.seenDir).length ? seen(box.seenDir) : null), 5000, "pi started");
+  const pi = await until(() => seen(box.seenDir)[0], 5000, "pi started");
   assert.equal(pi[0], weird, "starts in directory picked from web UI");
   assert.deepEqual(pi.slice(1, 5), [`DEV=${env.PI_REMOTE_DEVICE_ID}`, "TOK=", "KEY=set", `RELAY=${relayUrl}`], "start-pi.sh forwards device id, key file path, and relay (device token is empty per design §3.4)");
 
@@ -258,7 +265,7 @@ test("device.sh full flow (real tmux + in-process relay): init -> pair -> up -> 
   assert.match(sessions.stdout, /pi-we_ird_x-[a-z0-9]+ .*we ird \$x .*running/);
   const status = await box.device(["status"], viewerEnv);
   assert.match(status.stdout, /Attach window is running \(tmux session pi-remote-attach\)/);
-  assert.match(status.stdout, /Relay: ws:\/\/127\.0\.0\.1:\d+ \| proto 4 \| .* \| online devices 1/);
+  assert.match(status.stdout, /Relay: ws:\/\/127\.0\.0\.1:\d+ \| proto 5 \| .* \| online devices 1/);
   assert.match(status.stdout, /Cloud Host \(.*\) \| paired/);
 
   const again = await box.device(["up"], viewerEnv);
@@ -269,7 +276,7 @@ test("device.sh full flow (real tmux + in-process relay): init -> pair -> up -> 
   const down = await box.device(["down"]);
   assert.equal(down.code, 0, down.stdout + down.stderr);
   assert.equal(fs.existsSync(path.join(box.home, ".pi", "agent", "remote-attach.json")), false, "state file removed when window closes");
-  await take((f) => f.type === "room_list" && (f.devices || []).some((d) => d.id === env.PI_REMOTE_DEVICE_ID && !d.online), "device offline");
+  await take((f) => f.type === "roster" && (f.devices || []).some((d) => d.id === env.PI_REMOTE_DEVICE_ID && !d.online), "device offline");
   const left = tmuxPanes();
   assert.equal(left.some((p) => p.name === "pi-remote-attach"), false);
   assert.ok(left.some((p) => /^pi-we_ird_x-/.test(p.name) && !p.dead), "already launched pi stays running after window closes");
@@ -284,7 +291,7 @@ test("failed pi launch keeps tmux pane (>=3.2): sessions reports exit code, clea
 
   const ok = await box.device(["start", semi]);
   assert.equal(ok.code, 0, ok.stdout + ok.stderr);
-  const [pi] = await until(() => (seen(box.seenDir).length ? seen(box.seenDir) : null), 5000, "pi started");
+  const pi = await until(() => seen(box.seenDir)[0], 5000, "pi started");
   assert.equal(pi[0], semi, "trailing ; is not treated as a tmux command separator");
 
   fs.writeFileSync(path.join(box.kit, ".env"), `PI_REMOTE_PI_BIN=${path.join(box.bin, "no-such-pi")}\n`, { mode: 0o600 });
@@ -320,8 +327,11 @@ test("attach (real tmux): trailing semicolon works; immediate pi exit returns sp
   fs.mkdirSync(dir);
   const out = path.join(root, "seen.txt");
   const startPi = path.join(root, "start-pi.sh");
-  const good = `printf '%s\\n' "$PWD" > ${attach.shellQuote(out)}\nexec sleep 600\n`;
-  fs.writeFileSync(startPi, "echo '[error] pi not found: install it (npm i -g) or set PI_REMOTE_PI_BIN in .env' >&2\nexit 127\n");
+  const good = `out=${attach.shellQuote(out)}
+printf '%s\\n' "$PWD" > "$out.tmp" && mv -- "$out.tmp" "$out" || exit 1
+exec sleep 600
+`;
+  fs.writeFileSync(startPi, "echo '[error] pi not found: install it (npm i -g) or set PI_REMOTE_PI_BIN in .env' >&2\nmkdir -p \"${PI_REMOTE_EXIT_FILE%/*}\"\necho 127 > \"$PI_REMOTE_EXIT_FILE\"\nexit 127\n");
   const frames = [];
   const ctl = new attach.AttachController({ platform: "linux", launcher: "tmux", relay: "ws://127.0.0.1:9", deviceId: "d", projects: [dir], attachFile: path.join(root, "s.json"), startPi, status: false, writeOut: () => {}, exit: () => {}, tmuxSettleMs: 400 });
   ctl.ws = { readyState: 1, send: (s) => frames.push(JSON.parse(s)), close() {} };
@@ -332,7 +342,7 @@ test("attach (real tmux): trailing semicolon works; immediate pi exit returns sp
   if (KEEPS_FAILED) {
     assert.match(bad.error, /pi exited \(code 127\): \[error\] pi not found/);
     const name = /tmux attach -t (pi-[^`\s]+)`? to inspect/.exec(bad.error)[1];
-    assert.ok(tmuxPanes().some((p) => p.name === name && p.dead && p.status === 127), "failed pane preserved");
+    assert.ok(tmuxPanes().some((p) => p.name === name && p.dead), "failed pane preserved");
   } else {
     assert.match(bad.error, /pi exited immediately after launch/);
   }

@@ -1,4 +1,4 @@
-import type { PiScreenMeta, PiScreenProps } from "@/pi/dev/registry"
+import type { PiScreenProps } from "@/pi/dev/registry"
 import { TRAY_CHANGES } from "@/pi/dev/fixtures/gallery/b"
 import { PiComposerDock } from "@/components/pi/composer"
 import { CDesktop, CTranscript } from "@/pi/dev/frames/CFrames"
@@ -21,21 +21,12 @@ import {
   PiTopBar,
 } from "@/components/pi/shared"
 
-export const piScreen: PiScreenMeta = {
-  id: "quick-settings",
-  area: "c",
-  title: "Display options",
-  states: ["Filtered (top sidebar chip \"MacBook Pro only ×\", group headers show folder name only)"],
-  notes:
-    "K01 C03 H06 (awaiting user confirmation 6). Quick settings moved off the top bar to the sliders icon at the right end of the account footer (hunt-fullwindow-poster#9 shows icon only; menu contents inferred): Grouping -> Theme -> Tool display -> All settings…. Desktop opens above sliders at 260px wide aligned with sidebar left edge; phone = list page + PiSheet with 48px rows.",
-}
-
-export default function Screen({ viewport, theme }: PiScreenProps) {
+export default function Screen({ viewport, theme, keyboard }: PiScreenProps) {
   const phone = viewport === "phone"
   const link = piLinkSummary(MOCK_LINK)
   if (phone) {
     return (
-      <PiRoot viewport={viewport} theme={theme} keyboard={piScreen.keyboard}>
+      <PiRoot viewport={viewport} theme={theme} keyboard={keyboard}>
         <PiPhonePage
           topBar={<PiTopBar variant="phone-list" />}
           footer={<PiAccountFooter link={link} variant="phone" pressed="options" />}
@@ -62,7 +53,7 @@ export default function Screen({ viewport, theme }: PiScreenProps) {
     <PiComposerDock static variant="desktop" state="S0" model={C_MODEL_LABEL} tray={[TRAY_CHANGES]} status={{ device: "MacBook Pro", branch: "main" }} />
   )
   return (
-    <PiRoot viewport={viewport} theme={theme} keyboard={piScreen.keyboard}>
+    <PiRoot viewport={viewport} theme={theme} keyboard={keyboard}>
       <CDesktop
         roomId="r-s1"
         dock={dock}

@@ -1,4 +1,5 @@
 import { PROTOCOL, RemoteError } from "./constants";
+import { roomRequiresSealing } from "./room-commands";
 import { log, recordDiagError } from "./diag";
 import { APPROVAL_CHOICE_DENY, APPROVAL_CHOICE_ONCE, APPROVAL_CHOICE_SESSION, APPROVAL_GATE_TIERS, APPROVAL_READONLY_TOOLS, APPROVAL_SCOPES, APPROVAL_WORKSPACE_WRITE_TOOLS, ASK_USER_TOOL_NAME, DIALOG_KINDS, TAP_TAG, approvalBlockReason, approvalCommandMatchesAllowlist, approvalGateDecision, approvalPathWithinRoot, approvalSummary, askResultError, askResultMultiOk, askResultOk, askResultUnanswered, askSelectComponentFactory, askTimeoutMs, buildDialogOpen, isAskLocalFreeText, makeDialogMethod, makeObserveMethod, multiSelectRange, prepareAskOptions, tapSink, validateAskOptions, validateMultiValues } from "./dialog-approval";
 import type { ApprovalPolicyScope } from "./dialog-approval";
@@ -137,7 +138,8 @@ export function bridgeDialogCancelValue(bridge: any, kind: string): any {
 
 /** Direct remote-answer gate (ask_user / approval gate): does not depend on ctx.ui tap wrapping; active when switch is on, viewers are online, and a room is registered. */
 export function bridgeCanRemoteAnswerDirect(bridge: any): boolean {
-  return !!(bridge.dialogAnswerEnabled && bridge.dialogGateHasViewers && bridge.roomId);
+  return !!(bridge.dialogAnswerEnabled && bridge.dialogGateHasViewers && bridge.roomId &&
+    (!roomRequiresSealing(bridge, bridge.roomId) || bridge.dialogSealContext()));
 }
 
 /** When the gate flips true (viewer returns, reconnects, or clicks "Enable web answering" on a read-only card),
@@ -162,7 +164,7 @@ export function bridgeBeginDialog(
   onSettle?: (reason: string) => void,
   beginOpts?: { directRemote?: boolean; allowFreeText?: boolean },
 ): Promise<any> | null {
-  if (!bridge.dialogAnswerEnabled || !bridge.dialogGateHasViewers) return null;
+  if (!bridge.canRemoteAnswerDirect()) return null;
   if (!beginOpts?.directRemote && bridge.tapState !== "ok") return null; // Failed self-check falls back to local for O2 tap; direct producers don't rely on tap
   if (!bridge.roomId) return null;
   const opts = kind !== "editor" && args[2] && typeof args[2] === "object" ? args[2] : null;
@@ -323,11 +325,11 @@ export function bridgeDialogAnswerValue(bridge: any, entry: any, msg: any): { ok
 
 /** (b+) interaction-text seal context (crypto.dialog): non-null only
  *  when this room is the confirmed encrypted room AND the relay declared
- *  crypto.dialog in auth_result. encEntry already gates on content
- *  readiness (key auth + relay crypto.content + held ACK); anything less
- *  and interaction frames go out byte-identical to before (b+). */
+ *  crypto.dialog in auth_result. Without these, private dialogs are
+ *  answered locally and the remote side receives no dialog text. */
 export function bridgeDialogSealContext(bridge: any): { entry: any; ack: Buffer } | null {
-  if (!bridge.relayCaps || !bridge.relayCaps.has("crypto.dialog")) return null;
+  if (!bridge.relayCaps?.has("crypto.dialog") || bridge.encWriteRejected ||
+      (bridge.keyState && bridge.keyState.stage !== "ready") || bridge.keyStaleRooms.has(bridge.roomId)) return null;
   const entry = bridge.encEntry(bridge.roomId);
   if (!entry || !entry.rck) return null;
   const ack = bridge.accountAck();
@@ -398,14 +400,13 @@ export function bridgeNoteSealSuccess(bridge: any) {
  *  kept, every text field dropped, no sealed field attached -- and
  *  the failure is recorded through noteSealFailure (D-5: first
  *  failure of an episode is announced loudly, repeats only count).
- *  Plaintext only ever leaves when the seal conditions
- *  themselves do not hold (see dialogSealContext). */
+ *  Only explicitly unencrypted rooms can send plaintext. */
 export function bridgeSealInteractionEvent(bridge: any, ev: any): any {
   if (!ev || typeof ev !== "object") return ev;
   const type = ev.type;
   if (type !== "dialog_open" && type !== "ui_prompt_start" && type !== "ui_prompt_end" && type !== "ext_notify") return ev;
   const ctx = bridge.dialogSealContext();
-  if (!ctx) return ev;
+  if (!ctx) return roomRequiresSealing(bridge, bridge.roomId) ? null : ev;
   try {
     if (type === "dialog_open") {
       // Pack order follows buildDialogOpen's own field order.
@@ -466,10 +467,15 @@ export function bridgeSealInteractionEvent(bridge: any, ev: any): any {
  *  fields with sealed ones, is rejected whole: the caller replies
  *  bad_args and ciphertext never reaches pi as a value. */
 export function bridgeOpenSealedAnswer(bridge: any, msg: any): { ok: boolean; msg?: any } {
-  if (msg.valueEnc === undefined && msg.valuesEnc === undefined && msg.noteEnc === undefined) return { ok: true, msg };
+  const encrypted = roomRequiresSealing(bridge, bridge.roomId);
+  const sealed = msg.valueEnc !== undefined || msg.valuesEnc !== undefined || msg.noteEnc !== undefined;
+  if (!encrypted) return sealed ? { ok: false } : { ok: true, msg };
   if (msg.value !== undefined || msg.values !== undefined || msg.note !== undefined) return { ok: false };
-  const entry = bridge.encEntry(bridge.roomId);
+  const entry = bridge.dialogSealContext()?.entry;
   if (!entry || !entry.rck) return { ok: false };
+  // Confirm/deny use an action only. A textual value or reason must
+  // always use the sealed slot, even during a key transition.
+  if (!sealed) return { ok: true, msg };
   const openField = (field: any): string | null => {
     const ct = typeof field === "string"
       ? field
@@ -913,47 +919,42 @@ export function bridgeSetApprovalGate(bridge: any, cfg: any) {
   }
 }
 
-/** Read or update extension-side approval policy for the current room (execution scope + bash allowlist). */
-export function bridgeGetApprovalPolicy(bridge: any) {
-  return { scope: bridge.approvalScope, allowlist: [...bridge.approvalCommandAllowlist] };
+/** Return a copy of the running session's policy, including its opaque revision. */
+export function bridgeGetApprovalPolicy(bridge: any, args: unknown) {
+  if (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).length) {
+    throw new RemoteError("bad_args", "Approval settings take an empty query");
+  }
+  const { revision, scope, allowlist } = bridge.approvalPolicy;
+  return { revision, scope, allowlist: [...allowlist] };
 }
 
 export function bridgeSetApprovalPolicy(bridge: any, args: any) {
-  if (!args || typeof args !== "object" || Array.isArray(args)) {
-    throw new RemoteError("bad_args", "set_approval_policy requires an object argument");
+  if (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).length !== 3 ||
+      !Object.hasOwn(args, "expectedRevision") || !Object.hasOwn(args, "scope") || !Object.hasOwn(args, "allowlist") ||
+      typeof args.expectedRevision !== "string" || !/^[a-f0-9]{32}$/.test(args.expectedRevision) ||
+      !(APPROVAL_SCOPES as readonly string[]).includes(args.scope) ||
+      !Array.isArray(args.allowlist) || args.allowlist.length > 64) {
+    throw new RemoteError("bad_args", "Save the complete approval policy with its reviewed revision");
   }
-  // Validate the entire change before publishing either field. A rejected
-  // combined update must not relax a previously active restriction.
-  let scope = bridge.approvalScope;
-  let allowlist = bridge.approvalCommandAllowlist;
-  if (args.scope !== undefined) {
-    if (typeof args.scope !== "string" || !(APPROVAL_SCOPES as readonly string[]).includes(args.scope)) {
-      throw new RemoteError("bad_args", "approval scope must be read-only, workspace, or full");
+  const scope: ApprovalPolicyScope = args.scope;
+  const allowlist: string[] = args.allowlist;
+  const seen = new Set<string>();
+  for (const entry of allowlist) {
+    if (typeof entry !== "string" || !entry || entry.length > 160 || entry.trim() !== entry ||
+        /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(entry) || seen.has(entry)) {
+      throw new RemoteError("bad_args", "Each approval entry must be a unique single line of 1–160 characters");
     }
-    scope = args.scope as ApprovalPolicyScope;
+    seen.add(entry);
   }
-  if (args.allowlist !== undefined) {
-    if (!Array.isArray(args.allowlist)) throw new RemoteError("bad_args", "allowlist must be an array of strings");
-    if (args.allowlist.length > 64) throw new RemoteError("bad_args", "Too many allowlist entries (limit: 64)");
-    const out: string[] = [];
-    const seen = new Set<string>();
-    for (const rawItem of args.allowlist) {
-      if (typeof rawItem !== "string") throw new RemoteError("bad_args", "Each allowlist entry must be a string");
-      const text = rawItem.trim();
-      if (!text || text.length > 160 || /[\u0000-\u001f\u007f]/.test(text)) {
-        throw new RemoteError("bad_args", "Invalid allowlist command (must be 1-160 characters with no control characters)");
-      }
-      if (!seen.has(text)) {
-        seen.add(text);
-        out.push(text);
-      }
-    }
-    allowlist = out;
+  const prior = bridge.approvalPolicy;
+  if (args.expectedRevision !== prior.revision) {
+    throw new RemoteError("revision_conflict", "Approval settings changed. Review the current policy before saving.");
   }
-  bridge.approvalScope = scope;
-  bridge.approvalCommandAllowlist = allowlist;
-  log("Approval policy:", `scope=${bridge.approvalScope}`, `allowlist=${bridge.approvalCommandAllowlist.length}`);
-  return { ok: true, scope: bridge.approvalScope, allowlist: [...bridge.approvalCommandAllowlist] };
+  if (scope !== prior.scope || allowlist.length !== prior.allowlist.length ||
+      allowlist.some((entry, i) => entry !== prior.allowlist[i])) {
+    bridge.replaceApprovalPolicy(scope, allowlist);
+  }
+  return { ok: true, ...bridgeGetApprovalPolicy(bridge, {}) };
 }
 
 /** tool_call approval verdict (section 4): return undefined to allow, or { block:true, reason } to block.

@@ -1,9 +1,10 @@
 import type { ReactNode } from "react"
 import { cn } from "@/lib/utils"
 import { InlineLink, MenuSurface } from "@/components/kit"
-import { Activity, Box, Database, Folder, GitBranch, Hash } from "@/components/kit/icons"
+import { Activity, Box, Database, Folder, GitBranch, Hash, Lock, LockOpen } from "@/components/kit/icons"
 import { PiContextRing, PiPlatformIcon, piPercent, piShortId, piTokens, type PiDevice, type PiUsageState } from "@/components/pi/shared"
 import { cacheHitOf } from "@/pi/model/sessionInfo"
+import type { SessionEncryption } from "@/relay/devices"
 import { t, tpl } from "../../../i18n/index.ts"
 
 export interface PiSessionInfoCardProps {
@@ -20,6 +21,8 @@ export interface PiSessionInfoCardProps {
   sessionId: string
   /** Single-line live status sentence (roomStatusLine output from design D section 2.2, computed per room by container). Omitted/empty hides the row */
   statusLine?: string | null
+  /** Encryption state; null / omitted hides the row */
+  encryption?: SessionEncryption | null
   /** P5: click "Usage details" (opens usage dialog, lane c PI_UI_IDS.usage). Omitted = static link */
   onUsage?: () => void
   className?: string
@@ -52,7 +55,7 @@ function cacheHit(usage: PiUsageState): number | null {
  * Adds device, cache-hit and session-id rows over the Cursor hover card. Desktop = title hover card (320 wide); phone = the same rows inside a sheet (44 row height).
  * Rows with missing data are omitted completely (section 1.9).
  */
-export function PiSessionInfoCard({ variant, title, device, branch, cwd, model, usage, sessionId, statusLine, onUsage, className }: PiSessionInfoCardProps) {
+export function PiSessionInfoCard({ variant, title, device, branch, cwd, model, usage, sessionId, statusLine, encryption, onUsage, className }: PiSessionInfoCardProps) {
   const phone = variant === "phone"
   const iconSize = phone ? 18 : 14
   const { c, trusted } = contextOf(usage)
@@ -69,6 +72,10 @@ export function PiSessionInfoCard({ variant, title, device, branch, cwd, model, 
       text: deviceText,
       value: deviceText,
     })
+  }
+  if (encryption) {
+    const Icon = encryption.encrypted ? Lock : LockOpen
+    rows.push({ key: "encryption", label: t("Encryption"), icon: <Icon size={iconSize} strokeWidth={1.5} />, text: encryption.label, value: encryption.label })
   }
   if (branch) rows.push({ key: "branch", label: t("Branch"), icon: <GitBranch size={iconSize} strokeWidth={1.5} />, text: branch, value: branch, mono: true })
   if (cwd) rows.push({ key: "cwd", label: t("Directory"), icon: <Folder size={iconSize} strokeWidth={1.5} />, text: cwd, value: cwd, mono: true })

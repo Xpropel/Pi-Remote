@@ -2,116 +2,15 @@
 /** Device roster: platform and path rules, allowlist cleaning, account binding, room_list device entries */
 const { DEFAULT_ACCOUNT } = require("./index");
 const { log, keyFingerprint } = require("./util");
+const { projectFields } = require("./sessionAccess");
 const { normalizeAccount } = require("./config");
 
 const UNREGISTERED_DEVICE = "Unregistered device";
 
-/** Normalize device platform to windows / macos / linux: older extensions on macOS report Node's "darwin". Unknown values are lowercased and truncated. */
-const PLATFORM_ALIASES = {
-  windows: "windows", win32: "windows", win: "windows",
-  macos: "macos", darwin: "macos", mac: "macos", osx: "macos",
-  linux: "linux",
-};
-const POSIX_PLATFORMS = new Set(["macos", "linux", "freebsd", "openbsd", "netbsd", "sunos", "aix", "android"]);
+const { normalizePlatform, normPath, canonicalCwd, cwdAllowed, underRoots } = require("./devicePaths");
 const MAX_DEVICE_NAME = 64;
 const MAX_DEVICE_PROJECTS = 64;
 const MAX_PROJECT_PATH = 1024;
-
-function normalizePlatform(value) {
-  const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
-  if (!raw) return "";
-  return PLATFORM_ALIASES[raw] || raw.replace(/[^a-z0-9_-]/g, "").slice(0, 32);
-}
-
-/**
- * Compare paths using the device platform's rules (matching host attach): Windows uses backslash
- * separators and is case-insensitive; macOS (default APFS) is case-insensitive; Linux etc. are
- * case-sensitive. Unknown platforms (older devices) keep the most permissive legacy rules.
- */
-function normPath(rawPath, platform = "") {
-  const plat = normalizePlatform(platform);
-  const posix = POSIX_PLATFORMS.has(plat);
-  let normalized = String(rawPath || "");
-  if (!normalized) return "";
-  if (!posix) normalized = normalized.replace(/\\/g, "/");
-  // Resolve . and .. segments to stop `cwd: "/allowed/../../etc"` from bypassing prefix checks (M-3),
-  // while keeping Windows drive roots ("D:\" -> "d:"), UNC ("\\server\share\x\" -> "//server/share/x"),
-  // and POSIX root ("/" -> "/") comparison keys identical.
-  const resolveSegments = (parts, clampRoot) => {
-    const stack = [];
-    for (const part of parts) {
-      if (!part || part === ".") continue;
-      if (part === "..") {
-        if (stack.length && stack[stack.length - 1] !== "..") stack.pop();
-        else if (!clampRoot) stack.push("..");
-      } else {
-        stack.push(part);
-      }
-    }
-    return stack;
-  };
-  let out;
-  if (!posix && /^\/\/[^/]/.test(normalized)) {
-    const parts = normalized.slice(2).split("/");
-    const host = parts[0] || "";
-    const share = parts.length > 1 && parts[1] ? parts[1] : "";
-    if (share) {
-      const rest = resolveSegments(parts.slice(2), true);
-      out = "//" + host + "/" + share + (rest.length ? "/" + rest.join("/") : "");
-    } else {
-      out = "//" + host;
-    }
-  } else if (!posix && /^[A-Za-z]:(?:\/|$)/.test(normalized)) {
-    const drive = normalized.slice(0, 2);
-    const rest = resolveSegments(normalized.slice(2).split("/"), true);
-    out = rest.length ? drive + "/" + rest.join("/") : drive;
-  } else if (normalized.startsWith("/")) {
-    const rest = resolveSegments(normalized.split("/"), true);
-    out = "/" + rest.join("/");
-  } else {
-    const rest = resolveSegments(normalized.split("/"), false);
-    out = rest.length ? rest.join("/") : ".";
-  }
-  return !posix || plat === "macos" ? out.toLowerCase() : out;
-}
-
-/**
- * Canonical display form for session cwd (used on room registration, manifest ingest, and session listing;
- * comparisons still go through normPath). Windows paths (drive letter or UNC prefix on non-POSIX platforms)
- * normalize slashes to backslashes, uppercase the drive letter, and strip trailing separators (keeping "D:\").
- * Others (macOS/Linux) only strip trailing "/" (keeping "/") and leave backslashes untouched. Non-strings pass through.
- */
-function canonicalCwd(rawPath, platform = "") {
-  if (typeof rawPath !== "string" || !rawPath) return rawPath;
-  const posix = POSIX_PLATFORMS.has(normalizePlatform(platform));
-  if (!posix && /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])/.test(rawPath)) {
-    const windows = rawPath.replace(/\//g, "\\").replace(/^[a-z]:/, (drive) => drive.toUpperCase()).replace(/\\+$/, "");
-    return /^[A-Z]:$/.test(windows) ? windows + "\\" : windows;
-  }
-  return rawPath.replace(/\/+$/, "") || "/";
-}
-
-/** cwd must exactly match a project entry (ignoring trailing slashes, case per platform). Subdirectories do not match, keeping attach and UI rules aligned. */
-function cwdAllowed(projects, cwd, platform = "") {
-  const normalizedCwd = normPath(cwd, platform);
-  if (!normalizedCwd) return false;
-  return (Array.isArray(projects) ? projects : []).some((project) => normPath(project, platform) === normalizedCwd);
-}
-
-/** Browse root check (P9 C): same normPath basis as cwdAllowed; requires exact match or a separator boundary
- *  so `/Users/user2` does not match `/Users/user`, while `/Users/user/x` does. */
-function underRoots(roots, cwd, platform = "") {
-  const normalizedCwd = normPath(cwd, platform);
-  if (!normalizedCwd || !Array.isArray(roots)) return false;
-  for (const root of roots) {
-    const normalizedRoot = normPath(root, platform);
-    if (!normalizedRoot) continue;
-    if (normalizedRoot === normalizedCwd) return true;
-    const prefix = normalizedRoot.endsWith("/") ? normalizedRoot : normalizedRoot + "/";
-    if (normalizedCwd.startsWith(prefix)) return true;
-  }
-  return false;
-}
 
 /** Device-reported allowlist: keep non-empty strings, deduplicate, and cap both item length and count (persisted in roster). */
 function cleanProjects(list) {
@@ -150,14 +49,14 @@ function blankDevice(accountId, id) {
   };
 }
 
-/** room_list scoped to a device window: contains only that device's entry and rooms */
-function roomListForDevice(deviceId, devices, rooms) {
-  const id = String(deviceId || "");
-  return {
-    type: "room_list",
-    devices: (devices || []).filter((device) => device && String(device.id) === id),
-    rooms: (rooms || []).filter((room) => room && String(room.deviceId) === id),
-  };
+/** Rooms are already pruned to this account and the capabilities of a
+ * device window. Partition them once, preserving order and empty rosters. */
+function roomListsByDevice(ids, devices, rooms) {
+  const frames = new Map();
+  for (const id of ids) frames.set(id, { type: "room_list", devices: [], rooms: [] });
+  for (const device of devices) if (device) frames.get(String(device.id))?.devices.push(device);
+  for (const room of rooms) if (room) frames.get(String(room.deviceId))?.rooms.push(room);
+  return frames;
 }
 
 /**
@@ -197,6 +96,28 @@ function firstSeenOf(indexRow, memoryRecord) {
   return 0;
 }
 
+/**
+ * Count the same registrations and in-memory additions as buildDeviceList.
+ * A failed read still leaves the live devices available. Only the verified
+ * local diagnostic should report the reduced view.
+ * @param {Pick<import("./index").AccountIndex, "deviceMembership">} index
+ * @param {ReadonlyMap<string, {online?: boolean, accountId?: string}>} devices
+ * @param {string} accountId
+ */
+function deviceCounts(index, devices, accountId = DEFAULT_ACCOUNT) {
+  let saved;
+  try { saved = index.deviceMembership(accountId); }
+  catch { saved = null; }
+  let total = saved ? saved.size - Number(saved.has(UNREGISTERED_DEVICE)) : 0;
+  let online = 0;
+  for (const [id, device] of devices) {
+    if (id === UNREGISTERED_DEVICE || (device.accountId || DEFAULT_ACCOUNT) !== accountId) continue;
+    if (!saved?.has(id)) total++;
+    if (device.online) online++;
+  }
+  return { online, total, unavailable: !saved };
+}
+
 function buildDeviceList(index, devices, rooms, accountId = DEFAULT_ACCOUNT) {
   let rows = [];
   try {
@@ -207,7 +128,7 @@ function buildDeviceList(index, devices, rooms, accountId = DEFAULT_ACCOUNT) {
   const seen = new Set();
   const out = [];
   // device.token: auth = auth method of the live window connection (null when offline), paired = has an active device identity (key or token)
-  const authOf = (deviceRecord) => (deviceRecord && deviceRecord.online && deviceRecord.conn && deviceRecord.conn._state ? deviceRecord.conn._state.auth || "legacy" : null);
+  const authOf = (deviceRecord) => (deviceRecord && deviceRecord.online && deviceRecord.conn && deviceRecord.conn._state ? deviceRecord.conn._state.auth || null : null);
   // Connection window expiry: trustworthy only while the window is online (never fabricate while offline)
   const windowOf = (deviceRecord) => (deviceRecord && deviceRecord.online && deviceRecord.windowExpiresAt != null && deviceRecord.windowExpiresAt !== "" && Number.isFinite(Number(deviceRecord.windowExpiresAt)) && Number(deviceRecord.windowExpiresAt) > 0 ? Number(deviceRecord.windowExpiresAt) : null);
   // P9 B/C: features/browseRoots are trusted only when online (empty offline); trash retains its last registered value
@@ -224,13 +145,12 @@ function buildDeviceList(index, devices, rooms, accountId = DEFAULT_ACCOUNT) {
     if (!Number.isFinite(ms) || ms < 0) return null;
     return Math.round(ms);
   };
-  const pairedOf = (deviceId) => {
-    try {
-      return index.hasDeviceToken(accountId, deviceId);
-    } catch {
-      return false;
-    }
-  };
+  // Take one consistent view for the whole roster. One metadata read
+  // and one set lookup per device also bound the cost of an unavailable file.
+  let paired;
+  try { paired = index.pairedDevices?.(accountId); }
+  catch { paired = new Set(); }
+  const pairedOf = deviceId => paired ? paired.has(deviceId) : index.hasDeviceToken(accountId, deviceId);
   // Bridge (extension) presence, per device: a room counts only while its
   // local end is a live, post-auth bridge socket (room.local is set solely by
   // the room_register handler after auth, and cleared on close). "online"
@@ -239,10 +159,11 @@ function buildDeviceList(index, devices, rooms, accountId = DEFAULT_ACCOUNT) {
   // deliver anything (defect A3-F1), so the roster exposes the distinction
   // and the UI renders it as a degraded state.
   const bridgeIds = new Set();
-  if (rooms && rooms.map) {
-    for (const room of rooms.map.values()) {
-      if (room && room.deviceId && room.local) bridgeIds.add(String(room.deviceId));
-    }
+  let unregisteredOnline = false;
+  for (const room of rooms?.map?.values() ?? []) {
+    if (!room || (room.accountId || DEFAULT_ACCOUNT) !== accountId) continue;
+    if (room.deviceId && room.local) bridgeIds.add(String(room.deviceId));
+    if (!room.deviceId && room.online) unregisteredOnline = true;
   }
   // Device identity key (encryption design section 3.5): fingerprint and addedAt come solely from the
   // index row (public key is public data) and are omitted for keyless devices. Delivery is gated by
@@ -257,9 +178,11 @@ function buildDeviceList(index, devices, rooms, accountId = DEFAULT_ACCOUNT) {
   };
   for (const indexRow of rows) {
     seen.add(indexRow.id);
-    const deviceRecord = devices.get(indexRow.id);
+    const live = devices.get(indexRow.id);
+    const deviceRecord = (live?.accountId || DEFAULT_ACCOUNT) === accountId ? live : undefined;
     const entry = {
       id: indexRow.id,
+      ...(deviceRecord?.accessFailed ? {} : projectFields(indexRow.sessionPolicy)),
       accountId: (deviceRecord && deviceRecord.accountId) || accountId,
       name: (deviceRecord && deviceRecord.name) || indexRow.name || "",
       platform: normalizePlatform((deviceRecord && deviceRecord.platform) || indexRow.platform || ""),
@@ -272,6 +195,7 @@ function buildDeviceList(index, devices, rooms, accountId = DEFAULT_ACCOUNT) {
       paired: pairedOf(indexRow.id),
       features: featuresOf(deviceRecord),
       trash: trashOf(deviceRecord),
+      requiresSealedContent: deviceRecord?.requiresSealedContent !== false,
       ...(deviceRecord?.libraryRev ? { libraryRev: deviceRecord.libraryRev } : {}),
       browseRoots: browseRootsOf(deviceRecord),
       latencyMs: latencyOf(deviceRecord),
@@ -291,6 +215,7 @@ function buildDeviceList(index, devices, rooms, accountId = DEFAULT_ACCOUNT) {
     if ((deviceRecord.accountId || DEFAULT_ACCOUNT) !== accountId) continue;
     out.push({
       id: deviceId,
+      ...(deviceRecord.accessFailed ? {} : projectFields(deviceRecord.sessionPolicy)),
       accountId: deviceRecord.accountId || accountId,
       name: deviceRecord.name || "",
       platform: normalizePlatform(deviceRecord.platform || ""),
@@ -303,15 +228,12 @@ function buildDeviceList(index, devices, rooms, accountId = DEFAULT_ACCOUNT) {
       paired: pairedOf(deviceId),
       features: featuresOf(deviceRecord),
       trash: trashOf(deviceRecord),
+      requiresSealedContent: deviceRecord?.requiresSealedContent !== false,
       ...(deviceRecord?.libraryRev ? { libraryRev: deviceRecord.libraryRev } : {}),
       browseRoots: browseRootsOf(deviceRecord),
       latencyMs: latencyOf(deviceRecord),
       bridgeOnline: bridgeIds.has(String(deviceId)),
     });
-  }
-  let unregisteredOnline = false;
-  for (const room of rooms.map.values()) {
-    if (room.online && !room.deviceId) unregisteredOnline = true;
   }
   // Contract section 4.2: the unregistered device entry is fixed as {id, online}. Display labels/projects
   // are supplied by the frontend. Online status follows its rooms so legacy/ALWAYS_ONLINE extensions that
@@ -320,4 +242,4 @@ function buildDeviceList(index, devices, rooms, accountId = DEFAULT_ACCOUNT) {
   return out;
 }
 
-module.exports = { UNREGISTERED_DEVICE, MAX_DEVICE_NAME, normalizePlatform, normPath, canonicalCwd, cwdAllowed, underRoots, cleanProjects, blankDevice, roomListForDevice, boundAccount, buildDeviceList };
+module.exports = { UNREGISTERED_DEVICE, MAX_DEVICE_NAME, normalizePlatform, normPath, canonicalCwd, cwdAllowed, underRoots, cleanProjects, blankDevice, roomListsByDevice, boundAccount, buildDeviceList, deviceCounts };

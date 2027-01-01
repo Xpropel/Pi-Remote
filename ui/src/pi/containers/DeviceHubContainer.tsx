@@ -1,15 +1,15 @@
 import { useEffect, useMemo } from "react"
+import { useRemoteControllers } from "@/relay/useRemoteControllers"
 import { PiPhonePage } from "@/components/pi/shared"
 import { PiDeviceHub } from "@/components/pi/shell"
 import type { PiTheme } from "@/components/pi/shared/viewport"
 import { bootInputOf, bootViewOf, relayHostOf } from "@/pi/model/boot"
 import { deviceHubCardsOf, writeDeviceHubPicked } from "@/pi/model/deviceHub"
-import { sidebarSessionsOf } from "@/pi/model/sidebarSource"
 import { sidebarIdentityNameOf } from "@/pi/sidebar"
 import { NoticeContainer } from "./NoticeContainer"
-import { presetNewSession } from "./NewSessionContainer"
+import { presetNewSession } from "@/relay/newSessionState"
 import { PairingContainer } from "./PairingContainer"
-import { preloadSettingsPage } from "./SettingsRoute"
+import { preloadSettingsPage } from "../settings/load"
 import { openPiDialog, PI_UI_IDS, type PiAppProps, type PiContainerProps, type PiVariant } from "./types"
 import { t } from "../../i18n/index.ts"
 
@@ -27,15 +27,12 @@ export function DeviceHubContainer(props: PiAppProps & { variant: PiVariant; the
   const host = relayHostOf(relay.relayUrl || import.meta.env.VITE_RELAY_URL, location)
   const serverName = sidebarIdentityNameOf(relay.serverName, relay.relayDisplayHost || (typeof location === "undefined" ? "" : location.hostname))
 
-  const allSessions = useMemo(
-    () => sidebarSessionsOf(relay.devices, relay.rooms, relay.sessionsByDevice),
-    [relay.devices, relay.rooms, relay.sessionsByDevice],
-  )
+  const { state: remoteControllers, refresh: refreshRemoteControllers } = useRemoteControllers(relay)
+  const allSessions = relay.sessionDirectory.sessions
   const boot = bootViewOf(bootInputOf(relay, allSessions.length))
 
   useEffect(() => {
     if (!relay.authed) return
-    relay.refreshRemoteControllers?.()
     preloadSettingsPage(variant)
   }, [relay.authed, variant])
 
@@ -56,22 +53,22 @@ export function DeviceHubContainer(props: PiAppProps & { variant: PiVariant; the
     markPicked()
     relay.selectDevice(deviceId)
     if (variant === "phone") {
-      const currentOnDevice = Boolean(relay.roomId) && relay.rooms.some((r) => r.id === relay.roomId && r.deviceId === deviceId)
+      const currentOnDevice = Boolean(relay.roomId) && relay.selectedDeviceId === deviceId && relay.rooms.some((r) => r.id === relay.roomId && r.deviceId === deviceId)
       if (currentOnDevice) {
         act.openSession()
       } else {
         act.setView("session")
-        act.setPhonePage("list")
+        act.setPhonePage("list", deviceId)
         act.closeDeviceHub()
       }
       return
     }
-    const currentOnDevice = Boolean(relay.roomId) && relay.rooms.some((r) => r.id === relay.roomId && r.deviceId === deviceId)
+    const currentOnDevice = Boolean(relay.roomId) && relay.selectedDeviceId === deviceId && relay.rooms.some((r) => r.id === relay.roomId && r.deviceId === deviceId)
     if (currentOnDevice) {
       act.openSession()
       return
     }
-    const liveRoom = relay.rooms.find((r) => r.deviceId === deviceId && r.online && r.id !== relay.lazySession?.id)
+    const liveRoom = relay.rooms.find((r) => r.deviceId === deviceId && r.online && !r.previewOnly)
     if (liveRoom) {
       relay.selectRoom(liveRoom.id)
       act.openSession()
@@ -122,10 +119,10 @@ export function DeviceHubContainer(props: PiAppProps & { variant: PiVariant; the
       bootKind={boot.kind}
       pairingSupported={relay.canManageDevices}
       cards={cards}
-      remoteControllers={relay.remoteControllers}
+      remoteControllers={remoteControllers}
       relayUrl={relay.relayUrl}
       viewerToken={relay.authed ? relay.token || "" : ""}
-      onRefreshControllers={() => relay.refreshRemoteControllers?.()}
+      onRefreshControllers={refreshRemoteControllers}
       onNotify={(title) => relay.pushNotice({ level: "info", title })}
       onSelectDevice={selectDevice}
       onPairDevice={() => openPiDialog(p, { id: PI_UI_IDS.pairing })}

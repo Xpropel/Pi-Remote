@@ -1,0 +1,193 @@
+.profile-access {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  margin-bottom: 20px;
+  padding: 10px 14px;
+  border: 1px solid var(--st-divider);
+  border-radius: var(--st-radius-card, 14px);
+  background-color: var(--st-tint-bg);
+  color: var(--st-text-2);
+  font-size: 14px;
+  line-height: 1.45;
+}
+.profile-access.is-phone {
+  margin: 12px 14px 0;
+  padding: 12px;
+}
+.profile-access form {
+  display: grid;
+  gap: 8px;
+}
+.profile-access strong {
+  font-weight: 500;
+  color: var(--st-text-1);
+}
+.profile-access small {
+  color: var(--st-text-3);
+  font-size: 13px;
+}
+.profile-access-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  min-width: 0;
+}
+.profile-access-row > button {
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 1px solid var(--st-divider);
+  border-radius: var(--st-radius-row, 9px);
+  background: var(--st-raised-bg);
+  color: var(--st-text-1);
+  font-weight: 500;
+  cursor: pointer;
+}
+.profile-access.is-phone .profile-access-row > button { min-height: 44px; }
+.profile-access-row > button:disabled { cursor: default; opacity: .55; }
+.profile-access-row > button:focus-visible { outline: 2px solid var(--st-accent); }
+.profile-access-row > button:not(:disabled):hover { background: var(--st-tint-hover); }
+
+/* The initial prompt may require host tool privileges before it starts.
+ * This form lives in the composer, outside the settings theme root. */
+.profile-access.is-composer {
+  --st-divider: var(--cw-divider);
+  --st-tint-bg: var(--cw-surface);
+  --st-raised-bg: var(--cw-bg);
+  --st-text-1: var(--cw-text);
+  --st-text-2: var(--cw-text-2);
+  --st-text-3: var(--cw-text-3);
+  --st-tint-hover: var(--cw-surface);
+  --st-accent: var(--cw-blue);
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.profile-access.is-composer .profile-access-row > button { min-height: 44px; }
+
+[data-settings-identity-panel="revoke"],
+[data-sm-identity-panel="revoke"] {
+  overflow-wrap: anywhere;
+  scroll-margin-block: 16px;
+}
+
+.settings-viewer-editor {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px;
+  scroll-margin-block: 16px;
+  overflow-wrap: anywhere;
+  border-block: 1px solid var(--st-divider);
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--st-text-2);
+  background: var(--st-tint-bg);
+}
+.settings-viewer-editor label {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.settings-viewer-editor input[type="text"] {
+  box-sizing: border-box;
+  min-width: 0;
+  width: 100%;
+  border: 1px solid var(--st-divider);
+  background: var(--st-control-bg);
+  border-radius: 8px;
+  padding: 9px 10px;
+  color: inherit;
+  font-size: 16px;
+}
+.settings-viewer-editor input:focus-visible { outline: 2px solid var(--st-accent); }
+.settings-viewer-editor .settings-viewer-role {
+  display: flex;
+  align-items: center;
+  min-height: 36px;
+  gap: 8px;
+  cursor: pointer;
+}
+.settings-viewer-editor input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--st-accent);
+}
+.settings-viewer-editor button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+
+.settings-root .settings-card > :is(.profile-access, .settings-viewer-editor) {
+  padding-inline: 16px;
+}
+.settings-root .settings-card > .settings-viewer-editor {
+  border: 1px solid var(--st-divider);
+  border-radius: 14px;
+  margin-block: 8px;
+}
+.settings-root .profile-access .profile-access-row > button {
+  border-radius: 16px;
+  border: 1px solid var(--st-control-border);
+  padding: 6px 12px;
+  color: var(--st-text-1);
+  background: var(--st-raised-bg);
+}
+.settings-root .profile-access .profile-access-row > button:hover:not(:disabled) {
+  border-color: var(--st-control-border-hover);
+}
+.settings-viewer-pages {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-block: 8px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--st-text-2);
+}
+.settings-root .settings-viewer-pages > button, [data-pi-settings-mobile] .settings-viewer-pages > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 34px;
+  min-width: 34px;
+  border-radius: 20px;
+  background: var(--st-tint-bg);
+  color: var(--st-text-1);
+  cursor: pointer;
+}
+.settings-viewer-pages > button:disabled { opacity: .45; cursor: default; }
+.settings-viewer-pages > button:focus-visible { outline: 2px solid var(--st-accent); }
+.settings-viewer-pages .settings-viewer-reload { margin-left: auto; padding-inline: 12px; }
+.settings-viewer-pages[data-viewer-footer] { justify-content: center; }
+.settings-viewer-pages.is-phone { padding-inline: 14px; flex-wrap: wrap; }
+[data-pi-settings-mobile] .settings-viewer-pages > button { min-height: 44px; min-width: 44px; border-radius: 22px; }
+[data-pi-settings-mobile] :is(.settings-viewer-editor, [data-sm-identity-panel="revoke"]) .sm-device-actions {
+  gap: 8px;
+}
+[data-pi-settings-mobile] :is(.settings-viewer-editor, [data-sm-identity-panel="revoke"]) .sm-device-action {
+  flex: 1 1 auto;
+  min-height: 44px;
+  height: auto;
+  justify-content: center;
+  padding: 8px 14px;
+  white-space: normal;
+  line-height: 1.35;
+}
+[data-pi-settings-mobile] .settings-viewer-editor .sm-device-action[type="submit"]:not(:disabled) {
+  background: var(--st-text-1);
+  color: var(--st-card-bg);
+}
+[data-pi-settings-mobile] .settings-viewer-editor .settings-viewer-role { min-height: 44px; }
+[data-settings-viewer] .settings-device-name > bdi { min-width: 0; overflow-wrap: anywhere; }
+[data-settings-viewer] .settings-identity-fp {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--st-tint-bg);
+  white-space: nowrap;
+}
+@media (max-width: 420px) {
+  [data-pi-settings-mobile] :is(.settings-viewer-editor, [data-sm-identity-panel="revoke"]) .sm-device-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}

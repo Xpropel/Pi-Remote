@@ -1,5 +1,5 @@
 import type { ComponentProps } from "react"
-import { menuShadowClass, menuSurfaceClass } from "@/components/kit"
+import { menuShadowClass, menuSurfaceClass } from "./styles"
 import { cn } from "@/lib/utils"
 
 /** Explainer card content. Each array is one paragraph with fixed line breaks; blank line between paragraphs (#19) */

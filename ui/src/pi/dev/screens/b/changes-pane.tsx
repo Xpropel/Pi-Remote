@@ -1,4 +1,4 @@
-import type { PiScreenMeta, PiScreenProps } from "@/pi/dev/registry"
+import type { PiScreenProps } from "@/pi/dev/registry"
 import { BDesktop, BPhonePushed } from "@/pi/dev/frames/BFrames"
 import { CHANGED_FILES, CHANGES_TOTAL, CONVO_DONE, NOW, TRAY_CHANGES } from "@/pi/dev/fixtures/gallery/b"
 import { PiChangesPane } from "@/components/pi/conversation/PiChangesPane"
@@ -8,27 +8,11 @@ import { PiComposerDock } from "@/components/pi/composer"
 import { C_MODEL_LABEL } from "@/pi/dev/fixtures/gallery/c"
 import { PiRoot } from "@/components/pi/shared"
 
-export const piScreen: PiScreenMeta = {
-  id: "changes-pane",
-  area: "b",
-  title: "Changes pane",
-  themes: ["light", "dark"],
-  states: [
-    "No changes ('No files edited in this session yet')",
-    "Loading",
-    "Multiple edits to same file (listed chronologically with 'Edit #2')",
-    "New file from write expanded (all green + New)",
-    "Failed edit (trailing red 'Not applied')",
-  ],
-  notes:
-    "G7 (new) D14 B05. Session changes for r-s1 (aggregated from edit / write records, not git status): 3 files +32 -9, first file expanded as single-column unified diff + 'N unchanged lines' fold bar (count computed from hunk header). Single line-number column (kit UnifiedDiff and Cursor #15 both use one column: new line for add/context, old line for remove); dual line numbers requested on kit. No checkboxes, revert, or Commit & Push (§8). Phone diff soft-wraps (inferred).",
-}
-
-export default function Screen({ viewport, theme }: PiScreenProps) {
+export default function Screen({ viewport, theme, keyboard }: PiScreenProps) {
   const phone = viewport === "phone"
   const pane = <PiChangesPane files={CHANGED_FILES} total={CHANGES_TOTAL} variant={phone ? "phone" : "desktop"} />
   return (
-    <PiRoot viewport={viewport} theme={theme} keyboard={piScreen.keyboard}>
+    <PiRoot viewport={viewport} theme={theme} keyboard={keyboard}>
       {phone ? (
         <BPhonePushed title={<PiPaneTitle active="changes" />}>{pane}</BPhonePushed>
       ) : (

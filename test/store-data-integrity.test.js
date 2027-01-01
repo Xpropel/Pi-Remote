@@ -36,7 +36,7 @@ const parseLines = (file) => readLines(file).map((line) => JSON.parse(line));
 
 /* ---------------- High-1: minimum overlap for truncated snapshot fallback alignment ---------------- */
 
-test("High-1 truncated snapshot fallback alignment: 1-item overlap or missing timestamp anchor always resets", () => {
+test("High-1 truncated snapshot fallback alignment: 1-item overlap or missing timestamp anchor preserves the original", () => {
   // Single-item overlap: last in-memory item matches first snapshot item (custom hash ignores timestamp);
   // old code treated it as aligned and appended the rest of the snapshot onto the old branch.
   const s = new RoomStore(tmpDir(), { persist: false });
@@ -44,16 +44,18 @@ test("High-1 truncated snapshot fallback alignment: 1-item overlap or missing ti
   const sameContent = custom("ls", 99);
   assert.equal(hashOf(sameContent), hashOf(custom("ls", 3)), "custom hash must ignore timestamp (precondition)");
   const one = s.seedOrMerge("r1", [sameContent], { truncated: true });
-  assert.equal(one.reset, true, "single-item overlap must reset instead of merging divergent branch");
-  assert.equal(one.seeded, 1);
-  assert.deepEqual(texts(s.snapshot("r1", LIMITS)), ["custom:Ran `ls`"], "old branch must be replaced completely");
+  assert.equal(one.reset, false, "a fragment cannot authorize a reset");
+  assert.equal(one.reason, "history_conflict");
+  assert.equal(one.seeded, 0);
+  assert.deepEqual(texts(s.snapshot("r1", LIMITS)), ["user:u", "assistant:a", "custom:Ran `ls`"]);
 
   // Two overlapping custom items with no timestamp anchor: still insufficient to prove alignment.
   const s2 = new RoomStore(tmpDir(), { persist: false });
   s2.seedOrMerge("r1", [custom("a", 1), custom("b", 2), custom("c", 3)]);
   const two = s2.seedOrMerge("r1", [custom("b", 4), custom("c", 5)], { truncated: true });
-  assert.equal(two.reset, true, "2-item overlap without timestamp anchor must reset");
-  assert.deepEqual(texts(s2.snapshot("r1", LIMITS)), ["custom:Ran `b`", "custom:Ran `c`"]);
+  assert.equal(two.reset, false);
+  assert.equal(two.reason, "history_conflict");
+  assert.deepEqual(texts(s2.snapshot("r1", LIMITS)), ["custom:Ran `a`", "custom:Ran `b`", "custom:Ran `c`"]);
 
   // Threshold met: 3 overlapping items including a timestamped assistant -> align suffix to prefix without reset.
   const s3 = new RoomStore(tmpDir(), { persist: false });
@@ -537,6 +539,50 @@ test("UTF-8: failed append trim reserves the pinned metadata line and all JSONL 
   assert.equal(room.dropped, 1);
 });
 
+test("a rejected prewarm releases waiters and leaves on-demand storage usable", async t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new RoomStore(dir, FAST);
+  t.after(() => store.close());
+  const attempt = t.mock.method(store, "_prewarmAll", async () => { throw new Error("volume unavailable"); });
+  await Promise.all([store.prewarmReady(), store.prewarmReady()]);
+  assert.equal(attempt.mock.callCount(), 1);
+  store.record("opened", end(user("hello")));
+  store.flushAll();
+  assert.equal(store.hasPendingWrites("opened"), false);
+  assertCleanJsonl(store._file("opened"), [1]);
+});
+
+test("storage outage: shutdown cannot confirm an unsynced replay when only fsync fails", async t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new RoomStore(dir, FAST);
+  store.record("pending", end(user("write before close")));
+  store.flushAll({ sync: false });
+  const room = store.rooms.get("pending");
+  assert.equal(room.buf.length, 0);
+  assert.equal(room._unsynced, true);
+  assert.equal(store.hasPendingWrites("pending"), true);
+  const before = fs.readFileSync(room.file);
+  const failure = t.mock.method(store, "_fsyncFile", () => false);
+  await assert.rejects(store.close(), { code: "STORE_UNFLUSHED" });
+  assert.equal(failure.mock.callCount(), 1);
+  assert.equal(store.retryingRooms, 1);
+  assert.equal(room.timer, null);
+  assert.equal(store.rooms.get("pending"), room);
+  assert.deepEqual(fs.readFileSync(room.file), before);
+});
+
+test("storage outage: retry budget accepts only positive safe integer byte limits", async t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const value of [undefined, null, 0, -1, 12.5, "16", Number.MAX_SAFE_INTEGER + 1, Infinity, NaN, 4096]) {
+    const store = new RoomStore(dir, { ...FAST, retryMaxBytes: value });
+    assert.equal(store._retryMaxBytes, value === 4096 ? 4096 : 128 * 1024 * 1024);
+    await store.close();
+  }
+});
+
 test("storage outage: an fsync retry runs without another message and never appends the batch twice", async t => {
   const dir = tmpDir();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -548,12 +594,14 @@ test("storage outage: an fsync retry runs without another message and never appe
   store.flushAll();
   const room = store.rooms.get("r1");
   const before = store.capInfo("r1");
+  assert.equal(store.retryingRooms, 1);
   room.lastActivity = 0;
   const evicted = store.evictIdle(10);
   for (let i = 0; i < 80 && syncs < 2; i++) await new Promise(resolve => setTimeout(resolve, 40));
   assert.equal(evicted, 0);
   assert.equal(before?.writePending, true);
   assert.equal(syncs, 2);
+  assert.equal(store.retryingRooms, 0);
   assert.equal(store.capInfo("r1"), null);
   assertCleanJsonl(room.file, [1]);
   await store.close();
@@ -587,7 +635,9 @@ test("storage outage: reads and new writes obey backoff, explicit flush and rese
   store._appendBatch = () => ({ ok: false, writtenLines: 0 });
   store.record("r1", end(user("discard on reset")));
   store.flushAll();
+  assert.equal(store.retryingRooms, 1);
   assert.equal(store.reset("r1"), true);
+  assert.equal(store.retryingRooms, 0);
   assert.equal(room.timer, null);
   assert.equal(store.capInfo("r1"), null);
   assert.equal(store._retryBytes, 0);
@@ -628,6 +678,115 @@ test("storage outage: bound failed batches across rooms, preserve generation and
   await reopened.close();
 });
 
+test("storage outage: a retry cannot advance the last good checkpoint over discarded records", async t => {
+  const dir = tmpDir();
+  const opts = { ...FAST, segmentMaxBytes: 0, retryMaxBytes: 4800, ckptMinBytes: 1, ckptIntervalBytes: 1 };
+  const store = new RoomStore(dir, opts);
+  const ids = Array.from({ length: 8 }, (_, i) => "r" + i);
+  const pointer = id => fs.readFileSync(path.join(dir, id + ".ckpt.json"));
+  const message = n => user("row-" + n + "x".repeat(96), n + 1);
+  t.after(async () => { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  for (const id of ids) store.seedOrMerge(id, [message(0)]);
+  const saved = new Map(ids.map(id => [id, pointer(id)]));
+  const failed = t.mock.method(store, "_appendBatch", () => ({ ok: false, writtenLines: 0 }));
+  for (const id of ids) store.record(id, end(message(1)));
+  store.flushAll();
+  for (let i = 2; i <= 30; i++) for (const id of ids) store.record(id, end(message(i)));
+  failed.mock.restore();
+  store.flushAll();
+  assert.equal(store.retryingRooms, 0);
+  assert.equal(store._retryBytes, 0);
+  const counts = new Map();
+  for (const id of ids) {
+    const room = store.rooms.get(id);
+    const count = assertCleanJsonl(room.file).filter(r => r.k === "msg").length;
+    assert.ok(room.dropped > 0 && count > 1);
+    assert.equal(count + room.dropped, 31);
+    assert.equal(store.snapshot(id).items.length, 31, "keep the live copy usable");
+    assert.deepEqual(pointer(id), saved.get(id));
+    assert.equal(store._writeCheckpoint(room), false);
+    counts.set(id, count);
+  }
+  // The next generation can checkpoint normally.
+  const reset = ids.pop();
+  assert.ok(store.reset(reset));
+  store.seedOrMerge(reset, [message(42)]);
+  assert.notDeepEqual(pointer(reset), saved.get(reset));
+  await store.close();
+
+  const reopened = new RoomStore(dir, opts);
+  try {
+    assert.deepEqual(reopened.recent(reset).messages, [message(42)]);
+    for (const id of ids) {
+      const info = reopened.info(id);
+      assert.ok(info.historyIncomplete && info.indexFailed);
+      assert.equal(info.msgCount, counts.get(id));
+      const snap = reopened.snapshot(id, { since: { rev: info.rev, seq: 1 } });
+      assert.ok(snap.truncated && !snap.delta && snap.historyIncomplete);
+      const base = { rev: info.rev, count: info.msgCount, hash: info.lastHash };
+      assert.deepEqual(reopened.appendMessages(id, base, [message(31)]), { ok: false, reason: "history_incomplete" });
+      assert.deepEqual(pointer(id), saved.get(id));
+    }
+  } finally { await reopened.close(); }
+});
+
+test("storage outage: rotation after a lost batch keeps segment offsets without hiding a gap", async t => {
+  const dir = tmpDir();
+  const opts = { ...FAST, cacheSize: 2, segmentMaxBytes: 700, retryMaxBytes: 550 };
+  const store = new RoomStore(dir, opts);
+  t.after(async () => { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const put = n => store.record("notes", end(asst("y".repeat(120), n + 1)));
+  for (let i = 0; i < 6; i++) { put(i); store.flushAll(); }
+  const room = store.rooms.get("notes");
+  const prefix = room.segs.length;
+  assert.ok(prefix > 0);
+  const failed = t.mock.method(store, "_appendBatch", () => ({ ok: false, writtenLines: 0 }));
+  put(6);
+  store.flushAll();
+  for (let i = 7; i < 16; i++) put(i);
+  failed.mock.restore();
+  const rebuild = t.mock.method(store, "_rebuildSegState");
+  store.flushAll();
+  for (let i = 16; i < 24; i++) { put(i); store.flushAll(); }
+  assert.ok(room.dropped > 0 && room.segs.length > prefix + 1);
+  assert.equal(rebuild.mock.callCount(), 0, "a full rescan cannot restore the discarded records");
+  const { segments } = JSON.parse(fs.readFileSync(path.join(dir, "notes.index.json")));
+  assert.equal(segments.length, room.segs.length);
+  assert.ok(segments[prefix - 1].state, "the previous valid prefix is still usable");
+  assert.ok(segments.slice(prefix).every(e => e.bytes && e.events && e.state === null));
+  const expected = room.msgCount - room.dropped;
+  await store.close();
+  const reopened = new RoomStore(dir, { ...opts, syncScanMaxBytes: 0 });
+  try {
+    assert.ok(reopened.info("notes").indexing);
+    await reopened.whenIndexed("notes");
+    const result = reopened.info("notes");
+    assert.ok(result.historyIncomplete && result.indexFailed);
+    assert.equal(result.msgCount, expected);
+    assert.equal(reopened.snapshot("notes").items.length, expected);
+  } finally { await reopened.close(); }
+});
+
+test("aggregate cache: complete retries without segmentation become evictable after fsync", async t => {
+  const dir = tmpDir();
+  const store = new RoomStore(dir, { ...FAST, segmentMaxBytes: 0, cacheTotalMaxBytes: 16 });
+  t.after(async () => { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const ids = Array.from({ length: 12 }, (_, i) => "job" + i);
+  const failed = t.mock.method(store, "_appendBatch", () => ({ ok: false, writtenLines: 0 }));
+  for (const id of ids) store.record(id, end(user(id)));
+  store.flushAll();
+  await store.settleCache();
+  assert.equal(store.retryingRooms, ids.length);
+  assert.equal(store.rooms.size, ids.length);
+  failed.mock.restore();
+  store.flushAll();
+  await store.settleCache();
+  assert.equal(store.retryingRooms, 0);
+  assert.equal(store.cacheStats().evicted, ids.length);
+  assert.equal(store.cacheStats().residentBytes, 0);
+  for (const id of ids) assert.deepEqual(store.recent(id).messages, [user(id)]);
+});
+
 test("storage outage: large individual messages force a byte-bounded batch before the record threshold", async t => {
   const dir = tmpDir();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -664,7 +823,7 @@ test("aggregate cache: compress the only copy without changing anchors, Unicode 
   assert.equal(store.cacheStats().evicted, 0);
   assert.equal(store.cachePressure(), false);
   assert.equal(store.info("r").lastHash, lastHash);
-  assert.equal(store.appendMessages("r", { count: 2, hash: lastHash }, [user("follow up", 3)]).merged, 1);
+  assert.equal(store.appendMessages("r", { rev: store.info("r").rev, count: 2, hash: lastHash }, [user("follow up", 3)]).merged, 1);
   assert.deepEqual(texts(store.snapshot("r", { since: { rev, seq } })), ["user:follow up"]);
   assert.deepEqual(store.recent("r").messages, [...messages, user("follow up", 3)]);
   assert.equal(fs.readdirSync(dir).length, 0);
@@ -758,4 +917,34 @@ test("aggregate cache: unsupported directory fsync (Windows EPERM/ENOTSUP) still
   assert.equal(store.rooms.size, 0, "must evict once file is synced even when dir fsync is unsupported");
   assert.equal(store.cacheStats().evicted, 1);
   assertCleanJsonl(store._file("win-job"), [1]);
+});
+
+test("a missing range in a truncated sync keeps the full JSONL and its revision across restart", async t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { force: true, recursive: true }));
+  const db = new RoomStore(dir, FAST);
+  const records = Array.from({ length: 16 }, (_, i) => user("original " + i, i + 1));
+  db.seedOrMerge("important", records);
+  db.flushAll();
+  const before = db.info("important");
+  const file = path.join(dir, "important.jsonl");
+  const bytes = fs.readFileSync(file);
+  for (const missing of [[], [user("later", 62)], [custom("ls", 40), user("later", 62)]]) {
+    const result = db.seedOrMerge("important", missing, { truncated: true, keepLive: true });
+    assert.equal(result.reason, "history_conflict");
+    assert.equal(result.reset, false);
+    assert.equal(result.merged, 0);
+    db.flushAll();
+    assert.deepEqual(db.info("important"), before);
+    assert.deepEqual(fs.readFileSync(file), bytes);
+  }
+  await db.close();
+  const reopened = new RoomStore(dir, FAST);
+  t.after(() => reopened.close());
+  assert.equal(reopened.info("important").rev, before.rev);
+  assert.deepEqual(reopened.snapshot("important", LIMITS).items.map(item => JSON.parse(item)), records);
+  const merged = reopened.seedOrMerge("important", [...records.slice(-4), user("next", 17)], { truncated: true });
+  assert.equal(merged.merged, 1);
+  assert.equal(reopened.info("important").rev, before.rev);
+  assert.equal(reopened.info("important").msgCount, 17);
 });

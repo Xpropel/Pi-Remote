@@ -70,6 +70,9 @@ export type MobileRoute =
   | { screen: "index"; deviceId?: string }
   | { screen: "conversation"; sessionId: string; deviceId?: string }
 
+/** Cancelled when a phone-local menu or pending link handles native Back. */
+export const MOBILE_BACK_EVENT = "pi:phone-back"
+
 function clean(value: string | null): string {
   return (value || "").trim()
 }

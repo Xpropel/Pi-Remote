@@ -3,7 +3,7 @@
  *
  * Covers three areas:
  *   1. 26-week calendar (heatmap) and day-key arithmetic;
- *   2. Permissive parsing of `get_settings` / `get_provider_auth` / `get_mcp_servers` / `get_commands` responses
+ *   2. Permissive parsing of `profile.read` / `get_commands` responses
  *      (missing host fields yield empty arrays / null so pages fall back to defaults without faking saved values);
  *   3. Minor display formatting (cache size, connection status).
  *
@@ -15,67 +15,11 @@
 /* ------------------------------------------------------------------ */
 
 import { t } from "../../../i18n/index.ts"
-const DAY_KEY_RE = /^(\d{4})-(\d{2})-(\d{2})$/
-
-/** Valid calendar day key (YYYY-MM-DD, real calendar date; rejects rollover like Feb 31). */
-export function isDayKey(value: unknown): value is string {
-  if (typeof value !== "string") return false
-  const match = DAY_KEY_RE.exec(value)
-  if (!match) return false
-  const year = Number(match[1])
-  const month = Number(match[2])
-  const day = Number(match[3])
-  if (month < 1 || month > 12 || day < 1) return false
-  const date = new Date(Date.UTC(year, month - 1, day))
-  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
-}
-
-function pad2(value: number): string {
-  return String(value).padStart(2, "0")
-}
-
-function dayKeyFromUtc(date: Date): string {
-  return `${date.getUTCFullYear()}-${pad2(date.getUTCMonth() + 1)}-${pad2(date.getUTCDate())}`
-}
-
-/** Day key +/- n days (UTC math to avoid DST issues). */
-export function addDayKeys(dayKey: string, delta: number): string {
-  if (!isDayKey(dayKey)) return dayKey
-  const [year, month, day] = dayKey.split("-").map(Number)
-  const next = new Date(Date.UTC(year, month - 1, day) + Math.trunc(delta) * 86_400_000)
-  return dayKeyFromUtc(next)
-}
-
-/** Day of week: 0=Sun ... 6=Sat; returns NaN for invalid day keys. */
-export function weekdayOf(dayKey: string): number {
-  if (!isDayKey(dayKey)) return Number.NaN
-  const [year, month, day] = dayKey.split("-").map(Number)
-  return new Date(Date.UTC(year, month - 1, day)).getUTCDay()
-}
-
-/**
- * Recent N-week heatmap window: starts on the Sunday (weeks-1) weeks before anchor's week,
- * returning a weeks x 7 matrix (columns = weeks, rows = Sun->Sat, including future dates after today).
- * Phone passes 26; desktop usage page computes its own 52-week window.
- */
-export function heatmapWeekDates(anchorDayKey: string, weeks = 26): string[][] {
-  const anchor = isDayKey(anchorDayKey) ? anchorDayKey : dayKeyFromUtc(new Date())
-  const count = Math.max(1, Math.trunc(weeks))
-  const weekday = weekdayOf(anchor)
-  const currentSunday = addDayKeys(anchor, -weekday)
-  const firstSunday = addDayKeys(currentSunday, -(count - 1) * 7)
-  const columns: string[][] = []
-  for (let week = 0; week < count; week += 1) {
-    const weekStart = addDayKeys(firstSunday, week * 7)
-    const days: string[] = []
-    for (let day = 0; day < 7; day += 1) days.push(addDayKeys(weekStart, day))
-    columns.push(days)
-  }
-  return columns
-}
+export { addDaysToDayKey as addDayKeys, isValidDayKey as isDayKey, weekdayOfDayKey as weekdayOf } from "../../usage/format.ts"
+export { heatmapWeekDates } from "../../usage/calendar.ts"
 
 /* ------------------------------------------------------------------ */
-/* Permissive get_settings / get_state parsing                          */
+/* Permissive profile.read / get_state parsing                          */
 /* ------------------------------------------------------------------ */
 
 type Loose = Record<string, unknown>
@@ -84,7 +28,7 @@ function recordOf(value: unknown): Loose | null {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Loose) : null
 }
 
-/** Settings object from `get_settings` (`{settings}` or the object directly). */
+/** Settings object from `profile.read` (`{settings}` or the object directly). */
 export function hostSettingsOf(data: unknown): Loose {
   const record = recordOf(data)
   if (!record) return {}
@@ -211,7 +155,7 @@ export function modelGroupsOf(choices: readonly MobileModelChoice[], providers: 
   return groups
 }
 
-/** Default model key (`provider/model`) in `get_settings`; null if either part is missing. */
+/** Default model key (`provider/model`) in `profile.read`; null if either part is missing. */
 export function defaultModelKeyOf(settings: unknown): string | null {
   const provider = settingText(settings, ["defaultProvider"], "")
   const model = settingText(settings, ["defaultModel"], "")
@@ -288,42 +232,11 @@ export function authSourceLabelOf(source: string): string {
   return AUTH_SOURCE_LABELS[source] ?? source
 }
 
-export interface MobileMcpRow {
-  name: string
-  connected: boolean
-  enabled: boolean
-  transport: string | null
-  exposure: string | null
-  toolCount: number
-}
-
 /** Available model count from `get_available_models` (prefers `available`; falls back to `models`). */
 export function availableModelCountOf(data: unknown): number {
   const record = recordOf(data)
   if (Array.isArray(record?.available)) return record.available.length
   return Array.isArray(record?.models) ? record.models.length : 0
-}
-
-/** `get_mcp_servers` -> MCP rows (read-only; does not edit config). */
-export function mcpServersOf(data: unknown): MobileMcpRow[] {
-  const record = recordOf(data)
-  const list = Array.isArray(record?.servers) ? record.servers : []
-  return list.flatMap((item) => {
-    const row = recordOf(item)
-    if (!row) return []
-    const name = typeof row.name === "string" ? row.name.trim() : typeof row.id === "string" ? row.id.trim() : ""
-    if (!name) return []
-    return [
-      {
-        name,
-        connected: row.connected === true,
-        enabled: row.enabled !== false,
-        transport: typeof row.transport === "string" && row.transport.trim() ? row.transport.trim() : null,
-        exposure: typeof row.exposure === "string" && row.exposure.trim() ? row.exposure.trim() : null,
-        toolCount: numberAt(row, ["toolCount", "tools"]),
-      },
-    ]
-  })
 }
 
 export interface MobileCommandRow {

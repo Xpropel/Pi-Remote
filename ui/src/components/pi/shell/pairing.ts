@@ -3,7 +3,9 @@
  * Matches formatPairCode / pairCommands / attachCommand / COPY.pairHint in ui/src/relay/devices.ts.
  */
 /** Same as relay/devices.ts formatPairCode */
-import { t } from "../../../i18n/index.ts"
+import { t, tpl } from "../../../i18n/index.ts"
+import type { PiDevice } from "../shared/types.ts"
+import { piDeviceStatusText } from "../shared/format.ts"
 export function aFormatPairCode(code: string): string {
   const raw = code.replace(/[^0-9A-Za-z]/g, "").toUpperCase()
   return raw.length === 8 ? `${raw.slice(0, 4)}-${raw.slice(4)}` : raw
@@ -24,4 +26,23 @@ export function aAttachCommand(platform?: string | null): string {
 }
 
 /** relay/devices.ts COPY.pairHint */
-export const A_PAIR_HINT = t("Pairing codes are valid for 10 minutes and can only be used once. After pairing, restart pi as prompted.")
+export const A_PAIR_HINT = t("Use this code once. Closing the dialog hides the code. Cancel it to prevent pairing before it expires.")
+
+/** Muted second line for registered devices (matches relay/devices.ts deviceAuthState) */
+export function aDeviceRosterText(device: PiDevice, now: number): string {
+  return aDeviceRosterParts(device, now).join(" · ")
+}
+
+/** Same content split into segments so mobile wraps at segment boundaries (never mid-label) */
+export function aDeviceRosterParts(device: PiDevice, now: number): string[] {
+  const parts = [piDeviceStatusText(device, now)]
+  if (device.online) {
+    if (device.auth === "token") parts.push(t("Device token"))
+    else if (device.auth === "key") parts.push(t("Paired"))
+    else if (device.auth === "shared") parts.push(t("Shared token connection"))
+  } else {
+    parts.push(device.paired ? t("Paired") : t("Not paired"))
+  }
+  parts.push(tpl`${device.projects.length} allowed directories`)
+  return parts
+}

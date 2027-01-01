@@ -1,5 +1,5 @@
 import {
-  EMPTY_OUTBOX, OUTBOX_ROOM_MAX, OUTBOX_STORAGE_KEY, outboxOf, parseOutbox, serializeOutbox,
+  EMPTY_OUTBOX, OUTBOX_ROOM_MAX, OUTBOX_STORAGE_KEY, outboxOf, parseOutboxData, serializeOutbox,
   type OutboxAction, type OutboxEntry, type OutboxState, type StorageLike,
 } from "../pi/model/outbox.ts"
 import { t } from "../i18n/index.ts"
@@ -18,7 +18,7 @@ export function completeOutbox(raw: string): OutboxState | null {
   try {
     const source = JSON.parse(raw)
     if (source?.v !== 1 || !source.rooms || typeof source.rooms !== "object" || Array.isArray(source.rooms)) return null
-    const next = parseOutbox(raw)
+    const next = parseOutboxData(source)
     for (const [room, rows] of Object.entries(source.rooms)) {
       if (!Array.isArray(rows) || outboxOf(next, room).length !== rows.length) return null
     }
@@ -67,15 +67,39 @@ export function legacyRemainder(raw: string, left: OutboxState): string | null {
   const source = JSON.parse(raw)
   let changed = false
   for (const room of Object.keys(source.rooms)) {
-    const keep = new Set(outboxOf(left, room).map(row => row.cid))
-    const rows = source.rooms[room] as { cid: string }[]
+    // A recovered row may lack a wire id. Its original dedupe key is still unique.
+    const keep = new Set(outboxOf(left, room).map(row => row.dedupeKey))
+    const rows = source.rooms[room] as { dedupeKey: string }[]
     if (keep.size === rows.length) continue
     changed = true
-    if (keep.size) source.rooms[room] = rows.filter(item => keep.has(item.cid))
+    if (keep.size) source.rooms[room] = rows.filter(item => keep.has(item.dedupeKey))
     else delete source.rooms[room]
   }
   if (!changed) return raw
   return Object.keys(source.rooms).length ? JSON.stringify(source) : null
+}
+
+// Share one open connection within this tab, never rows or transactions.
+// A late open after pagehide or a login change must not repopulate it.
+export function outboxConnection() {
+  let database: IDBDatabase | undefined
+  let generation = 0
+  function close() {
+    generation++
+    const previous = database
+    database = undefined
+    previous?.close()
+  }
+  return {
+    close,
+    get database() { return database },
+    get generation() { return generation },
+    keep(db: IDBDatabase, started: number) {
+      if (generation !== started || database) return
+      database = db
+      db.onversionchange = db.onclose = () => { if (database === db) close() }
+    },
+  }
 }
 
 /** The login id is a random public identifier. No credential is used as
@@ -83,11 +107,12 @@ export function legacyRemainder(raw: string, left: OutboxState): string | null {
  * publishes changes only on completion, never from a request's onsuccess.
  * Network waits, React updates and retry timers live outside the transaction. */
 export function transactOutbox(
-  login: string, relay: string, current: () => boolean, mutate: Mutation | "discard",
-  legacy?: StorageLike | null,
+  login: string, relay: string, current: () => boolean, mutate: Mutation | "discard" | "read",
+  legacy?: StorageLike | null, connection?: ReturnType<typeof outboxConnection>,
 ): Promise<Transaction | null> {
-  if (!login || !relay) return Promise.resolve(null)
+  if (!login || !relay || (legacy && mutate === "read")) return Promise.resolve(null)
   return new Promise(resolve => {
+    const started = connection?.generation
     let done = false
     let db: IDBDatabase | undefined
     let tx: IDBTransaction | undefined
@@ -97,7 +122,7 @@ export function transactOutbox(
       if (done) return
       done = true
       clearTimeout(deadline)
-      db?.close()
+      if (db && db !== connection?.database) db.close()
       resolve(result)
     }
     const fail = () => {
@@ -110,21 +135,14 @@ export function transactOutbox(
       try { tx.abort() } catch { /* oncomplete or onabort will settle */ }
     }, WAIT_MS)
     try {
-      const request = indexedDB.open(DATABASE, 2)
-      request.onerror = request.onblocked = fail
-      request.onupgradeneeded = () => {
-        if (done) { request.transaction?.abort(); return }
-        const database = request.result
-        if (!database.objectStoreNames.contains("queue")) database.createObjectStore("queue")
-        if (!database.objectStoreNames.contains("meta")) database.createObjectStore("meta")
-      }
-      request.onsuccess = () => {
-        db = request.result
+      const begin = (opened: IDBDatabase) => {
+        db = opened
         if (done) { db.close(); return }
-        db.onversionchange = () => db?.close()
         try {
           if (!current()) return finish(null)
-          tx = db.transaction(legacy ? ["queue", "meta"] : ["queue"], "readwrite")
+          if (started !== undefined) connection?.keep(db, started)
+          if (db !== connection?.database) db.onversionchange = () => opened.close()
+          tx = db.transaction(legacy ? ["queue", "meta"] : ["queue"], mutate === "read" ? "readonly" : "readwrite")
           tx.onabort = tx.onerror = () => finish(null)
           tx.oncomplete = () => {
             if (output && imported && legacy) {
@@ -157,6 +175,10 @@ export function transactOutbox(
               if (saved && (saved.v !== 2 || saved.relay !== relay || typeof saved.rows !== "string")) return fail()
               const before = saved ? completeOutbox(saved.rows) : EMPTY_OUTBOX
               if (!before) return fail()
+              if (mutate === "read") {
+                output = { state: before, changed: false, legacyIssue: false }
+                return
+              }
               let base = before
               let legacyIssue = false
               if (legacy && meta && seen) {
@@ -185,8 +207,21 @@ export function transactOutbox(
           // Requests within a transaction complete in submission order.
           if (seen) seen.onsuccess = apply
           else read.onsuccess = apply
-        } catch { fail() }
+        } catch {
+          if (opened === connection?.database) connection.close()
+          fail()
+        }
       }
+      if (connection?.database) return begin(connection.database)
+      const request = indexedDB.open(DATABASE, 2)
+      request.onerror = request.onblocked = fail
+      request.onupgradeneeded = () => {
+        if (done) { request.transaction?.abort(); return }
+        const database = request.result
+        if (!database.objectStoreNames.contains("queue")) database.createObjectStore("queue")
+        if (!database.objectStoreNames.contains("meta")) database.createObjectStore("meta")
+      }
+      request.onsuccess = () => begin(request.result)
     } catch { fail() }
   })
 }
@@ -196,11 +231,11 @@ export function transactOutbox(
  * here. The owner check in the reducer protects a later browser claim. */
 export function pendingSettlements() {
   type Settlement = Extract<OutboxAction,
-    { type: "sent" | "handoff" | "fail" | "requeue" }>
+    { type: "handoff" | "fail" | "requeue" }>
   const pending = new Map<string, Settlement>()
   return {
     note(action: OutboxAction | null) {
-      if (action && (action.type === "sent" || action.type === "handoff" || action.type === "fail" || action.type === "requeue") &&
+      if (action && (action.type === "handoff" || action.type === "fail" || action.type === "requeue") &&
           action.owner) pending.set(action.cid, action)
     },
     snapshot: () => [...pending.values()],
@@ -209,4 +244,26 @@ export function pendingSettlements() {
     },
     clear: () => pending.clear(),
   }
+}
+
+// Peer changes are invalidations, never commands. An overlapping signal
+// may describe a write after this read began, so always check once more.
+export function queueRefresh(read: () => Promise<unknown>) {
+  let active = true
+  let reading = false
+  let again = false
+  async function refresh() {
+    if (!active) return
+    if (reading) { again = true; return }
+    reading = true
+    try {
+      do {
+        again = false
+        await read()
+      } while (active && again)
+    } finally {
+      reading = false
+    }
+  }
+  return { refresh, close() { active = false } }
 }

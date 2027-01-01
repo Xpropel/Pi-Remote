@@ -1,14 +1,23 @@
+import { clearMessageDelivery } from "./message-delivery";
+import { discardMigration } from "./room-migration";
+import { clearBranchProof } from "./branch-history";
+import { discardRoomReplies, waitForRoomActivation } from "./room-commands";
+import { finishHistory, queueHistoryFrame } from "./room-history";
+import { historyMessage } from "./message-view";
+import { resetLiveUsage } from "./live-usage";
+import { bridgeStopKeyWatch } from "./bridge-crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
 import { AUTH_RESULT_TIMEOUT_MS, BODY_EVENT_TYPES, BRIDGE_KEY, DELTA_COALESCE_MS, DROPPABLE_FORWARD, FRAME_MAX_BYTES, IDLE_PROBE_MS, LIVENESS_TICK_MS, PROBE_DEAD_MS, RECONNECT_MAX, RECONNECT_MIN, STREAM_DELTA_MAX_CHARS, TOOL_UPDATE_COALESCE_MS, WAKE_GAP_MS, authFrame, hasDeviceTokenOf, relayUrlOf, tokenOf } from "./constants";
-import { currentPiVersion, piProcessIdentity, attachGateHint, attachStatePath, attachWindowOpen, insecureRelayWarning, log, readAttachWindow, readWindowControl } from "./diag";
+import { currentPiVersion, piProcessIdentity, attachGateHint, attachStatePath, insecureRelayWarning, log, readAttachWindow, readWindowControl } from "./diag";
 import { AUTO_ATTACH_COOLDOWN_MS, maybeSpawnAutoAttach, refreshDeviceIdFromEnvFile } from "./auto-online";
 import { tapSink } from "./dialog-approval";
-import { addressProjectedFrame, entryAddressableBlocks, isTodoToolName, mergeableDelta, oversizeFallback, projectedHasOmittedImage, rawHasAddressableImage, taskListFromBranch, taskListFromDetails, taskListFromPlanEntry } from "./event-projection";
+import { addressProjectedFrame, entryAddressableBlocks, isTodoToolName, mergeableDelta, oversizeFallback, rawHasAddressableImage, taskListFromBranch, taskListFromDetails, taskListFromPlanEntry } from "./event-projection";
 import type { TaskItem, TaskSource } from "./event-projection";
 import { CLIENT_NONCE_BYTES, loadDeviceKey } from "./crypto";
 import { rememberMessageReceipt } from "./bridge-queue";
+import { canShareSession } from "./session-files";
 import { bridgeCancelIdleKill, bridgeScheduleIdleKill, isIdleKillManaged } from "./bridge-sync";
 
 function readBridgeMarker(file: string) {
@@ -180,10 +189,11 @@ export function bridgeStart(bridge: any) {
   g[BRIDGE_KEY] = bridge;
   tapSink.bridge = bridge;
   // Encryption phase 1: load the device key at startup. In key mode a device may have no tokens (pairing no longer issues them),
-  // so the connection gate counts a valid device key as credentials; if missing/corrupt, loadDeviceKey returns a warning and falls back to token — log it explicitly, never silently.
+  // so the connection gate counts a validated registered identity as credentials.
   const keyLoad = loadDeviceKey(process.env);
   bridge.deviceKey = keyLoad.key || null;
   if (keyLoad.warning) log(keyLoad.warning);
+  if (keyLoad.status === "blocked") { bridge.authFailed = true; return; }
   if (bridge.deviceKey) {
     log("Device key loaded; key mode ready (deviceId " + bridge.deviceKey.deviceId + ", keyFp " + bridge.deviceKey.keyFp + ")");
     // D-5: a malformed content key in the file is announced once,
@@ -201,7 +211,7 @@ export function bridgeStart(bridge: any) {
   bridge.armLiveness();
   if (isIdleKillManaged(bridge)) {
     if (bridge.idlePollTimer) clearInterval(bridge.idlePollTimer);
-    // Periodically reconcile settings.json so device-level settings_set updates apply to idle background sessions without restart.
+    // Periodically reconcile settings.json so device profile updates apply to idle background sessions without restart.
     bridge.idlePollTimer = setInterval(() => {
       if (bridge.lastReplyAt > 0) bridgeScheduleIdleKill(bridge);
     }, 30_000);
@@ -219,6 +229,7 @@ export function bridgeStop(bridge: any) {
     bridge.abandonDeliveries("Local session closed; message was not injected");
     bridge.resetRemoteQueueForSession("Local session closed; pending message was not injected", "session_switched");
     bridge.closeActiveShell("shutdown");
+    if (bridge.sessionChange) bridge.sessionChanged(true);
     if (bridge.roomId) bridge.send({ type: "room_closed", room: bridge.roomId }, { essential: true });
   } catch {}
   bridge.closing = true;
@@ -234,24 +245,32 @@ export function bridgeStop(bridge: any) {
 }
 
 export function bridgeClearTimers(bridge: any) {
+  clearMessageDelivery(bridge);
+  discardMigration(bridge);
+  clearBranchProof(bridge);
+  discardRoomReplies(bridge);
+  finishHistory(bridge);
+  resetLiveUsage(bridge);
+  bridge.liveProgress = null;
+  bridgeStopKeyWatch(bridge);
   if (bridge.reconnectTimer) { clearTimeout(bridge.reconnectTimer); bridge.reconnectTimer = null; }
   bridge.clearAuthDeadline();
   if (bridge.syncTimer) { clearTimeout(bridge.syncTimer); bridge.syncTimer = null; }
   if (bridge.probeTimer) { clearTimeout(bridge.probeTimer); bridge.probeTimer = null; }
   if (bridge.coalesceTimer) { clearTimeout(bridge.coalesceTimer); bridge.coalesceTimer = null; }
-  if (bridge.manifestTimer) { clearTimeout(bridge.manifestTimer); bridge.manifestTimer = null; }
+  if (bridge.sessionChange) { clearTimeout(bridge.sessionChange.timer); bridge.sessionChange = null; }
   if (bridge.livenessTimer) { clearInterval(bridge.livenessTimer); bridge.livenessTimer = null; }
   if (bridge.pidStopTimer) { clearInterval(bridge.pidStopTimer); bridge.pidStopTimer = null; }
   if (bridge.idlePollTimer) { clearInterval(bridge.idlePollTimer); bridge.idlePollTimer = null; }
   bridgeCancelIdleKill(bridge);
-  bridge.pendingManifest = null;
   bridge.releaseAttachWatch();
   for (const p of bridge.pendingDeliveries) clearTimeout(p.timer);
   bridge.pendingDeliveries = [];
 }
 
 export function bridgeGateOpen(bridge: any) {
-  return attachWindowOpen(attachStatePath(), process.env, Date.now());
+  const verdict = readAttachWindow(attachStatePath(), process.env, Date.now());
+  return canShareSession(bridge, verdict) && verdict.ok;
 }
 
 /** If the window is open and disconnected -> connect immediately (reset backoff). If closed or expired -> disconnect and stop reconnecting. */
@@ -269,6 +288,7 @@ export function bridgeEvaluateGate(bridge: any, reason: string) {
     refreshDeviceIdFromEnvFile(process.env, bridge.autoProfile.envFile);
   }
   const open = bridge.gateOpen();
+  if (bridge.shareBlocked) return;
   // Evaluate window reason separately: tests may stub gateOpen(); logs only explain the real close reason
   const verdict = readAttachWindow(attachStatePath(), process.env, Date.now());
   if (!open) {
@@ -349,8 +369,7 @@ export function bridgeDetachSocket(bridge: any, ws: any) {
 export function bridgeSuspendConnection(bridge: any) {
   bridge.clearExactExpiry();
   bridge.clearAuthDeadline();
-  if (bridge.manifestTimer) { clearTimeout(bridge.manifestTimer); bridge.manifestTimer = null; }
-  bridge.pendingManifest = null;
+  if (bridge.sessionChange) { clearTimeout(bridge.sessionChange.timer); bridge.sessionChange = null; }
   if (bridge.reconnectTimer) { clearTimeout(bridge.reconnectTimer); bridge.reconnectTimer = null; }
   const ws = bridge.ws;
   // Suspending skips the socket's close callback. Reset the same state
@@ -364,7 +383,7 @@ export function bridgeSuspendConnection(bridge: any) {
 }
 
 export function bridgeArmAttachWatch(bridge: any) {
-  if (String(process.env.PI_REMOTE_ALWAYS_ONLINE || "") === "1") return;
+  if (process.env.PI_REMOTE_ALWAYS_ONLINE === "1" && !process.env.PI_REMOTE_DEVICE_ID) return;
   if (bridge.attachWatcher || bridge.watchRetry || bridge.expiryTimer) return;
   const file = attachStatePath();
   const dir = path.dirname(file);
@@ -418,6 +437,20 @@ export function bridgeConnect(bridge: any) {
   // tokens are only read when pi starts, so reconnecting without restarting pi would only fail again.
   if (bridge.closing || bridge.authFailed || !bridge.gateOpen()) return;
   try {
+    // A closed attach window stops the identity watcher. Never sign a
+    // new challenge using a credential replaced while Pi was offline.
+    const prior = bridge.deviceKey;
+    if (prior?.filePath) {
+      const latest = loadDeviceKey({ PI_REMOTE_DEVICE_KEY_FILE: prior.filePath, PI_REMOTE_DEVICE_ID: prior.deviceId });
+      const requested = process.env.PI_REMOTE_DEVICE_ID?.trim();
+      if (latest.status !== "ok" || (requested && requested !== prior.deviceId) ||
+          latest.key.signPubB64 !== prior.signPubB64 || latest.key.boxPubB64 !== prior.boxPubB64) {
+        bridge.authFailed = true;
+        log("Device identity changed or unavailable. Check the active Pi profile before reconnecting.");
+        return;
+      }
+      bridge.deviceKey = latest.key;
+    }
     const relayUrl = relayUrlOf(process.env);
     const state = readAttachWindow(attachStatePath(), process.env, Date.now()).state;
     let expected: Buffer | null = null;
@@ -448,21 +481,22 @@ export function bridgeConnect(bridge: any) {
       bridge.confirmedRoom = null;
       log("Connected to relay:", relayUrl);
       // Key mode: generate a fresh clientNonce per connection and send it in the auth frame (section 3.3), signing the challenge against it;
-      // without a key, keyAuth is null and the auth frame is byte-identical to legacy.
+      // the resulting auth frame carries one credential.
       bridge.pendingClientNonce = null;
       let keyAuth: any = null;
       if (bridge.deviceKey) {
         bridge.pendingClientNonce = crypto.randomBytes(CLIENT_NONCE_BYTES).toString("base64");
         keyAuth = { deviceId: bridge.deviceKey.deviceId, keyFp: bridge.deviceKey.keyFp, clientNonce: bridge.pendingClientNonce };
       }
-      bridge.send(authFrame(process.env, bridge.platform, keyAuth));
+      const hello = authFrame(process.env, bridge.platform, keyAuth);
+      bridge.authExpected = { auth: hello.keyFp ? "key" : hello.deviceToken ? "token" : "shared", deviceId: hello.deviceId };
+      bridge.send(hello);
       bridge.armAuthDeadline(ws);
       // Nothing but the auth frame may leave on this socket before
       // auth_result ok (the catch-up lives in onAuthSuccess): with key
       // auth, the challenge round trip completes a full RTT later, so
       // anything sent here reaches the relay while this connection is
       // still unauthenticated.
-      bridge.relayV3 = false;
       bridge.relayCaps = null;
       bridge.relayAuth = null;
     };
@@ -496,6 +530,8 @@ export function bridgeConnect(bridge: any) {
         authenticate();
         return;
       }
+      if (!bridge.authed && !["auth_result", "auth_challenge", "error"].includes(msg?.type)) return;
+      if (bridge.authed && (msg?.type === "auth_result" || msg?.type === "auth_challenge")) return;
       // Top-level safety net (same invariant as forward()): an exception in one frame drops only that frame and logs it,
       // never bubbling into ws dispatch and taking down the host event loop. Log only frame type/command, never payload.
       try {
@@ -554,6 +590,12 @@ export function bridgeClearAuthDeadline(bridge: any) {
 
 /** Current connection is gone (closed or dropped as half-open): clear per-connection state. */
 export function bridgeSocketGone(bridge: any) {
+  discardMigration(bridge);
+  clearBranchProof(bridge);
+  discardRoomReplies(bridge);
+  finishHistory(bridge);
+  resetLiveUsage(bridge);
+  if (bridge.sessionChange) { clearTimeout(bridge.sessionChange.timer); bridge.sessionChange = null; }
   bridge.connected = false;
   bridge.authed = false;
   bridge.ws = null;
@@ -562,22 +604,23 @@ export function bridgeSocketGone(bridge: any) {
   bridge.probeSentAt = 0;
   // Reset key-mode per-connection state: clientNonce is single-use and ACK request flag is per connection
   bridge.pendingClientNonce = null;
+  bridge.authExpected = null;
+  bridge.relayAuth = null;
   bridge.ackRequestSent = false;
-  // Gate A: a key_stale room may ask for the current content key once
-  // per connection; a fresh connection re-arms that request.
-  bridge.staleKeyRequestsSent.clear();
+  bridgeStopKeyWatch(bridge);
   bridge.authReplayDone = false;
-  // Grant-answer dedupe is scoped to the connection session too.
-  bridge.ackGrantsAnswered.clear();
   // The relay drops this end's ackFp report together with the connection,
   // so forget what was reported: the next connection must report again.
   bridge.ackReportedFp = null;
+  // Reopen each room wrap under a currently held account key after
+  // reconnect. Keeping a raw room key here would bypass lost custody.
+  bridge.roomKeyCache.clear();
+  bridge.prefetchedFiles?.clear();
   // Phase 3: a crypto_required rejection is per-connection (the next
   // connection re-negotiates caps/meta), and a pending migration
   // verification trailer must be re-offered after reconnect.
   bridge.encWriteRejected = false;
   bridge.encRejectLogged = false;
-  bridge.migrationTrailerSent = false;
   // Dialog takeover gate resets with the connection (relay re-sends on reconnect); release held dialogs back to local —
   // the answer channel is gone, so holding them would only stall the caller until timeout (fail-open invariant).
   bridge.dialogGateHasViewers = false;
@@ -615,7 +658,7 @@ export function bridgeCheckLiveness(bridge: any, now: number = Date.now()): stri
     return "dead";
   }
   // Probe only when idle and relay has confirmed ownership of this room: sync is ignored for unowned rooms, and tail appends during busy turns race live events.
-  if (!bridge.authed || !bridge.relayV3 || bridge.busy || !bridge.roomId || bridge.confirmedRoom !== bridge.roomId) return "ok";
+  if (!bridge.authed || bridge.busy || !bridge.roomId || bridge.confirmedRoom !== bridge.roomId) return "ok";
   if (now - bridge.lastInbound < IDLE_PROBE_MS) return "ok";
   bridge.flushPending();
   if (!bridge.send({ type: "sync", room: bridge.roomId }, { essential: true })) return "ok";
@@ -648,7 +691,7 @@ export function bridgeScheduleReconnect(bridge: any) {
 }
 
 export function bridgeSend(bridge: any, obj: any, opts?: { essential?: boolean }): boolean {
-  if (!bridge.ws || !bridge.connected) return false;
+  if (bridge.shareBlocked || !bridge.ws || !bridge.connected) return false;
   let payload: string;
   try {
     payload = JSON.stringify(obj);
@@ -666,10 +709,13 @@ export function bridgeSend(bridge: any, obj: any, opts?: { essential?: boolean }
     if (!smaller) return false;
     try {
       payload = JSON.stringify(smaller);
+      if (Buffer.byteLength(payload, "utf8") > FRAME_MAX_BYTES) return false;
     } catch {
       return false;
     }
   }
+  if (queueHistoryFrame(bridge, obj?.type, obj?.event?.type, payload, !!opts?.essential)) return true;
+  if (waitForRoomActivation(bridge, obj, payload)) return true;
   return bridge.sendRaw(payload, opts, obj && obj.type);
 }
 
@@ -692,6 +738,14 @@ export function bridgeReconnectForBacklog(bridge: any, what: string, buffered: n
 /** Send a pre-serialized JSON string (used for snapshots and large frames to avoid stringify -> parse -> stringify CPU overhead). */
 export function bridgeSendRaw(bridge: any, payload: string, opts?: { essential?: boolean }, what?: string): boolean {
   if (!bridge.ws || !bridge.connected) return false;
+  const stage = bridge.keyState?.stage;
+  if (stage && stage !== "ready") {
+    const custody = what === "ack_report" || what === "content_key_request" || what === "content_key_grant";
+    const registration = (stage === "probe" || stage === "declare") && what === "room_register";
+    const migration = stage === "migrate" && (what === "sync" || what === "migration_cancel" ||
+      (what === "snapshot" && bridge.migrationPending));
+    if (!custody && !registration && !migration) return false;
+  }
   const essential = !!(opts && opts.essential);
   const buffered = Number(bridge.ws.bufferedAmount) || 0;
   // Backpressure: unchecked bufferedAmount on slow networks would grow TUI memory indefinitely
@@ -711,6 +765,9 @@ export function bridgeSendRaw(bridge: any, payload: string, opts?: { essential?:
   }
   try {
     bridge.ws.send(payload);
+    // Even a new registration of this same session must obtain fresh
+    // read cursors. A lightweight synchronization probe is not a claim.
+    if (what === "room_register") clearBranchProof(bridge);
     return true;
   } catch (e: any) {
     log("Send failed:", what || "raw", e?.message);
@@ -746,6 +803,11 @@ export function bridgeSendEvent(bridge: any, ev: any, essential: boolean) {
   // A snapshot can recover messages but cannot reconstruct the client id of
   // a delivery that finished while the transport was down. Keep only its verdict.
   const receipt = rememberMessageReceipt(bridge, ev);
+  if (receipt === false) return;
+  if (ev?.type === "remote_message_unknown") {
+    if (!receipt) return;
+    ev = { type: "remote_message_unknown", cid: receipt, at: Date.now() };
+  }
   // No traffic before auth_result, including recovery metadata.
   if (!bridge.authed) return;
   // A rejected migration leaves a plaintext generation. Do not mix live
@@ -755,20 +817,13 @@ export function bridgeSendEvent(bridge: any, ev: any, essential: boolean) {
     bridge.migrationPending.needsSync = true;
     return;
   }
-  // Phase 4 gate A: a key_stale room's history is sealed under an ACK
-  // this device cannot open, so there is no key to seal with -- and a
-  // plaintext fallback must never enter an enc room's history. Likewise,
-  // a room already known to be relay-encrypted whose key is not yet ready
-  // must never leak plaintext body events. Non-body frames keep flowing.
+  // No event, including widgets or a notification, may fall back to
+  // cleartext while a known private room is waiting for its key.
   const enc = bridge.encEntry(bridge.roomId);
-  if (
-    ev &&
-    typeof ev.type === "string" &&
-    (bridge.keyStaleRooms.has(bridge.roomId) || (bridge.relayEncRooms.has(bridge.roomId) && !enc)) &&
-    BODY_EVENT_TYPES.has(ev.type)
-  ) {
-    return;
-  }
+  if (bridge.keyStaleRooms.has(bridge.roomId) ||
+      (!enc && (bridge.deviceKey || bridge.relayAuth === "key" || bridge.relayEncRooms.has(bridge.roomId)))) return;
+  ev = bridge.sealInteractionEvent(ev);
+  if (!ev) return;
   // Phase 3 (tier b): for an enc room, body-carrying events are sealed
   // here -- the single choke point every live event passes through
   // (direct sends, coalesced deltas and queued tool updates alike). If
@@ -785,9 +840,11 @@ export function bridgeSendEvent(bridge: any, ev: any, essential: boolean) {
     }
     ev = bridge.encryptEventForRoom(ev);
     if (!ev) return;
+  } else if (ev?.message && (ev.type === "message_start" || ev.type === "message_end" || ev.type === "message_update")) {
+    const message = historyMessage(ev.message);
+    if (message !== ev.message) ev = { ...ev, message };
   }
-  const sent = bridge.send({ type: "event", room: bridge.roomId, event: ev }, { essential });
-  if (receipt && sent && !bridge.relayCaps?.has("msg.receipts")) bridge.pendingMessageReceipts.delete(receipt);
+  bridge.send({ type: "event", room: bridge.roomId, event: ev }, { essential });
 }
 
 /** Record streaming draft truncation: cumulative count is for diagnostics only; log at most once every 5s. */
@@ -843,7 +900,6 @@ export function bridgeEmitEvent(bridge: any, ev: any) {
 export function bridgeEmitEventNow(bridge: any, ev: any) {
   if (!ev || !bridge.roomId) return;
   ev = bridge.capDeltaEvent(ev);
-  ev = bridge.sealInteractionEvent(ev);
   if (mergeableDelta(ev)) {
     const p = bridge.pendingDelta;
     const a = ev.assistantMessageEvent;
@@ -886,25 +942,25 @@ export function bridgePersistedMessageEntry(bridge: any, message: any): { entryI
     const raw = entryAddressableBlocks(e);
     return raw && rawHasAddressableImage({ content: raw }) ? { entryId: e.id, raw } : null;
   };
-  let entries: any = null;
-  try {
-    if (typeof sm.getBranch === "function") entries = sm.getBranch();
-    else if (typeof sm.getEntries === "function") entries = sm.getEntries();
-  } catch {
-    entries = null;
-  }
-  if (Array.isArray(entries)) {
-    for (let i = entries.length - 1; i >= 0; i -= 1) {
-      const hit = match(entries[i]);
+  // Pi writes the message at the leaf. Never rebuild a long branch
+  // on each microtask while waiting for that write to become visible.
+  const fastLeaf = typeof sm.getLeafEntry === "function" ||
+    (typeof sm.getLeafId === "function" && typeof sm.getEntry === "function");
+  if (fastLeaf) {
+    try {
+      const leaf = typeof sm.getLeafEntry === "function" ? sm.getLeafEntry() : sm.getEntry(sm.getLeafId());
+      const hit = match(leaf);
       if (hit) return hit;
-    }
+    } catch {}
+    // An immediate follow-up event may already have changed the leaf.
+    // Do one final branch lookup by identity before giving up.
+    if ((bridge.pendingImageAddress?.attempts || 0) < 40) return null;
   }
-  // Some runtimes/tests only expose leaf: read back leaf by object identity only, never by similar content.
   try {
-    if (typeof sm.getLeafId === "function" && typeof sm.getEntry === "function") {
-      const leafId = sm.getLeafId();
-      if (leafId) {
-        const hit = match(sm.getEntry(leafId));
+    const entries = typeof sm.getBranch === "function" ? sm.getBranch() : sm.getEntries?.();
+    if (Array.isArray(entries)) {
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const hit = match(entries[i]);
         if (hit) return hit;
       }
     }
@@ -912,14 +968,15 @@ export function bridgePersistedMessageEntry(bridge: any, message: any): { entryI
   return null;
 }
 
-/** Pause message_end (only if its projection has an omitted image): attach address right away if already persisted,
- *  otherwise retry on microtask/next tick up to a few dozen times; if still not found, emit unchanged without guessing. */
+/** Address all images before final projection. Even a small image can be
+ * omitted under the aggregate budget. Its original position is also part
+ * of the authenticated message used for subsequent history alignment. */
 export function bridgeBeginImageAddressWait(bridge: any, event: any, frame: any): boolean {
   if (!event || event.type !== "message_end" || !frame || frame.type !== "message_end") return false;
-  if (!rawHasAddressableImage(event.message) || !projectedHasOmittedImage(frame.message)) return false;
+  if (!rawHasAddressableImage(event.message)) return false;
   let sm: any = null;
   try { sm = bridge.ctx && bridge.ctx.sessionManager; } catch { return false; }
-  const canLookup = sm && (typeof sm.getBranch === "function" || typeof sm.getEntries === "function" ||
+  const canLookup = sm && (typeof sm.getLeafEntry === "function" || typeof sm.getBranch === "function" || typeof sm.getEntries === "function" ||
     (typeof sm.getLeafId === "function" && typeof sm.getEntry === "function"));
   if (!canLookup) return false;
   // If a previous entry is still waiting (extreme synchronous burst), flush it unaddressed to avoid overwriting or reordering.
@@ -1023,8 +1080,8 @@ export function bridgeBranchTaskList(bridge: any): any | null {
 
 /** Re-emit task list after sync/snapshot: emit only when the branch has state (never fabricate an empty list).
  *  Carries no seq/rev; relay caches it per room and replays it to late-joining viewers. */
-export function bridgePushTaskList(bridge: any) {
-  const state = bridge.branchTaskList();
+export function bridgePushTaskList(bridge: any, branch?: any[]) {
+  const state = branch ? taskListFromBranch(branch) : bridge.branchTaskList();
   if (!state) return;
   if ((bridge.turnStopped || !bridge.busy) && state.tasks.some((item: TaskItem) => item.status === "in_progress")) {
     // Replaying a saved plan into a stopped or idle session must not

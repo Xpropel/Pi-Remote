@@ -1,14 +1,18 @@
-import { useEffect, useRef, useState, type ReactNode } from "react"
+import { useCallback, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
+import { t } from "@/i18n"
 import { GhostIconButton, InlineLink, MediaImage, UserMessage } from "@/components/kit"
 import { PiDeliveryReview } from "@/components/pi/shared/PiDeliveryReview"
 import { usePiStatic } from "@/components/pi/shared/layers"
 import { Check, ImageOff, Smartphone } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
-import { piBytes } from "@/components/pi/shared/format"
+import { nextReplyTime, piAgoEn, piBytes } from "@/components/pi/shared/format"
+import { useFixedNow } from "@/pi/hooks/useNow"
+import { watchVisibleClock } from "@/pi/hooks/displayClock"
+import { itemEndOf } from "./turns"
 import { hapticSelection, hapticSuccess } from "@/platform/haptics"
 import { compressedImageText, remoteImageRef } from "@/conversation/remoteImage"
 import { piImageSrcOf, usePiTranscriptActions } from "./actions"
-import { PI_COPIED_MS } from "./clipboard"
+import { useCopyFeedback } from "./useCopyFeedback"
 import { T_ERROR, T_SECONDARY, TOUCH_44_TEXT } from "./styles"
 import type { PiAssistantItem, PiImagePart, PiUserItem } from "@/components/pi/shared/types"
 
@@ -211,7 +215,9 @@ export function PiUserTurn({
       </span>
     ) : null
   let status: ReactNode = null
-  if (item.failed && item.deliveryUnknown) {
+  if (item.truncated) {
+    status = <PreviewNotice />
+  } else if (item.failed && item.deliveryUnknown) {
     status = <PiDeliveryReview key={item.cid ?? item.key} onSend={retry ? () => retry(item) : undefined} />
   } else if (item.failed) {
     status = (
@@ -224,15 +230,12 @@ export function PiUserTurn({
     )
   } else if (item.outbox) {
     status = <span className={T_SECONDARY}>{item.awaiting ? "Queued on device · waiting" : "Will send on reconnect"}</span>
-  } else if (item.status === "awaiting") {
-    // B-3/B-2 round 2: the device accepted the message but pi has not
-    // consumed it yet (queued behind a busy pi, or in a crypto-required
-    // room this viewer cannot observe). It must not sit at "sending":
-    // same awaiting words as the outbox surfaces, with the F4 queue
-    // actions still attached when the queue entry is known.
+  } else if (item.status === "awaiting" || item.status === "echoed") {
+    // A workstation echo can precede insertion (or fail afterwards).
+    // Keep the pending state visible until the matching receipt.
     status = (
       <span className={cn("inline-flex items-center gap-2", T_SECONDARY)}>
-        <span>Queued on device · waiting for pi</span>
+        <span>{item.queued ? "Queued on device · waiting for pi" : "Waiting for Pi to confirm receipt"}</span>
         {queueButtonsSpan}
       </span>
     )
@@ -279,6 +282,17 @@ export function PiUserTurn({
         <div className="mb-(--cw-space-3) flex justify-end px-1 text-(length:--cw-text-sm) leading-(--cw-leading-sm)">{status}</div>
       )}
     </div>
+  )
+}
+
+/** Kept outside the excerpt so it can never become part of a retry or quotation. */
+export function PreviewNotice({ live }: { live?: boolean }) {
+  return (
+    <span data-pi-part="partial-message" className={T_SECONDARY}>
+      {live
+        ? t("This live preview is shortened. The latest text will keep appearing here.")
+        : t("Only part of this message is shown. Open the original in Pi on your computer.")}
+    </span>
   )
 }
 
@@ -350,27 +364,15 @@ export function PiReplyActions({
 }) {
   const phone = variant === "phone"
   const isStatic = usePiStatic()
+  const fixed = useFixedNow()
+  const end = !isStatic && fixed == null && item ? itemEndOf(item) : undefined
   const btn = cn(phone && REPLY_TOUCH, "text-(--cw-text-3)")
   const actions = usePiTranscriptActions()
-  // Keep checkmark visible for 1.2s after copying (same as code block copy button)
-  const [copiedNow, setCopiedNow] = useState(false)
   const [forking, setForking] = useState(false)
-  const timer = useRef<number | undefined>(undefined)
-  useEffect(() => () => window.clearTimeout(timer.current), [])
-  const copied = copiedProp || copiedNow
+  const feedback = useCopyFeedback(item)
+  const copied = copiedProp || feedback.copied
   const copyReply = actions?.copyReply
-  const onCopy =
-    copyReply && item
-      ? () => {
-          void copyReply(item).then((ok) => {
-            if (!ok) return
-            hapticSuccess()
-            setCopiedNow(true)
-            window.clearTimeout(timer.current)
-            timer.current = window.setTimeout(() => setCopiedNow(false), PI_COPIED_MS)
-          })
-        }
-      : undefined
+  const onCopy = copyReply && item ? () => void feedback.confirm(copyReply(item), hapticSuccess) : undefined
   const regenerate = actions?.regenerate
   const onRegenerate = regenerate
     ? () => {
@@ -432,7 +434,28 @@ export function PiReplyActions({
         {retry && <GhostIconButton size={phone ? "md" : "sm"} label="Regenerate" icon={<GptRegenerateIcon />} className={btn} onClick={onRegenerate} />}
         {isStatic && <GhostIconButton size={phone ? "md" : "sm"} label="More" icon={<GptMoreIcon />} className={btn} />}
       </div>
-      {meta ? <span className={cn(phone ? "ml-0.5" : "ml-1.5", "pi-tabular truncate text-(length:--cw-text-sm) leading-(--cw-leading-sm)", T_SECONDARY)}>{meta}</span> : null}
+      {meta ? <ReplyTime end={end} initial={meta} phone={phone} /> : null}
     </div>
+  )
+}
+
+/** Only the visible labels whose age actually changed need to render.
+ * Gallery and static views retain their fixed timestamp. */
+function ReplyTime({ end, initial, phone }: { end?: number; initial: string; phone: boolean }) {
+  const node = useRef<HTMLTimeElement>(null)
+  const subscribe = useCallback((notify: () => void) => {
+    if (!node.current || !end) return () => {}
+    return watchVisibleClock(node.current, now => nextReplyTime(end, now), notify)
+  }, [end])
+  const label = useSyncExternalStore(subscribe, () => end ? piAgoEn(end, Date.now()) : initial, () => initial)
+  const stamp = end && Math.abs(end) <= 8.64e15 ? new Date(end).toISOString() : undefined
+  return (
+    <time
+      ref={node}
+      dateTime={stamp}
+      className={cn(phone ? "ml-0.5" : "ml-1.5", "pi-tabular truncate text-(length:--cw-text-sm) leading-(--cw-leading-sm)", T_SECONDARY)}
+    >
+      {label}
+    </time>
   )
 }

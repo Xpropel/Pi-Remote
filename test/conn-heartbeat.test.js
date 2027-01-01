@@ -384,3 +384,39 @@ test("clock change: late or older pong does not replace a more recent latency sa
   ws.emit("pong", payloads[3]);
   assert.equal(ws._state.latencyMs, 15);
 });
+
+test("transport diagnostics describe dropped traffic without client-supplied labels or private commands", t => {
+  const logs = [];
+  t.mock.method(console, "log", (...args) => logs.push(args.join(" ")));
+  const ws = new FakeWS();
+  t.after(() => clearAuthTimer(ws));
+  attachCommon(ws, { ...CFG, rateBurst: 1, ratePerSec: 1 }, {
+    onMessage() { throw new Error("internal fixture fault"); },
+  });
+  const send = frame => ws.emit("message", Buffer.from(JSON.stringify(frame)), false);
+  send({ type: "private heading", id: "read" });
+  send({ type: "private heading", command: "private request\nsecond line", id: "next" });
+  assert.deepEqual(ws.sent.map(raw => JSON.parse(raw).code), ["server_error", "rate_limited"]);
+  assert.equal(logs.length, 2);
+  assert.ok(logs.every(line => line.includes("conn=" + ws._state.connId)));
+  assert.ok(logs[0].includes("internal fixture fault"), "keep operator diagnostics");
+  assert.match(logs[1], /rate limit dropped:.*cost=1.*len=\d+/);
+  assert.doesNotMatch(logs.join("\n"), /private|second line/);
+});
+
+test("rate-limit telemetry tolerates malformed metadata and preserves the correlated error", t => {
+  const ws = new FakeWS();
+  const logs = [];
+  t.mock.method(console, "log", (...args) => logs.push(args.join(" ")));
+  t.after(() => clearAuthTimer(ws));
+  attachCommon(ws, { ...CFG, rateBurst: 1 }, { onMessage() { assert.fail("over-budget frame was dispatched"); } });
+  const data = Buffer.from(JSON.stringify({
+    type: "command", command: { toString: null }, id: "limited", args: { message: "private".repeat(10000) },
+  }));
+  assert.doesNotThrow(() => ws.emit("message", data, false));
+  const [failure] = ws.sent.map(JSON.parse);
+  assert.equal(failure.id, "limited");
+  assert.equal(failure.code, "rate_limited");
+  assert.match(logs[0], /type=command/);
+  assert.doesNotMatch(logs[0], /private/);
+});

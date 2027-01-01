@@ -19,6 +19,7 @@ import { t } from "../../../i18n/index.ts"
 
 export interface SettingsPiRestartDevice {
   id: string
+  pairRef?: string
   name?: string | null
   platform?: string | null
   online?: boolean
@@ -93,6 +94,30 @@ export function resolveSettingsPiRestartDevice(
   if (onlineOpsDevices.length === 1) return onlineOpsDevices[0] ?? null
 
   return null
+}
+
+export type DevicePanelChoice = {
+  scope: string
+  deviceId: string | null
+  pairRef?: string
+  reminder: number
+}
+
+/** Respect manual choices until the login or registration changes. A
+ * later reminder can reopen a collapsed panel, never an unrelated one. */
+export function settingsOpsPanelId(
+  relay: SettingsPiRestartRelay, scope: string, reminder: number, choice: DevicePanelChoice | null,
+): string | null {
+  if (choice?.scope === scope) {
+    if (choice.deviceId) {
+      const selected = relay.devices?.find(device => device.id === choice.deviceId)
+      if (selected && selected.pairRef === choice.pairRef) return selected.id
+    } else if (!reminder || choice.reminder === reminder) {
+      return null
+    }
+  }
+  const target = resolveSettingsPiRestartDevice(relay)
+  return target && deviceOpsSupportedOf(target) ? target.id : null
 }
 
 /** Compute restart availability, display name, and busy session state for the target device. */

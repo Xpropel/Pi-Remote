@@ -19,7 +19,7 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const crypto = require("node:crypto");
+const { extensionStatus } = require("../lib/sync-profile.cjs");
 const { spawnSync } = require("node:child_process");
 const attach = require("../attach.cjs");
 // Display path restoration (shared with attach.cjs): used for device.sh output, hints, and allowlist paths.
@@ -138,14 +138,6 @@ function tilde(context, targetPath) {
 
 function hint(context, sub) {
   return `${tilde(context, context.deviceSh)} ${sub}`;
-}
-
-function md5File(targetPath) {
-  try {
-    return crypto.createHash("md5").update(fs.readFileSync(targetPath)).digest("hex");
-  } catch {
-    return null;
-  }
 }
 
 function nodeVersionOk(version = process.versions.node) {
@@ -342,12 +334,14 @@ function readWindow(context) {
 }
 
 function extensionState(context) {
-  const want = md5File(context.extSrc);
-  const have = md5File(context.extDst);
-  if (!want) return { synced: false, text: "Kit is missing extension/pi-remote-sync.ts (re-pull the kit)" };
-  if (!have) return { synced: false, text: `Extension is not installed at ${tilde(context, context.extDst)}: run ${tilde(context, path.join(context.kit, "deploy", "sync-extension.sh"))}` };
-  if (have !== want) return { synced: false, text: `Installed extension does not match this kit version: run ${tilde(context, path.join(context.kit, "deploy", "sync-extension.sh"))}, then restart pi` };
-  return { synced: true, text: `Extension synced (md5 ${want.slice(0, 8)}...)` };
+  if (!fs.existsSync(context.extSrc)) return { synced: false, text: "Kit is missing extension/pi-remote-sync.ts (re-pull the kit)" };
+  if (!fs.existsSync(context.extDst)) return { synced: false, text: `Extension is not installed at ${tilde(context, context.extDst)}: run ${tilde(context, path.join(context.kit, "deploy", "sync-extension.sh"))}` };
+  let state;
+  try { state = extensionStatus(context.extSrc, context.extDst); }
+  catch { return { synced: false, text: "Cannot verify the installed extension. Check the selected Pi profile, file permissions and links." }; }
+  if (state.problem) return { synced: false, text: "Local Pi extension files were kept. Review them before running deploy/sync-extension.sh --replace-extension to back up and replace them." };
+  if (!state.current) return { synced: false, text: `Installed extension does not match this kit version: run ${tilde(context, path.join(context.kit, "deploy", "sync-extension.sh"))}, then restart pi` };
+  return { synced: true, text: "Extension synced" };
 }
 
 /** relay /healthz lives on the viewer port: replace explicit port with viewer port (default 7002), or keep same-origin for wss reverse proxies. */
@@ -446,6 +440,10 @@ function probeAuth(context, config, timeoutMs = 4000) {
         return;
       }
       if (frame.type !== "auth_result") return;
+      if (frame.ok && (frame.proto !== 5 || !frame.accountId || !frame.boot)) {
+        finish({ ok: false, code: "unsupported_protocol", error: "Update all Pi Remote components to protocol 5." });
+        return;
+      }
       finish(frame.ok ? { ok: true, auth: frame.auth || null } : { ok: false, code: frame.code || "auth_failed", error: frame.error || "" });
     };
     const onClose = () => finish({ ok: false, code: "offline", error: "Connection closed" });
@@ -547,6 +545,7 @@ function cmdInit(context, options = {}) {
   context.out(`${fresh ? "Created" : "Updated"} ${tilde(context, context.envPath)} (mode 600)`);
   context.out(`  PI_REMOTE_RELAY       = ${config.relay}`);
   context.out(`  PI_REMOTE_DEVICE_NAME = ${config.deviceName}`);
+  context.out(`  PI_REMOTE_SESSION_ACCESS = ${config.sessionAccess}`);
   context.out(`  PI_REMOTE_PROJECTS    = ${config.projects.map(displayPathOf).join(";") || "(empty: cannot create sessions from web UI; set with --projects)"}`);
   context.out(`  PI_REMOTE_PI_BIN      = ${displayPathOf(pick("PI_REMOTE_PI_BIN")) || "(pi not found: install pi, then re-run init)"}`);
   context.out(`  Device credentials    = ${config.deviceToken ? "paired (device token)" : deviceKeysOf(context) ? "paired (identity key)" : "unpaired"}`);
@@ -822,7 +821,9 @@ function cmdStart(context, options = {}) {
   }
   context.out(`Started pi in tmux session ${name}: tmux attach -t ${name}`);
   const { config } = settings(context);
-  if (!attach.cwdAllowed(cwd, config.projects, context.platform)) context.out("[warn] This directory is not in PI_REMOTE_PROJECTS: the session is visible in the web UI, but cannot be relaunched from it");
+  if (!attach.cwdAllowed(cwd, config.projects, context.platform)) context.out(config.sessionAccess === "projects"
+    ? "[warn] This folder is outside the shared project list. This session will stay on the computer."
+    : "[warn] This directory is not in PI_REMOTE_PROJECTS: the session is visible in the web UI, but cannot be relaunched from it");
   if (!windowOpen(readWindow(context))) context.out(`[warn] Attach window is not running: this pi will not appear in the web UI until you run ${hint(context, "up")}`);
   return 0;
 }
@@ -935,6 +936,10 @@ async function cmdDoctor(context) {
     else if (!validRelay(config.relay) || !host) fail(`Invalid PI_REMOTE_RELAY: ${config.relay}`);
     else if (host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]") ok(`relay ${config.relay} (loopback; token stays local)`);
     else ok(`relay ${config.relay}`);
+    if (config.sessionAccess === "projects") {
+      if (config.projects.length) ok("Session sharing is limited to the exact configured projects.");
+      else warn("No projects are selected. Sessions and usage are not shared.");
+    }
     if (!config.projects.length) warn(`PI_REMOTE_PROJECTS is empty: cannot create sessions from web UI (${hint(context, "init --projects <dir>")})`);
     else {
       const missing = config.projects.filter((targetPath) => !isDir(targetPath));
@@ -965,8 +970,8 @@ async function cmdDoctor(context) {
   const relay = config.relay || LOOPBACK_RELAY;
   const health = await relayHealth(context, relay);
   if (health.ok && health.data) {
-    if (Number(health.data.proto) >= 4) ok(`relay healthy (proto ${health.data.proto}, ${health.data.version || "?"})`);
-    else fail(`relay protocol version ${health.data.proto}: device tokens require a v4 relay`);
+    if (health.data.proto === 5) ok(`relay healthy (proto ${health.data.proto}, ${health.data.version || "?"})`);
+    else fail(`relay protocol version ${health.data.proto}: this device requires a v5 relay`);
   } else fail(`relay health check failed: ${health.url || relay} (${health.error})`);
 
   if (paired && health.ok) {

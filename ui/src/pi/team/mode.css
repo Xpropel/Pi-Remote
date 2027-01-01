@@ -29,6 +29,34 @@
 }
 .pi-mode-picker button:hover { color: var(--cw-text); }
 .pi-mode-loading { display: grid; height: 100dvh; place-content: center; }
+.pi-mode-switch { width: min(360px, 100vw); padding: 16px; overflow: auto; text-align: center; }
+.pi-mode-switch .pi-mode-picker { margin: 0 0 16px; }
 @media (max-width: 767px) {
   .pi-mode-picker button { min-height: 44px; }
+}
+
+.pi-mode-issue { max-width: 360px; padding: 20px; text-align: center; }
+.pi-mode-issue button {
+  margin-top: 12px;
+  min-height: 44px;
+  padding: 8px 20px;
+  border: 1px solid var(--cw-border);
+  background: var(--cw-surface);
+  color: var(--cw-text);
+  border-radius: 12px;
+  cursor: pointer;
+}
+
+.pt-login #pt-address[aria-invalid="true"] { border-color: var(--cw-pi-error); }
+[data-pi-login-card="team"] .pt-title h1 { text-wrap: balance; }
+[data-pi-keyboard] .pt-login .pt-field { scroll-margin-block: 8px; }
+[data-pi-keyboard] .pt-login .pt-field:has(.pt-credential) { scroll-margin-bottom: min(74px, 25cqh); }
+
+/* Leave room for the invitation action on short phones without shrinking the inputs. */
+@media (max-width: 767px) and (max-height: 640px) {
+  .pt-app .pt-login-page { padding-top: calc(54px + var(--cw-pi-safe-top, 0px)); }
+  .pt-login-page .pt-login { padding-block: 14px 12px; }
+  .pt-login .pi-mode-picker, .pt-login fieldset.pt-stack { margin-top: 10px; }
+  .pt-login fieldset.pt-stack { gap: 12px; }
+  .pt-login fieldset.pt-stack > .pt-link { min-height: 44px; }
 }

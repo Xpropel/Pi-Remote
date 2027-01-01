@@ -16,7 +16,7 @@ import { useAboutDiagnostics } from "@/pi/settings/pages/useAboutDiagnostics"
 import { serverDisplayName } from "@/pi/model/serverName"
 import { relayDisplayHostFromUrl, relayHttpBaseFromUrl } from "@/relay/relayEndpoint"
 import { CLIENT_VERSION } from "@/relay/protocol"
-import { useSettings } from "../../SettingsContext.tsx"
+import { useSettings } from "../../useSettings.ts"
 import {
   OPEN_SOURCE_LICENSES,
   checkLatestRelease,
@@ -25,13 +25,14 @@ import {
 } from "../../pages/aboutData.ts"
 import { settingsPiRestartBannerOf } from "../../pages/settingsPiRestart.ts"
 import { settingsPiUpdateRowOf } from "../../pages/settingsPiUpdate.ts"
-import { SettingsPiRestartDialog, useSettingsPiRestart } from "../../pages/useSettingsPiRestart.tsx"
-import { SettingsPiUpdateDialog, useSettingsPiUpdate } from "../../pages/useSettingsPiUpdate.tsx"
+import { SettingsPiRestartDialog, SettingsPiUpdateDialog } from "../../pages/SettingsPiDialogs.tsx"
+import { useSettingsPiRestart } from "../../pages/useSettingsPiRestart.ts"
+import { useSettingsPiUpdate } from "../../pages/useSettingsPiUpdate.ts"
 import {
-  clearBrowserCaches,
+  CACHE_HINT,
+  cacheNotice,
   clearCacheStorage,
   formatCacheSize,
-  measureBrowserCacheBytes,
   measureCacheBytes,
 } from "../../pages/dataTools.ts"
 import {
@@ -55,22 +56,6 @@ function hostname(relayUrl?: string): string {
   }
 }
 
-function localStore(): Storage | null {
-  try {
-    return typeof window === "undefined" ? null : window.localStorage
-  } catch {
-    return null
-  }
-}
-
-function sessionStore(): Storage | null {
-  try {
-    return typeof window === "undefined" ? null : window.sessionStorage
-  } catch {
-    return null
-  }
-}
-
 export function AboutPage() {
   const { p, act, setPage } = useSettings()
   const { relay } = p
@@ -79,7 +64,7 @@ export function AboutPage() {
   const now = useNow(piUpdate.running ? 1000 : 60_000)
   const [licensesOpen, setLicensesOpen] = useState(false)
   const [armedClear, setArmedClear] = useState(false)
-  const [cacheBytes, setCacheBytes] = useState<number | null>(null)
+  const [cacheBytes, setCacheBytes] = useState<number | null>(measureCacheBytes)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [updateText, setUpdateText] = useState("")
   const [relayHealthVersion, setRelayHealthVersion] = useState<string | null>(null)
@@ -87,41 +72,33 @@ export function AboutPage() {
 
   useEffect(() => {
     let active = true
-    const httpBase = relayHttpBaseFromUrl(relay.relayUrl || "")
+    const httpBase = relayHttpBaseFromUrl(relay.transportUrl ?? relay.relayUrl ?? "")
     void fetchRelayHealthVersion(undefined, httpBase || undefined).then((info) => {
       if (active) setRelayHealthVersion(info?.version || null)
     })
     return () => {
       active = false
     }
-  }, [relay.serverProto, relay.authed, relay.relayUrl])
+  }, [relay.serverProto, relay.authed, relay.relayUrl, relay.transportUrl])
   const cacheLabel = formatCacheSize(cacheBytes)
 
   useEffect(() => {
-    let alive = true
-    const localBytes = measureCacheBytes(localStore(), sessionStore())
-    measureBrowserCacheBytes().then((browserBytes) => {
-      if (alive) setCacheBytes(localBytes + browserBytes)
-    })
-    return () => {
-      alive = false
-    }
-  }, [])
+    if (!armedClear) return
+    const timer = window.setTimeout(() => setArmedClear(false), 3000)
+    return () => window.clearTimeout(timer)
+  }, [armedClear])
 
   const { exporting, exportDiagnostics, exportNotice, clearExportNotice, diagDeviceId, loading, version } = useAboutDiagnostics(relay, relayHealthVersion, act.notify)
 
   const clearCache = () => {
     if (!armedClear) {
       setArmedClear(true)
-      window.setTimeout(() => setArmedClear(false), 3000)
       return
     }
     setArmedClear(false)
-    const cleared = clearCacheStorage(localStore(), sessionStore())
-    void clearBrowserCaches().then(() => {
-      setCacheBytes(measureCacheBytes(localStore(), sessionStore()))
-      act.notify(cleared ? t("Local cache cleared") : t("Local cache is already empty"))
-    })
+    const removed = clearCacheStorage()
+    setCacheBytes(measureCacheBytes())
+    act.notify(cacheNotice(removed), removed === null ? "warn" : undefined)
   }
 
   const checkUpdate = async () => {
@@ -212,7 +189,7 @@ export function AboutPage() {
       <SettingsPiRestartDialog viewport="phone" restart={restart} />
 
       <MobileGroup label={t("Data")}>
-        <MobileRow title={t("Local cache")} tooltip={t("Clearing only removes this browser’s local cache and does not affect session records on the device")}>
+        <MobileRow title={t("Local cache")} tooltip={CACHE_HINT}>
           <span className="sm-value">{cacheLabel}</span>
           <button type="button" className="sm-clear-button" onClick={clearCache}>
             {armedClear ? t("Click clear again") : t("Clear")}

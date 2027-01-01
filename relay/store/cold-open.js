@@ -60,12 +60,14 @@ async function syncDirectory(store, room, currentRoom = () => true) {
     try { await handle.sync(); }
     finally { await handle.close(); }
     if (currentRoom()) store._noteDirSync(room, true);
+    return true;
   } catch (error) {
     store._warnDirSync(room.dir, error);
     if (currentRoom()) {
       if (isUnsupportedDirSyncError(error)) room._dirSyncUnsupported = true;
       store._noteDirSync(room, false);
     }
+    return isUnsupportedDirSyncError(error);
   }
 }
 
@@ -78,14 +80,15 @@ async function publish(store, job, file, doc) {
   try {
     try {
       if (job.cancelled) return false;
-      await handle.writeFile(JSON.stringify(doc) + "\n");
+      const text = JSON.stringify(doc) + "\n";
+      await handle.writeFile(text);
+      if ((await handle.stat()).size !== Buffer.byteLength(text)) throw new Error("Incomplete history metadata");
       await handle.sync();
     } finally { await handle.close(); }
     if (!current(job)) return false;
     fs.renameSync(tmp, file);
     installed = true;
-    await syncDirectory(store, job.staging);
-    return true;
+    return await syncDirectory(store, job.staging);
   } finally {
     if (!installed) {
       try { await fs.promises.unlink(tmp); }
@@ -107,9 +110,15 @@ async function saveOpenMetadata(store, job) {
     const size = room._fileStamp?.size;
     if (data && store.segmentMaxBytes > 0 && size > 0 && size + data.lineBuf.length > store.segmentMaxBytes) {
       if (!await syncTranscript(room, job, true) || !current(job)) return;
-      if (!store._moveSegment(room, size)) return;
+      const plan = store._planSegment(room, size);
+      if (!plan) return;
+      if (plan.first) {
+        const doc = store._manifestDocument(plan.first);
+        if (!doc || !await publish(store, job, store._manifestFile(room.id, room.dir), doc) || !current(job)) return;
+      }
+      if (!store._moveSegment(room, plan)) return;
       trackWrite(job);
-      room._captureFilled = true;
+      room._captureFilled = !plan.first;
       await syncDirectory(store, room);
       if (!current(job)) return;
     }

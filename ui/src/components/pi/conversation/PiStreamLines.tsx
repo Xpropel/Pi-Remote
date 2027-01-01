@@ -6,7 +6,7 @@ import { InlineLink, ReceiptLine, ThinkingBlock, ToolLine } from "@/components/k
 import { STREAM_INSET, STREAM_LINE_GAP, STREAM_TEXT } from "@/components/kit/stream/styles"
 import { piThinkSeconds } from "@/components/pi/shared/format"
 import { usePiStatic } from "@/components/pi/shared/layers"
-import { PiSpinner } from "@/components/pi/shared/PiSpinner"
+import { PiReceipt } from "./PiReceipt"
 import { ChevronRight, CircleAlert } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
 import { PiDisclosure } from "./PiCard"
@@ -16,67 +16,11 @@ import type { ExploreRow } from "./tools"
 import "./stream.css"
 import { tpl } from "../../../i18n/index.ts"
 
+export { PiMore, PiReceipt, PiStreamTopLine, type PiStreamTopLineItem } from "./PiReceipt"
+
 /** Running text (verb, "Thinking"): sweeps shimmer band when interactive (stream.css), plain color when static */
 function Shimmer({ on, children }: { on: boolean; children: ReactNode }) {
   return <span data-pi-shimmer={on ? "" : undefined}>{children}</span>
-}
-
-/** Trailing "›": expandable hint (always visible since mobile lacks hover; inferred). Replaced by each component's own ∨ when expanded */
-export function PiMore({ className }: { className?: string }) {
-  return (
-    <ChevronRight
-      aria-hidden
-      size={14}
-      strokeWidth={1.5}
-      className={cn("ml-0.5 inline-block align-[-2px] text-(--cw-text-3)", className)}
-    />
-  )
-}
-
-/** Muted receipt line (PiReceipt; kit ReceiptLine): "Took 2m 14s", "Auto-retry 2/3 · in 5s", "Context compacted · 132k -> 18k ›" */
-export function PiReceipt({
-  children,
-  spinner,
-  more,
-  tone = "muted",
-  action,
-  onAction,
-  className,
-}: {
-  children: ReactNode
-  spinner?: boolean
-  more?: boolean
-  tone?: "muted" | "error"
-  /** Trailing text button (InlineLink): "Retry" */
-  action?: string
-  /** Interactive (P5.4): clicked the trailing text button */
-  onAction?: () => void
-  className?: string
-}) {
-  return (
-    <ReceiptLine
-      data-pi-part="receipt"
-      className={cn(
-        "flex items-center gap-1.5 text-(--cw-pi-text-secondary,var(--cw-text-3))",
-        tone === "error" && "text-(--cw-pi-error,var(--cw-red))",
-        className,
-      )}
-    >
-      {spinner && <PiSpinner size={12} tone="muted" label="Working" />}
-      <span className="min-w-0">
-        {children}
-        {more && <PiMore />}
-      </span>
-      {action && (
-        <>
-          <span aria-hidden>·</span>
-          <InlineLink className={cn("shrink-0", TOUCH_44_TEXT)} onClick={onAction}>
-            {action}
-          </InlineLink>
-        </>
-      )}
-    </ReceiptLine>
-  )
 }
 
 /** Running line at stream tail (F01; compose from kit: Spinner, ReceiptLine): "Working 42s"; omits duration when start timestamp is unknown.
@@ -203,21 +147,6 @@ export function PiTurnError({
 }
 
 /** Single line at stream top: onAction = clicked trailing "Retry / Load" in interactive mode */
-export type PiStreamTopLineItem = { text: ReactNode; action?: string; onAction?: () => void; tone?: "muted" | "error"; spinner?: boolean }
-
-/** Muted stream-top line (D02 / PiStreamTopLine): "Failed to load earlier messages · Retry", "ThinkPad not connected, history only" */
-export function PiStreamTopLine({ lines }: { lines: PiStreamTopLineItem[] }) {
-  return (
-    <div data-pi-part="stream-top" className="pb-(--cw-space-2)">
-      {lines.map((l, i) => (
-        <PiReceipt key={i} tone={l.tone} spinner={l.spinner} action={l.action} onAction={l.onAction}>
-          {l.text}
-        </PiReceipt>
-      ))}
-    </div>
-  )
-}
-
 /** Expand ThinkingBlock header trigger (Radix Collapsible.Trigger, direct child button of root) hit area to 44px height */
 const TOUCH_44_TRIGGER =
   "[&>button]:relative [&>button]:after:absolute [&>button]:after:inset-x-0 [&>button]:after:top-1/2 [&>button]:after:h-11 [&>button]:after:-translate-y-1/2 [&>button]:after:content-['']"

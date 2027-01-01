@@ -213,9 +213,10 @@ test("tablet-android.css and TabletTabletopDock honor scoping, hinge clearance, 
 
   const piApp = read("ui/src/pi/PiApp.tsx")
   assert.match(piApp, /useFormFactor\(\)/)
-  assert.match(piApp, /resolveDeXShortcut/)
-  assert.match(piApp, /close-overlay-pane/)
-  assert.match(piApp, /close-overlay-sidebar/)
+  const connected = read("ui/src/pi/PersonalRelay.tsx")
+  assert.match(connected, /resolveDeXShortcut/)
+  assert.match(connected, /close-overlay-pane/)
+  assert.match(connected, /close-overlay-sidebar/)
 
   // Web-style Surface Duo dual-pane wiring: Left = rail + conversation, Center = blank hinge, Right = Changes/Files/Terminal/Shell pane.
   const piShell = read("ui/src/components/pi/shared/PiShell.tsx")

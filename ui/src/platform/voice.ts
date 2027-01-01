@@ -38,7 +38,7 @@ interface SpeechRecognitionLike {
 
 type SpeechRecognitionCtor = new () => SpeechRecognitionLike
 
-import { DEFAULT_LANGUAGE, matchLanguageTag, readLanguage, type Language } from "../i18n/locale.ts"
+import { DEFAULT_LANGUAGE, detectSystemLanguage, matchLanguageTag, readSpeechLanguage, type Language } from "../i18n/locale.ts"
 import { isAndroidNative, isIosNative } from "../relay/relayEndpoint.ts"
 
 interface PiWavStopResult {
@@ -114,10 +114,11 @@ const SPEECH_LOCALE_BY_LANGUAGE: Record<Language, string> = {
 /** Map app / browser short lang tag to BCP-47 speech recognition locale. */
 export function resolveSpeechLocale(lang?: string): string {
   const explicit = lang?.trim()
+  if (explicit === "auto") return SPEECH_LOCALE_BY_LANGUAGE[detectSystemLanguage()]
   const selected =
     explicit ||
     (typeof document !== "undefined" ? document.documentElement?.lang?.trim() : "") ||
-    readLanguage()
+    readSpeechLanguage()
   const matched = matchLanguageTag(selected)
   return matched ? SPEECH_LOCALE_BY_LANGUAGE[matched] : SPEECH_LOCALE_BY_LANGUAGE[DEFAULT_LANGUAGE]
 }

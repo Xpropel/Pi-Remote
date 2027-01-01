@@ -21,11 +21,11 @@ const FLUSH_BUF_MAX_BYTES = 64 * 1024 * 1024; // Buffer byte hard cap on write f
 const FLUSH_BUF_MAX_COUNT = 5000;             // Buffer entry hard cap on write failures (events keep arriving when disk is full)
 const FLUSH_BATCH = 200;
 const INDEX_REMOTE_WINDOW = 2000;             // Track supersede state only for the latest 2000 remotes during indexing
-const MSG_PREFIX = /^\{"k":"msg","seq":(\d+),"m":/;
+const MSG_PREFIX = /^\{"k":"msg","seq":(\d+),(?:"echoRef":\d+,)?"m":/;
 /** Encrypted msg line prefix (crypto Phase 3, design section 4.1): the envelope
- *  fields follow seq in pinned order (enc, role, h, ct), so the fast path can slice
+ *  fields follow seq and any private echoRef in pinned order (enc, role, h, ct), so the fast path can slice
  *  the frame-form envelope out of the stored line without a JSON round trip. */
-const MSG_ENC_PREFIX = /^\{"k":"msg","seq":(\d+),"enc":1,/;
+const MSG_ENC_PREFIX = /^\{"k":"msg","seq":(\d+),(?:"echoRef":\d+,)?"enc":1,/;
 const HMAC_HEX_RE = /^[0-9a-f]{64}$/;         // envelope h: HMAC-SHA256 hex
 const ACK_FP_RE = /^[0-9a-f]{16}$/;           // content-key fingerprint (protocol limit contentKeyFpChars)
 const CID_RE = /^[A-Za-z0-9_-]{1,64}$/;       // matches protocol limits.cidMax
@@ -58,6 +58,7 @@ const ROOM_FILE_WARN_RATIO = 0.8;
 // Temp files for checkpoint pointers (<room>.ckpt.json.<pid>.<hex>.tmp) live only during one sync write;
 // a hard kill leaves orphans, so startup removes files older than an hour to avoid touching active writers.
 // Manifest files (<room>.index.json) use the same temp-file naming discipline.
+const MIGRATION_PAGE_FILE = /^\.incoming!([\w.-]{1,128})![a-f0-9]{12}\.tmp$/;
 const FIRST_BATCH_FILE = /^\.append!([\w.-]{1,128})![a-f0-9]{12}\.tmp$/;
 const MIGRATION_ARTIFACT = /^\.migrate!([\w.-]{1,128})!([a-f0-9]{12})!(new|\d{4}\.jsonl|index\.json|ckpt\.json)\.tmp$/;
 const CKPT_TMP_RE = /\.(?:ckpt|index)\.json\.\d+\.[0-9a-f]+\.tmp$/;
@@ -124,26 +125,27 @@ function packSeqs(supersededSet) {
   return packed;
 }
 
-/** Validate packed superseded structure and bounds without allocating a Set; maxSeq rejects out-of-range seqs.
- *  Mirrors packSeqs splitting rules: checkpoints written here always pass; oversized/corrupt entries fall back to full scan. */
-function packedSeqsValid(packed, maxSeq = Infinity) {
+/** Validate packed superseded ranges before allocating a Set. A smaller
+ *  maxCount lets a reader select its recovery window. The format's hard
+ *  limits still apply to the complete checkpoint. */
+function packedSeqsValid(packed, maxSeq = Infinity, maxCount = SEQ_UNPACK_MAX) {
   if (!Array.isArray(packed)) return false;
   let total = 0;
   for (const range of packed) {
     if (!Array.isArray(range) || range.length !== 2) return false;
     const [rangeStart, rangeEnd] = range;
-    if (!Number.isInteger(rangeStart) || !Number.isInteger(rangeEnd) || rangeStart <= 0 || rangeEnd < rangeStart || rangeEnd > maxSeq) return false;
+    if (!Number.isSafeInteger(rangeStart) || !Number.isSafeInteger(rangeEnd) || rangeStart <= 0 || rangeEnd < rangeStart || rangeEnd > maxSeq) return false;
     const rangeLength = rangeEnd - rangeStart + 1;
     if (rangeLength > SEQ_RANGE_MAX) return false;
     total += rangeLength;
-    if (total > SEQ_UNPACK_MAX) return false;
+    if (total > SEQ_UNPACK_MAX || total > maxCount) return false;
   }
   return true;
 }
 
 /** Expand packed superseded ranges; returns null if invalid or oversize (caller falls back to full scan). */
-function unpackSeqs(packed, maxSeq = Infinity) {
-  if (!packedSeqsValid(packed, maxSeq)) return null;
+function unpackSeqs(packed, maxSeq = Infinity, maxCount = SEQ_UNPACK_MAX) {
+  if (!packedSeqsValid(packed, maxSeq, maxCount)) return null;
   const expanded = new Set();
   for (const [rangeStart, rangeEnd] of packed) for (let sequenceNumber = rangeStart; sequenceNumber <= rangeEnd; sequenceNumber++) expanded.add(sequenceNumber);
   return expanded;
@@ -303,6 +305,14 @@ function encMetaOf(metaExtra) {
   return encMeta;
 }
 
+/** A wrap is the only pointer to a room key. Two different room keys
+ *  can be wrapped under the same account key. Never infer equality from
+ *  the account fingerprint alone or fill a missing pointer by guessing. */
+function sameEncMeta(stored, declaration) {
+  return !!stored?.ackFp && !!stored.rckWrap &&
+    stored.ackFp === declaration?.ackFp && stored.rckWrap === declaration.rckWrap;
+}
+
 /** Alignment anchor for a snapshot item: envelopes anchor on their keyed h,
  *  plaintext messages on hashOf (design section 4.1 — the relay compares the
  *  extension-supplied h for enc rooms, it can never recompute it). */
@@ -357,6 +367,7 @@ module.exports = {
   DIR_FSYNC_RETRY_MAX_MS,
   ROOM_FILE_MAX_BYTES,
   ROOM_FILE_WARN_RATIO,
+  MIGRATION_PAGE_FILE,
   FIRST_BATCH_FILE,
   MIGRATION_ARTIFACT,
   CKPT_TMP_RE,
@@ -404,6 +415,7 @@ module.exports = {
   remoteEnvelopeOf,
   cleanEncMeta,
   encMetaOf,
+  sameEncMeta,
   anchorOf,
   newRev,
   entryBytes,

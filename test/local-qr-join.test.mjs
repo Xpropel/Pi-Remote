@@ -177,7 +177,7 @@ test("127.0.0.1 QR window server serves join/app/url SVGs, never exposes raw tok
   assert.equal(parsedApp.name, "Office-Mac");
 });
 
-test("parseRelayCliArgs & startRelayLocalCompanion handle --tunnel / --qr / --public-url and clean shutdown", async () => {
+test("parseRelayCliArgs & startRelayLocalCompanion handle --tunnel / --qr / --public-url and clean shutdown", async t => {
   const parsed = localQr.parseRelayCliArgs(
     ["--tunnel", "--no-browser", "--qr-port", "0"],
     {},
@@ -203,7 +203,7 @@ test("parseRelayCliArgs & startRelayLocalCompanion handle --tunnel / --qr / --pu
   let stoppedTunnel = false;
   const token = "companion-viewer-tok-9876543210abcdef";
   const companion = await localQr.startRelayLocalCompanion({
-    cfg: { localPort: 7001, viewerPort: 7002, viewerToken: token, serverName: "HomeMac" },
+    cfg: { localPort: 7001, viewerPort: 7002, viewerToken: token, serverName: "HomeMac", viewerHost: "0.0.0.0" },
     cli: parsed,
     out: (l) => outLines.push(String(l)),
     err: (l) => outLines.push(String(l)),
@@ -231,7 +231,7 @@ test("parseRelayCliArgs & startRelayLocalCompanion handle --tunnel / --qr / --pu
     },
   });
 
-  await new Promise((r) => setTimeout(r, 20));
+  t.after(() => companion.stop());
   assert.ok(companion.win, "local 127.0.0.1 QR window server started");
   const joinedOut = outLines.join("\n");
   assert.ok(joinedOut.includes("http://192.168.50.10:7002/"), "LAN URL printed");
@@ -379,7 +379,8 @@ test("Web #t= hash extraction & takeViewerTokenFromLocation scrub address bar wh
 test("PiApp, LoginContainer, relay/server.js, and Docker deployment files wire local QR & tunnel support cleanly", () => {
   const piApp = fs.readFileSync(path.join(REPO, "ui", "src", "pi", "PiApp.tsx"), "utf8");
   assert.match(piApp, /takeViewerTokenFromLocation/);
-  assert.match(piApp, /relay\.login\(hashJoinToken\)/);
+  const connected = fs.readFileSync(path.join(REPO, "ui", "src", "pi", "PersonalRelay.tsx"), "utf8");
+  assert.match(connected, /relay\.login\(hashJoinToken\)/);
 
   const loginContainer = fs.readFileSync(path.join(REPO, "ui", "src", "pi", "containers", "LoginContainer.tsx"), "utf8");
   assert.match(loginContainer, /autoSubmit:\s*true/);
@@ -494,3 +495,56 @@ test("standalone QR respects a Compose binding and URL-only choice in files and 
     assert(!web.output.includes("embeds the viewer token"))
   }
 })
+
+test("phone addresses follow effective LAN policy, IPv6 listeners and the relay's public origin", async t => {
+  const root = mkTmp(t, "qr-network-")
+  fs.mkdirSync(path.join(root, "relay"))
+  const networkInterfaces = () => ({ wlan0: [
+    {family:"IPv4",internal:false,address:"192.168.12.34"},
+    {family:"IPv6",internal:false,address:"fd01:11::123"},
+  ] })
+  const run = async (file,env={}) => {
+    fs.writeFileSync(path.join(root,"relay/config.json"),JSON.stringify(file))
+    const lines = []
+    const code = await qrCli.main(["--url-only"],{root,env,lanDeps:{networkInterfaces, defaultRouteAddress:""},
+      tailscaleProbe:()=>({running:false}),writeOut:s=>lines.push(s),writeErr:s=>lines.push(s)})
+    return {code,text:lines.join("\n")}
+  }
+  const loopback = {viewerHost:"127.0.0.1", lanPolicy:"private-subnet",allowIpv6Lan:true}
+  for(const result of [
+    await run(loopback), await run({...loopback,viewerHost:"::",lanPolicy:"off"}),
+    await run({viewerHost:"0.0.0.0"},{PI_REMOTE_LAN_POLICY:"off"}),
+  ]){
+    assert.equal(result.code,1)
+    assert.doesNotMatch(result.text,/fd01:11|192\.168\.12\.34/)
+  }
+  const file = {viewerHost:"127.0.0.1",publicUrl:"https://qa.invalid"}
+  assert.match((await run(file)).text,/https:\/\/qa\.invalid/)
+  assert.doesNotMatch((await run(file,{PI_REMOTE_PUBLIC_URL:""})).text,/qa\.invalid/)
+  const wildcard=await run({lanPolicy:"private-subnet"},{PI_REMOTE_ALLOW_IPV6_LAN:"true"})
+  assert.equal(wildcard.code,0)
+  assert.match(wildcard.text,/fd01:11/)
+  assert.match(wildcard.text,/192\.168\.12\.34/)
+})
+
+test("manual, app and fragment links agree on encoded whitespace, control codes and team-only credentials", () => {
+  const reserved = "ptm1." + "1".repeat(32) + ".fixture";
+  for (const encoded of [
+    ...Array.from({ length: 32 }, (_, n) => "left" + encodeURIComponent(String.fromCharCode(n)) + "right"),
+    "left%7Fright", "left%20right", "left%E3%80%80right", reserved.replace("p", "%70"),
+  ]) {
+    for (const url of [
+      "https://relay.example/#t=" + encoded, "https://relay.example/?token=" + encoded,
+      "pi-remote://connect?url=https%3A%2F%2Frelay.example&token=" + encoded,
+    ]) assert.deepEqual(Object.keys(parseRelayInput(url)), ["error"]);
+    assert.deepEqual(extractViewerTokenFromHash("#t=" + encoded + "&pair=K7Q4MX2P"), {
+      token: "", restHash: "pair=K7Q4MX2P",
+    });
+  }
+  const valid = "a+b/c==";
+  const url = localQr.buildAppDeepLink("https://relay.example", { viewerToken: valid, serverName: "工作 🧭" });
+  assert.equal(parseRelayInput(url).token, valid);
+  assert.equal(parseRelayInput(url).name, "工作 🧭");
+  assert.equal(extractViewerTokenFromHash("#t=" + encodeURIComponent(valid)).token, valid);
+  assert.equal(parseRelayInput("https://relay.example/#t=" + valid).token, valid);
+});

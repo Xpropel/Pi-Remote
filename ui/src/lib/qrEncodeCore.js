@@ -1,5 +1,5 @@
 /* Vendored qrcode-generator 1.4.4 (MIT, Kazuhiko Arase) as ESM for UI QR generation. */
-/* eslint-disable */
+/* Local edits mark unused interface parameters and parenthesize immediate calls. */
 //---------------------------------------------------------------------
 //
 // QR Code Generator for JavaScript
@@ -946,7 +946,7 @@ var qrcode = function() {
       case QRMaskPattern.PATTERN000 :
         return function(i, j) { return (i + j) % 2 == 0; };
       case QRMaskPattern.PATTERN001 :
-        return function(i, j) { return i % 2 == 0; };
+        return function(i, _j) { return i % 2 == 0; };
       case QRMaskPattern.PATTERN010 :
         return function(i, j) { return j % 3 == 0; };
       case QRMaskPattern.PATTERN011 :
@@ -1617,7 +1617,7 @@ var qrcode = function() {
       return _mode;
     };
 
-    _this.getLength = function(buffer) {
+    _this.getLength = function(_buffer) {
       return _data.length;
     };
 
@@ -1674,7 +1674,7 @@ var qrcode = function() {
       return _mode;
     };
 
-    _this.getLength = function(buffer) {
+    _this.getLength = function(_buffer) {
       return _data.length;
     };
 
@@ -1738,7 +1738,7 @@ var qrcode = function() {
       return _mode;
     };
 
-    _this.getLength = function(buffer) {
+    _this.getLength = function(_buffer) {
       return _bytes.length;
     };
 
@@ -1764,13 +1764,13 @@ var qrcode = function() {
     if (!stringToBytes) {
       throw 'sjis not supported.';
     }
-    !function(c, code) {
+    (function(c, code) {
       // self test for sjis support.
       var test = stringToBytes(c);
       if (test.length != 2 || ( (test[0] << 8) | test[1]) != code) {
         throw 'sjis not supported.';
       }
-    }('\u53cb', 0x9746);
+    })('\u53cb', 0x9746);
 
     var _bytes = stringToBytes(data);
 
@@ -1780,7 +1780,7 @@ var qrcode = function() {
       return _mode;
     };
 
-    _this.getLength = function(buffer) {
+    _this.getLength = function(_buffer) {
       return ~~(_bytes.length / 2);
     };
 
@@ -2249,7 +2249,7 @@ var qrcode = function() {
 }();
 
 // multibyte support
-!function() {
+(function() {
 
   qrcode.stringToBytesFuncs['UTF-8'] = function(s) {
     // http://stackoverflow.com/questions/18729405/how-to-convert-utf8-string-to-byte-array
@@ -2286,5 +2286,5 @@ var qrcode = function() {
     return toUTF8Array(s);
   };
 
-}();
+})();
 export default qrcode;

@@ -6,6 +6,7 @@
  */
 
 import { t, tpl } from "../i18n/index.ts"
+import { LOCAL_ECHO_CIDS_MAX } from "./relayTypes.ts"
 export type RemoteQueueSegment = "steer" | "follow_up"
 export type RemoteQueueStatus = "pending" | "injected" | "failed"
 
@@ -126,6 +127,56 @@ export function parseRemoteQueueState(event: unknown): RemoteQueueState | null {
   }
   const rev = finiteNumber(event.rev)
   return { rev: rev != null && rev >= 0 ? Math.floor(rev) : 0, items }
+}
+
+export type QueueEcho = Pick<RemoteQueueItem, "id" | "status" | "textHash" | "error"> & {
+  unversionedText?: string; complete: boolean
+}
+
+/** A preview and a full edit can describe the same version. Apply the
+ * full text once, never degrade it to a preview, and never retain another
+ * copy of a versioned prompt just to skip redundant transcript scans. */
+export function changedQueueEchoes(
+  items: readonly RemoteQueueItem[], local: ReadonlySet<string>, seen: Map<string, QueueEcho>,
+): RemoteQueueItem[] {
+  const updates: RemoteQueueItem[] = []
+  if (!local.size) return updates
+  for (const item of items) {
+    const { cid, id, status, textHash, error } = item
+    if (!cid || !local.has(cid)) continue
+    const unversionedText = textHash ? undefined : item.text
+    const previous = seen.get(cid)
+    if (previous?.id === id && previous.status === status && previous.error === error &&
+      previous.textHash === textHash && previous.unversionedText === unversionedText &&
+      (previous.complete || item.truncated)) continue
+    seen.delete(cid)
+    seen.set(cid, { id, status, error, textHash, unversionedText, complete: !item.truncated })
+    updates.push(item)
+  }
+  while (seen.size > LOCAL_ECHO_CIDS_MAX) {
+    const oldest = seen.keys().next().value
+    if (oldest === undefined) break
+    seen.delete(oldest)
+  }
+  return updates
+}
+
+/** A state frame can arrive on either side of the edit reply. Use the
+ * submitted body only for that confirmed version. Never put the full text
+ * into the bounded queue snapshot or overwrite a newer edit or removal. */
+export function confirmedQueueEdit(
+  before: RemoteQueueState, current: RemoteQueueState, id: string, text: string, result: unknown,
+): RemoteQueueItem | null {
+  if (!isRecord(result) || result.ok !== true || typeof result.rev !== "number" ||
+    !Number.isSafeInteger(result.rev) || result.rev <= before.rev || current.rev < before.rev) return null
+  const saved = parseItem(result.item)
+  if (!saved?.cid || !saved.textHash || saved.id !== id || saved.status !== "pending") return null
+  const source = before.items.find(item => item.id === id)
+  const latest = current.items.find(item => item.id === id)
+  if (source?.status !== "pending" || source.cid !== saved.cid || latest?.status !== "pending" || latest.cid !== saved.cid) return null
+  if (current.rev >= result.rev && latest.textHash !== saved.textHash) return null
+  if (saved.truncated ? saved.textLen !== text.length || !text.startsWith(saved.text) : saved.text !== text) return null
+  return { ...saved, text, truncated: false, textLen: text.length }
 }
 
 export function remoteQueuePendingCount(items: readonly RemoteQueueItem[]): number {

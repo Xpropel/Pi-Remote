@@ -1,7 +1,7 @@
 import type { ComponentProps } from "react"
 import { ContextMenu as ContextMenuPrimitive, DropdownMenu as DropdownMenuPrimitive } from "radix-ui"
 import { cn } from "@/lib/utils"
-import { useMenuContext } from "./MenuSurface"
+import { useMenuContext } from "./context"
 
 export type MenuLabelProps = ComponentProps<"div">
 

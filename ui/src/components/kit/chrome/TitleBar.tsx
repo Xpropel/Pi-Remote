@@ -18,7 +18,7 @@ import { GhostIconButton } from "@/components/kit/controls/GhostIconButton"
 /**
  * main: title + source icon + trailing ... and split (#1 #3 #5 #6 #7 #9 #12 #15 #21 #28);
  * empty: no title, trailing IDE ↗ + ... + split (#2);
- * chat-pane: left pane top bar when sidebar is collapsed, traffic lights + sidebar toggle (optional blue badge) + search + title + trailing + and ... (#4 #14 #25 #26 #27);
+ * chat-pane: left pane top bar when sidebar is collapsed, sidebar toggle (optional blue badge) + search + title + trailing + and ... (#4 #14 #25 #26 #27);
  * minimal: only trailing split (#29 Marketplace).
  */
 export type TitleBarVariant = "main" | "empty" | "chat-pane" | "minimal"
@@ -42,8 +42,6 @@ export interface TitleBarProps extends Omit<ComponentProps<"div">, "title"> {
   onHoverCardOpenChange?: (open: boolean) => void
   /** chat-pane: blue square badge on top-right of sidebar toggle ("2" in #14 #25 #26 #27, meaning TBD) */
   badge?: ReactNode
-  /** chat-pane: muted traffic lights; follows outer AppWindow when omitted */
-  inactive?: boolean
   /** main / empty / minimal: whether to show trailing split button (default true; omitted in #5 middle pane) */
   showPanelToggle?: boolean
   /** Trailing actions, replacing the default button group */
@@ -124,7 +122,6 @@ export function TitleBar({
   defaultHoverCardOpen,
   onHoverCardOpenChange,
   badge,
-  inactive,
   showPanelToggle = true,
   actions,
   titleMaxWidth = 213,

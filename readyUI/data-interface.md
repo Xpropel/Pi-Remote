@@ -1,16 +1,10 @@
-# pi Terminal Data Interface Specification (Streaming)
+# Historical Pi streaming interface through protocol 4
 
-> For readyUI component development. This document defines the complete format of **all streaming data seen by mobile/web clients**:
-> **identical** to using pi manually in a local terminal — thinking process, tool calls, task queues, retries, and compaction, nothing omitted.
->
-> Data pipeline: `local pi (official CLI) -> pi-remote-sync extension -> relay(7001) -> relay(7002) -> your UI`
->
-> **Current version v3.1** (2026-10-08): merges devices / connection windows / session manifests on top of v3 (incremental design in `DOC/50-protocol-delta.md`). Read the v3.1 subsection in §0 first. Existing frames retain v3 semantics except where noted in that subsection and body text.
-> Reference implementations: `ui/src/relay/sync.ts` (snapshot/event alignment rules), `ui/src/relay/commands.ts` (command timeouts and retries).
+> **Archived reference.** The personal relay accepts protocol 5 only. The handshake, capabilities, commands and data frames below belong to earlier releases. Use [personal relay synchronization](../protocol/relay-sync.md), [the data API](../DOC/personal-data-api.md) and the [executable codecs](../protocol/personal.mts) when working on viewers. The [team service](../DOC/team-api.md) has a separate API.
 
 ---
 
-## 0. Version Updates (Frontend Must-Read)
+## 0. Version history
 
 ### v4 (Handshake / Error Codes / Message IDs / Device Tokens - 2026-10-09, Round 1)
 
@@ -150,7 +144,7 @@ Use `get_projection` for full context and `get_system_prompt` for the system pro
 - **New `usage_state` downlink frame** (§4.7.1): pi TUI footer data ("context usage + cumulative tokens and cost") now **pushes live** to the UI — after each assistant message ends, compaction ends, turn settles, and session binds (skipped when payload unchanged); sent alongside snapshot on `subscribe`, so status bars **require no polling**
   - Contents: `tokens{input,output,cacheRead,cacheWrite,total}` (incl. cache read/write), `cost`, `usageByKind` (non-message usage grouped by kind, e.g. `cache_warm`), `costByModel` (per `provider/model`, matching terminal `/session`), `contextUsage` (official `ctx.getContextUsage()`)
 - **`get_session_stats` accounting aligned with official pi** (previously undercounted three sources): any message carrying usage such as `toolResult` (nested tool calls), `compaction` / `branch_summary` entry usage (summary generation cost), and `usage` entries (previously counted without kind breakdown)
-- **`get_context_usage` shape confirmed**: `{tokens, contextWindow, percent}` (`percent` is a 0-1 fraction; `tokens`/`percent` may briefly be `null` right after compaction — official semantics)
+- **`get_context_usage` shape confirmed**: `{tokens, contextWindow, percent}` (`percent` uses percentage points (100 means full); `tokens`/`percent` may briefly be `null` right after compaction — official semantics)
 - 49/49 E2E passed (incl. live `usage_state` pushes and `get_session_stats` breakdowns)
 
 ### v2.6 (bash Defect Fix: Output Enters Model Context - 2026-10-08)
@@ -230,7 +224,10 @@ All envelopes consumed by the UI are JSON text frames (see §3):
 | `room_state` / `room_list` / `room_offline` | Room metadata (busy/idle, online, room add/remove) | §4 |
 | `usage_state` | Live terminal footer data (cumulative tokens/cost/cache/context, split by kind and model) | §4.7.1 |
 | `command_accepted` / `ack` | Command acceptance receipt (with authoritative timeout) and return value (model switch, thinking level, regenerate, settings...) | §4.9 / §4.11 |
-| `session_list` | Response to `get_sessions`: a device's session manifest (readable even while window is disconnected; matched by `id`, 10s timeout) | §4.2.1 |
+| `session_list` | Device session index, available even if attach is offline | §4.2.1 |
+| `session_matches` | Temporary title, workspace and plaintext preview search results | [Personal data API](../DOC/personal-data-api.md#searching-the-session-index) |
+| `room_delta` | Negotiated roster patch with a required base revision | §4.2 |
+| `session_preview_status` / `session_archive` | On-demand file preview progress, failure or contents | [Personal data API](../DOC/personal-data-api.md) |
 
 Local->relay frames `device_register` and `session_manifest`, relay->local `resend_snapshot`, and unimplemented `device_detach` are not UI envelopes; see §4.12.
 
@@ -368,7 +365,7 @@ Follow the exact wire shape for each case rather than normalizing them into one:
 - `devices[]` is the full roster (incl. currently disconnected devices). Here `online` means **connection window running**, distinct from room `online`. Unregistered rooms map to a synthetic unregistered-device entry (`{id:"unregistered-device", online:false}`; note: current relay uses the sentinel string `"Unregistered device"`).
 - `devices[].latencyMs` (v4 additive field): smoothed device<->relay latency in integer ms, derived from relay keepalive `ping`/`pong` RTT on the device window socket (EMA, new sample weight 0.3, every 30s). **Numeric only when online with at least one pong received**; `null` when offline or before first sample — render as dash, never `0ms`. Same source and shape in `auth_result.devices` and `room_list.devices`; absent on older relays (treat as unavailable).
 - `room_list` without `devices` (old relay): use `rooms` only.
-- Broadcast cadence unchanged: room-set changes, device online/offline, viewer count changes. Active `list_rooms` returns the same frame.
+- `list_rooms` always requests a full roster. With `room.delta` an unsolicited `room_delta` can replace individual devices, rooms or inbox entries. Validate `baseRev` against the last `rosterRev` before applying the changes.
 
 ### 4.2.1 `get_sessions` / `session_list` (viewer query; readable while disconnected)
 
@@ -384,9 +381,10 @@ Follow the exact wire shape for each case rather than normalizing them into one:
   "truncated": false }
 ```
 
-- New response pattern: relay **answers directly** with `id` and **never touches local**. Match by `id`, **10s** timeout.
-- `online` = whether the session is currently an active room (`room.online`); can be `true` only while the window is connected.
-- Tombstone rows omitted. Sorted descending by `updatedAt`. Truncated at `maxSessionsListed` (default 200, §11) with `truncated:true`.
+- The relay reads its index directly. Match the authenticated socket, request ID, reply type and target device. The web client bounds the wait for a query reply.
+- `online` is true for a matching live room. A registered device can still have live Pi rooms after its attach window closes.
+- Tombstones and pending removals are excluded before sorting by `updatedAt` descending and ID ascending. Legacy viewers receive one capped response. With `session.pages`, follow `nextCursor` until null. Conditional versions can omit `sessions` for `unchanged:true` or `changes`. See [the response variants](../DOC/personal-data-api.md).
+- With both `session.search` and `session.pages`, `search_sessions` can start at the first unread row of a device. Keep its `session_matches` cursor separate from the ordinary list.
 - Rows include `deleted` (`false` for live rows); deleted IDs never appear in `sessions`.
 - The device-level `command` allowlist also lists a same-named `get_sessions` (§4.11.1). Doc 50 omitted args/response for `{type:"command", command:"get_sessions"}`, so this spec neither invents those fields nor assigns precedence between the two.
 
@@ -437,7 +435,7 @@ Sent only when busy/idle **flips**. Drives bottom "generating" bar, composer pla
   "cost":0.0021,
   "usageByKind":{"cache_warm":{"count":1,"tokens":{"input":0,"output":0,"cacheRead":50000,"cacheWrite":0,"total":50000},"cost":0.015}},
   "costByModel":{"stepfun/step-5-preview":0.0021},
-  "contextUsage":{"tokens":977,"contextWindow":1024000,"percent":0.000954}
+  "contextUsage":{"tokens":977,"contextWindow":1024000,"percent":0.0954}
 }}
 ```
 
@@ -448,7 +446,7 @@ The pi TUI footer shows "cwd, session, model, context usage, cumulative tokens a
 - `tokens` includes cache read/write (`cacheRead`/`cacheWrite`) directly
 - `usageByKind` splits **non-message usage** by kind (e.g., `cache_warm`; unknown kinds still roll into totals and render verbatim — UI must not reject them)
 - `costByModel` splits cost by `provider/model`: when a virtual model routes to physical models, each physical model's spend is visible (matching terminal `/session`)
-- `contextUsage` = official `ctx.getContextUsage()` (same estimate used by compaction threshold and footer); `percent` is 0-1 fraction; `tokens`/`percent` may briefly be `null` after compaction until the first post-compaction reply reports usage
+- `contextUsage` = official `ctx.getContextUsage()` (same estimate used by compaction threshold and footer); `percent` uses percentage points (100 means full); `tokens`/`percent` may briefly be `null` after compaction until the first post-compaction reply reports usage
 - Pull equivalents: `get_session_stats` (same data + message counts), `get_context_usage` (`contextUsage` only)
 
 ### 4.8 `room_offline`
@@ -859,7 +857,7 @@ Existing `epoch` / `instance` and §4.11.6 rotation rules are unchanged. Additio
 | Incremental | Changed rows only (active switch / rename / throttled turn end / deletion tombstone). Turn-end pushes throttle at `manifestThrottleMs` (default 60000, §11) |
 | `active` | `true` for the locally active session, `false` otherwise (full snapshots clear old active flags) |
 | Monotonic `updatedAt` | Each entry carries local clock; relay drops **older** upserts (prevents stale reconnect frames from overwriting newer state). Logged only (`manifest_stale`, never user-facing) |
-| Truncation | When `sessions` exceeds `maxManifestBatch` (default 200, descending by local `updatedAt`), truncates and sets top-level `truncated:true`. Full manifests may split into multiple frames (`part:i/n`). Current release may send only the latest 200 without splitting |
+| Truncation | The original extension reports the newest 200 sessions and keeps the active entry. With `session.batch` the bridge can send more upserts. Only a complete verified attach scan may infer removals. See the [personal data API](../DOC/personal-data-api.md). |
 | Deletion | IDs in `removed[]` write tombstone rows (`deleted:true`) rather than physically deleting lines |
 
 **Persistence**: `data/accounts/<accountId>/sessions/<deviceId>.jsonl`, one upsert per line (later rows overwrite earlier rows), tombstones retained.

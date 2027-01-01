@@ -23,6 +23,7 @@ const PAGES = {
 }
 const MODEL_DATA_SOURCE = read("ui/src/pi/settings/pages/modelData.ts")
 const APPROVAL_DATA_SOURCE = read("ui/src/pi/settings/pages/approvalData.ts")
+const POLICY = read("ui/src/pi/settings/pages/SessionPolicy.tsx")
 
 /* ------------------------------------------------------------------ */
 /* §4 Models & sessions                                               */
@@ -166,7 +167,7 @@ test("model page: numbers and compaction toggle (thousands separator / missing f
 })
 
 test("model page: design book §4 copy present item-by-item, no ◐ badges, refresh wired to real commands", () => {
-  const source = stripComments(PAGES.model)
+  const source = stripComments(PAGES.model + read("ui/src/pi/settings/pages/ModelCatalog.tsx"))
   assert.match(source, /data-settings-page="model"/)
   assert.match(source, /<SettingsPageTitle title=\{t\("Models & sessions"\)\} \/>/)
 
@@ -199,8 +200,9 @@ test("model page: design book §4 copy present item-by-item, no ◐ badges, refr
   // Writable items (default model / thinking / per-model enable & thinking / provider & model CRUD / compaction) are unlocked; two new-session options write local prefs.
   const bridge = (source.match(/status="bridge"/g) ?? []).length
   assert.equal(bridge, 0, `model page is fully unlocked, no ◐ badges should remain (found ${bridge})`)
-  assert.doesNotMatch(source, /<SettingsRow key=\{model\.key\} title=\{<span style=\{MONO\}>\{model\.label\}<\/span>\} status="bridge">/, "model rows no longer show bridge badges")
-  assert.match(source, /<SettingsRow key=\{model\.key\} title=\{<span style=\{MONO\}>\{model\.label\}<\/span>\}>/, "model rows mount per-model controls and edit/delete actions")
+  assert.match(source, /data-model-id=\{item\.id\}/, "each model has its own edit target")
+  assert.match(source, /enabledModelsPatch\(next\)/)
+  assert.match(source, /modelThinkingLevelsPatch\(next\)/)
   assert.match(source, /ProviderConfigModal/, "model page mounts provider add/edit modal")
   assert.match(source, /ModelConfigModal/, "model page mounts model add/edit modal")
   assert.doesNotMatch(source, /status="reserved"/, "compaction token budgets are now writable and no longer reserved")
@@ -213,26 +215,15 @@ test("model page: design book §4 copy present item-by-item, no ◐ badges, refr
   assert.match(source, /act\.setPref\("newSessionAutoTitle"/)
   assert.doesNotMatch(source, /localStorage/, "page must not read/write storage directly")
 
-  // Refresh model catalog: actually re-sends get_available_models; loading / error / ready=false all have states
-  const refreshRow = source.match(/Refresh model catalog[\s\S]{0,260}?\/>/)?.[0] ?? ""
-  assert.match(refreshRow, /reloadAllCatalog/, "refresh button must trigger full catalog reload")
-  assert.match(source, /modelsQuery\.reload\(\)/, "full catalog reload must re-send modelsQuery")
-  assert.doesNotMatch(refreshRow, /status="reserved"/, "refresh is no longer reserved")
-  assert.match(refreshRow, /disabled=\{!refreshReady \|\| modelsLoading\}/, "disabled when not ready / device offline / loading")
-  assert.match(source, /setLastModels\(\{ key: targetKey, data: modelsQuery\.data \}\)/, "successful response snapshots the current target")
-  assert.match(source, /lastModelsData/, "fall back to snapshot during loading / error")
-  assert.match(source, /still showing the last retrieved list/, "preserve old data and show hint on failure")
-  assert.match(source, /Reading model list/, "loading state shows reading copy")
-
-  // Real commands (Appendix A): get_settings goes through useSettingsDocument; still reads provider / model catalog.
-  for (const command of ["get_provider_auth", "get_available_models"]) {
-    assert.ok(source.includes(command), `model page is missing ${command}`)
-  }
-  assert.match(source, /useSettingsDocument/)
-  assert.match(source, /settings_set|useSettingsWriter/)
-  assert.match(source, /settingsCommandsReady/)
-  assert.doesNotMatch(source, /set_active_tools|set_model|set_thinking_level/, "model page does not write active session model / tools")
-  assert.match(source, /SettingsStatusDot/)
+  // The settings catalog does not contact providers on its own.
+  const pages = read("ui/src/pi/settings/pages/useComputerModels.ts")
+  assert.match(source, /disabled=\{data\.loading\} onClick=\{data\.reload\}/)
+  assert.match(source, /Reading model list/)
+  assert.match(pages, /client\.providers\(target/)
+  assert.match(pages, /client\.list\(target/)
+  assert.match(pages, /extendCatalog\(before, page\)/)
+  assert.doesNotMatch(pages, /\.discover\(/)
+  assert.doesNotMatch(source, /get_provider_auth|get_available_models|get_models_config|set_model|set_thinking_level/)
   assert.match(source, /SettingsSwitch/)
   assert.match(source, /SettingsRadioGroup/)
   assert.doesNotMatch(source, /SettingsPlaceholder/, "placeholder component should be retired")
@@ -242,22 +233,17 @@ test("model page: design book §4 copy present item-by-item, no ◐ badges, refr
 /* §5 Approval & execution                                            */
 /* ------------------------------------------------------------------ */
 
-test("approval page: brief and permission policy copy from design book §5 (no reserved placeholders)", () => {
-  assert.match(approvalData.APPROVAL_BRIEF, /pi doesn't have Codex-style permission levels/)
-  assert.doesNotMatch(approvalData.APPROVAL_BRIEF, /design placeholder|reserved/i)
-  assert.match(approvalData.APPROVAL_BRIEF, /tool_call permission gate and project trust/)
+test("approval settings start with no implicit command exceptions and retain explicitly saved local rules", async () => {
+  const { createDefaultSettingsPrefs, parseSettingsLocal } = await import("../ui/src/pi/settings/model.ts")
+  const defaults = createDefaultSettingsPrefs()
+  assert.deepEqual(defaults.approvalAllowlist, [])
+  const prefs = { ...defaults, approvalScope: "read-only", approvalAllowlist: ["git status"] }
+  const saved = parseSettingsLocal(JSON.stringify({ v: 1, prefs, updatedAt: 10 }))
+  assert.deepEqual(saved.prefs.approvalAllowlist, ["git status"])
+  assert.equal(saved.prefs.approvalScope, "read-only")
+})
 
-  assert.deepEqual(
-    approvalData.APPROVAL_ASK_OPTIONS.map((option) => [option.label, option.description]),
-    [
-      ["Ask every time", "Ask for confirmation before commands and tool calls"],
-      ["Auto-approve allowlisted commands", "Run allowlisted commands directly; ask about all others"],
-      ["Never ask", "Run everything directly"],
-    ],
-  )
-  assert.equal(approvalData.APPROVAL_ASK_OPTIONS[2].note, "High risk; only recommended in a trusted environment")
-  assert.equal(approvalData.APPROVAL_ASK_DEFAULT, "ask")
-
+test("approval trust, session scope and tools use distinct controls", () => {
   assert.deepEqual(
     approvalData.APPROVAL_TRUST_OPTIONS.map((option) => option.label),
     ["Ask before opening a new project", "Always trust", "Never trust"],
@@ -272,12 +258,6 @@ test("approval page: brief and permission policy copy from design book §5 (no r
       ["Full access", "Can modify any file on the device"],
     ],
   )
-  assert.equal(approvalData.APPROVAL_SCOPE_OPTIONS[2].note, "Must be unlocked below first")
-  assert.equal(approvalData.APPROVAL_SCOPE_DEFAULT, "workspace")
-  assert.equal(approvalData.APPROVAL_UNLOCK_LABEL, "Allow “Full Access” and “Never Ask”")
-  assert.equal(approvalData.APPROVAL_UNLOCK_DESCRIPTION, "When enabled, the high-risk levels in the two groups above become selectable, to prevent accidental activation")
-  assert.deepEqual([...approvalData.APPROVAL_ALLOWLIST], ["git status", "cat *", "npm run test"])
-  assert.equal(approvalData.APPROVAL_ALLOWLIST_NOTE, "Commands on the list are automatically approved according to the policy above, and are still recorded in the session.")
   assert.match(approvalData.APPROVAL_TOOLS_NOTE, /apply only to the current session/)
   assert.match(approvalData.APPROVAL_TOOLS_NOTE, /Disabled tools aren't passed to the model; this is separate from “What it can access” above\./)
 })
@@ -353,31 +333,25 @@ test("approval page: available tools map to real tool names; toggling changes on
   assert.deepEqual(approvalData.toolsFromResponse({}, ["read", "bash"]), ["read", "bash"])
 })
 
-test("approval page: five groups + available tools present item-by-item, no reserved placeholders / ● live write bridge", () => {
+test("session policy is an explicit room edit, separate from project trust and active tools", () => {
   const source = stripComments(PAGES.approval)
+  const policy = stripComments(POLICY)
   assert.match(source, /data-settings-page="approval"/)
-  assert.match(source, /<SettingsPageTitle[\s\S]*?title=\{t\("Approval & execution"\)\}/)
-
-  assert.match(source, /tooltip=\{t\("Enforce execution boundaries through the extended tool_call permission gate and project trust/, "approval page explanation lives in the title tooltip")
-  assert.doesNotMatch(source, /role="note"/, "approval page removed redundant top/bottom note blocks")
-  for (const label of ["When to ask", "Project trust", "What can it access?", "High-risk unlock", "Auto-approve command list", "Available tools"]) {
-    assert.ok(source.includes(label), `approval page missing group: ${label}`)
+  assert.match(source, /<SessionPolicy \/>/)
+  for (const label of ["Tool execution approval gate", "What can it access?", "High-risk unlock", "Auto-approve command list", "Save session policy"]) {
+    assert.ok(policy.includes(label), label)
   }
-  for (const copy of ["Add command", "Off by default"]) {
-    assert.ok(source.includes(copy) || APPROVAL_DATA_SOURCE.includes(copy), `approval page missing copy: ${copy}`)
-  }
-  assert.match(source, /Enable browser identity in “Devices”/, "identity hint should point to the Devices page")
-  assert.doesNotMatch(source, /Enable browser identity in “General”/)
-  assert.doesNotMatch(source, /Allow internet|Web search|status="reserved"/, "removed dead sandbox reserved switches")
-  assert.match(source, /APPROVAL_ASK_OPTIONS/)
+  assert.match(policy, /Enable browser identity in “Devices”/)
+  assert.doesNotMatch(policy, /Enable browser identity in “General”/)
+  assert.doesNotMatch(read("ui/src/pi/hooks/PiSettingsHost.tsx"), /set_approval_policy/)
+  assert.doesNotMatch(policy, /localStorage|act\.setPref/)
   assert.match(source, /APPROVAL_TRUST_OPTIONS/)
-  assert.match(source, /APPROVAL_SCOPE_OPTIONS/)
-  assert.match(source, /approvalAllowlist/)
+  assert.match(policy, /APPROVAL_SCOPE_OPTIONS/)
+  assert.match(policy, /validateAllowlistCommand/)
   assert.match(source, /APPROVAL_TOOLS_NOTE/)
   assert.match(source, /APPROVAL_TRUST_NOTE/)
 
   assert.equal((source.match(/status="reserved"/g) ?? []).length, 0)
-  // Default project trust uses settings_set; current project state stays read-only; ask/scope/unlock/allowlist use local prefs & set_approval_policy.
   assert.match(source, /useSettingsWriter/)
   assert.match(source, /defaultProjectTrustPatch/)
   assert.match(source, /effectiveProjectTrustOf/)
@@ -393,11 +367,6 @@ test("approval page: five groups + available tools present item-by-item, no rese
   assert.match(source, /act\.notify/)
   assert.doesNotMatch(source, /save button|Cancel<\/button>|Confirm<\/button>/i)
   assert.doesNotMatch(source, /localStorage/, "page must not read/write storage directly")
-  assert.match(source, /validateAllowlistCommand/)
-  assert.match(source, /approvalAllowlist/)
-
-  // Add command and allowlist are wired for read/write
-  assert.match(source, /<SettingsActionRow[\s\S]*?title=\{t\("Add command"\)\}/)
   assert.doesNotMatch(source, /SettingsPlaceholder/)
 })
 
@@ -481,25 +450,14 @@ test("shared invariants: scoped, no literal colors, no overlay leftovers, correc
     [],
     "model page should not write setPref keys other than new-session local preferences",
   )
-  const approvalPrefMatches = [...stripComments(PAGES.approval).matchAll(/act\.setPref\("([^"]+)"/g)].map((m) => m[1])
-  assert.deepEqual(
-    approvalPrefMatches.filter(
-      (k) =>
-        k !== "approvalUseAllowlist" &&
-        k !== "approvalScope" &&
-        k !== "approvalUnlockHighRisk" &&
-        k !== "approvalAllowlist",
-    ),
-    [],
-    "approval page should not write setPref keys other than gate / scope / high-risk unlock / allowlist policy",
-  )
+  assert.doesNotMatch(stripComments(PAGES.approval + POLICY), /act\.setPref\(/, "session policy never overwrites browser defaults")
 })
 
 test("centralized copy constants: model / approval design copy lives in testable data modules", () => {
   assert.match(MODEL_DATA_SOURCE, /MODEL_THINKING_LEVELS_COPY/)
   assert.match(MODEL_DATA_SOURCE, /MODEL_COMPACTION_DEFAULTS/)
   assert.match(MODEL_DATA_SOURCE, /MODEL_PROVIDER_MODEL_LIMIT = 3/)
-  assert.match(APPROVAL_DATA_SOURCE, /APPROVAL_BRIEF/)
+  assert.match(APPROVAL_DATA_SOURCE, /APPROVAL_SCOPE_OPTIONS/)
   assert.match(APPROVAL_DATA_SOURCE, /APPROVAL_TOOL_SPECS/)
   assert.doesNotMatch(MODEL_DATA_SOURCE, COLOR_RE)
   assert.doesNotMatch(APPROVAL_DATA_SOURCE, COLOR_RE)
@@ -583,4 +541,19 @@ test("conversation trio: dual-writes both PiPrefs and legacy keys, matching popo
     { kind: "pref", key: "approvalGateTier", value: "list" },
     { kind: "legacy", patch: { approvalGateTier: "list" } },
   ])
+})
+
+test("model cycling keeps another provider when an ID itself contains a provider path", () => {
+  const selected = ["one/two/id", "two/id", "one/other"]
+  assert.deepEqual(modelData.toggledEnabledModelsOf([], selected, "one/two/id", false), selected.slice(1))
+  assert.deepEqual(modelData.toggledEnabledModelsOf([], selected, "ONE/OTHER", false), selected.slice(0, 2))
+  assert.deepEqual(modelData.toggledEnabledModelsOf([], selected, "One/Other", true), selected)
+  assert.equal(modelData.modelCycleOf(null).kind, "all")
+  assert.equal(modelData.modelCycleOf([]).kind, "all")
+  for (const pattern of ["one/*", "model", "one/a?b", "one/[ab]", "one/model:high", "one/shared:off"]) {
+    assert.equal(modelData.modelCycleOf(["two/id", pattern]).kind, "rules")
+  }
+  const cycle = modelData.modelCycleOf(["One/Name", "two/group/id", "three/id:free"])
+  assert.equal(cycle.kind, "selected")
+  assert.deepEqual([...cycle.keys], ["one/name", "two/group/id", "three/id:free"])
 })

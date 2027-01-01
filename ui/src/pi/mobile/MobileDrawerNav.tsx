@@ -1,10 +1,14 @@
+import { OlderSessions } from "../sidebar/components/OlderSessions"
+import { SessionRows, type RowPosition } from "../sidebar/components/SessionRows"
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { PI_SIDEBAR_COPY, type PiSidebarSession } from "../sidebar/types.ts"
 import { usePiMotion } from "../hooks/useReducedMotion.ts"
-import { MOBILE_GROUP_TONE_LABEL, mobileGroupToneOf } from "./groupTone.ts"
+import { MOBILE_GROUP_TONE_LABEL, mobileGroupToneOf, mobileSessionMarkerOf } from "./groupTone.ts"
 import { IconArchive, IconChevronDown, IconCompose, IconFolder, IconInbox, IconMonitor, IconPin, IconSearch, IconSettings } from "./icons"
 import { LongPressCard } from "./LongPressCard"
-import { MobileDeviceMenu, useMobileDeviceMenu } from "./MobileListHome"
+import { useMobileLayer } from "./layers"
+import { MobileDeviceMenu } from "./MobileListHome"
+import { useMobileDeviceMenu } from "./useMobileDeviceMenu"
 import type { PiMobileNavProps } from "./types.ts"
 import { t, tpl } from "../../i18n/index.ts"
 
@@ -35,6 +39,8 @@ export function MobileDrawerNav({
     setPreview({ session, rect: rect ?? null })
   }, [])
   const asideRef = useRef<HTMLElement>(null)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const previousTop = useRef(0)
   const { sheetSlide } = usePiMotion()
   /*
    * Closing phase (anim audit B2b): a close request no longer unmounts the
@@ -47,7 +53,7 @@ export function MobileDrawerNav({
    */
   const [phase, setPhase] = useState<"open" | "closing" | "closed">(open ? "open" : "closed")
   const interactive = phase === "open"
-  const dev = useMobileDeviceMenu(data, actions, interactive)
+  const { wrapRef, triggerRef, closeIfOpen, activeDevice, online, open: menuOpen, toggle, dismiss, onTriggerKeyDown } = useMobileDeviceMenu(data, actions, interactive)
   const phaseRef = useRef(phase)
   const onCloseRef = useRef(onClose)
   const slideRef = useRef(sheetSlide)
@@ -64,7 +70,8 @@ export function MobileDrawerNav({
   }, [])
   const beginClose = useCallback(() => {
     if (phaseRef.current !== "open") return
-    dev.closeIfOpen()
+    previousTop.current = scrollRef.current?.scrollTop ?? 0
+    closeIfOpen()
     if (!slideRef.current) {
       finishClose()
       return
@@ -72,8 +79,17 @@ export function MobileDrawerNav({
     phaseRef.current = "closing"
     setPhase("closing")
     closeTimerRef.current = window.setTimeout(finishClose, DRAWER_CLOSE_MS)
-  }, [dev.closeIfOpen, finishClose])
+  }, [closeIfOpen, finishClose])
   const beginCloseRef = useRef(beginClose)
+  useMobileLayer(interactive, beginClose)
+  useLayoutEffect(() => {
+    const scroll = scrollRef.current
+    if (!interactive || !scroll || !previousTop.current) return
+    const top = previousTop.current
+    queueMicrotask(() => {
+      if (scroll === scrollRef.current) scroll.scrollTop = top
+    })
+  }, [interactive])
   useLayoutEffect(() => {
     beginCloseRef.current = beginClose
   })
@@ -135,18 +151,23 @@ export function MobileDrawerNav({
       previous?.focus?.()
     }
   }, [interactive])
+  const pick = useCallback((sessionKey: string) => {
+    onOpenSession(sessionKey)
+    beginClose()
+  }, [onOpenSession, beginClose])
+  const menuKey = preview?.session.key
+  const renderRow = useCallback((session: PiSidebarSession, position?: RowPosition) => (
+    <DrawerSessionRow key={session.key} session={session} position={position}
+      menuOpen={menuKey === session.key} onOpen={pick} onLongPress={openPreview} />
+  ), [menuKey, pick, openPreview])
+  if (phase === "closed") return null
   const pinnedGroup = data.groups.find((group) => group.kind === "pinned")
   const workspaceGroups = data.groups.filter((group) => group.kind !== "pinned" && group.kind !== "archive")
   const showInbox = typeof data.inboxCount === "number" && !!actions.openInbox
   const inboxCount = data.inboxCount ?? 0
-  const pick = (sessionKey: string) => {
-    onOpenSession(sessionKey)
-    beginClose()
-  }
-  if (phase === "closed") return null
   return (
     <div className="pm-drawer-layer" data-pi-mobile-mode={mode} data-pi-mobile-surface="P11-MOB-02" data-closing={phase === "closing" ? "" : undefined}>
-      <button type="button" className="pm-drawer-mask" aria-label={t("Close sidebar")} onClick={beginClose} />
+      <button type="button" className="pm-drawer-mask" data-pi-mobile-drawer-close="" aria-label={t("Close sidebar")} onClick={beginClose} />
       <aside ref={asideRef} className="pm-drawer" role="dialog" aria-modal="true" aria-label={t("Sidebar")} data-pi-mobile-surface="P11-MOB-03">
         <div className="pm-drawer-head">
           <span className="pm-topbar-title">Pi-Remote</span>
@@ -156,29 +177,30 @@ export function MobileDrawerNav({
             </button>
           ) : null}
         </div>
-        <div className="pm-drawer-scroll">
-          <div ref={dev.wrapRef} className="pm-drawer-device-wrap">
+        <div ref={scrollRef} className="pm-drawer-scroll">
+          <div ref={wrapRef} className="pm-drawer-device-wrap">
             <button
-              ref={dev.triggerRef}
+              ref={triggerRef}
               type="button"
               className="pm-drawer-device"
-              aria-expanded={dev.open}
+              onKeyDown={onTriggerKeyDown}
+              aria-expanded={menuOpen}
               aria-haspopup="menu"
-              aria-label={tpl`Switch device: current ${dev.activeDevice?.name ?? t("Local")}`}
-              onClick={() => dev.toggle(!dev.open)}
+              aria-label={tpl`Switch device: current ${activeDevice?.name ?? t("Local")}`}
+              onClick={() => toggle(!menuOpen)}
             >
               <IconMonitor size={19} />
-              <span className="pm-device-name">{dev.activeDevice?.name ?? t("Local")}</span>
-              <span className="pm-online-dot" data-online={dev.online ? "" : undefined} aria-label={dev.online ? t("Online") : t("Offline")} />
+              <span className="pm-device-name">{activeDevice?.name ?? t("Local")}</span>
+              <span className="pm-online-dot" data-online={online ? "" : undefined} aria-label={online ? t("Online") : t("Offline")} />
               <IconChevronDown size={15} className="pm-device-chevron" />
             </button>
-            {dev.open ? (
+            {menuOpen ? (
               <MobileDeviceMenu
                 data={data}
                 actions={actions}
-                activeDeviceId={dev.activeDevice?.id}
+                activeDeviceId={activeDevice?.id}
                 menuClassName="pm-drawer-device-menu"
-                onClose={() => dev.toggle(false)}
+                onClose={dismiss}
                 onLeave={beginClose}
               />
             ) : null}
@@ -236,9 +258,7 @@ export function MobileDrawerNav({
                 <IconPin size={14} />
                 <span>{pinnedGroup.label}</span>
               </div>
-              {pinnedGroup.sessions.map((session) => (
-                <DrawerSessionRow key={session.key} session={session} selected={session.selected} onOpen={pick} onLongPress={openPreview} />
-              ))}
+              <SessionRows className="pm-drawer-sessions" sessions={pinnedGroup.sessions} render={renderRow} />
             </section>
           ) : null}
           <section className="pm-drawer-section" aria-label={archiveView ? t("Archived") : t("Workspace")}>
@@ -265,11 +285,9 @@ export function MobileDrawerNav({
                     <span className="pm-workspace-name">{group.label}</span>
                     {tone !== "idle" ? <span className="pm-group-tone" data-tone={tone} role="img" aria-label={MOBILE_GROUP_TONE_LABEL[tone]} /> : null}
                   </button>
-                  {!group.collapsed
-                    ? group.sessions.map((session) => (
-                        <DrawerSessionRow key={session.key} session={session} selected={session.selected} onOpen={pick} onLongPress={openPreview} />
-                      ))
-                    : null}
+                  {!group.collapsed && group.sessions.length > 0 ? (
+                    <SessionRows className="pm-drawer-sessions" sessions={group.sessions} render={renderRow} />
+                  ) : null}
                   {/* D-3: rows past the per-group cap need a visible way in. */}
                   {!group.collapsed && actions.toggleExpanded && group.more != null && group.more > 0 ? (
                     <button type="button" className="pm-group-more" onClick={() => actions.toggleExpanded?.(group.id)}>{t("More ")}{group.more}
@@ -282,6 +300,7 @@ export function MobileDrawerNav({
               )
             })}
           </section>
+          <OlderSessions data={data} actions={actions} />
           <div className="pm-drawer-gap" aria-hidden />
         </div>
         <div className="pm-drawer-identity">
@@ -342,12 +361,14 @@ const DRAWER_LONG_PRESS_SLOP = 10
 
 function DrawerSessionRow({
   session,
-  selected,
+  position,
+  menuOpen,
   onOpen,
   onLongPress,
 }: {
   session: PiSidebarSession
-  selected: boolean
+  position?: RowPosition
+  menuOpen: boolean
   onOpen: (sessionKey: string) => void
   onLongPress: (session: PiSidebarSession, rect?: DOMRect) => void
 }) {
@@ -363,6 +384,7 @@ function DrawerSessionRow({
   const timerRef = useRef<number | null>(null)
   const originRef = useRef<{ x: number; y: number } | null>(null)
   const suppressClickRef = useRef(false)
+  const { marker, label } = mobileSessionMarkerOf(session)
   const clearTimer = () => {
     if (timerRef.current != null) window.clearTimeout(timerRef.current)
     timerRef.current = null
@@ -370,25 +392,30 @@ function DrawerSessionRow({
   }
   useEffect(() => clearTimer, [])
   return (
-    <div className="pm-drawer-session">
+    <div {...position} className="pm-drawer-session">
       <button
         type="button"
         className="pm-drawer-session-btn"
         data-pi-row-key={session.id}
-        data-selected={selected ? "" : undefined}
+        data-selected={session.selected ? "" : undefined}
+        data-menu-open={menuOpen ? "" : undefined}
         aria-haspopup="dialog"
+        aria-current={session.selected ? "page" : undefined}
+        aria-keyshortcuts="Shift+F10"
+        aria-description={label}
         aria-label={tpl`${session.title}${session.dateTimeLabel ? ` · ${session.dateTimeLabel}` : ""} (long-press or press Shift+F10 to open the action card)`}
         onClick={() => onOpen(session.key)}
         onClickCapture={(event) => {
           if (!suppressClickRef.current) return
           suppressClickRef.current = false
+          if (event.detail === 0) return // Keyboard or assistive activation
           event.preventDefault()
           event.stopPropagation()
         }}
         onPointerDown={(event) => {
-          if (event.pointerType === "mouse") return
           clearTimer()
           suppressClickRef.current = false
+          if (event.pointerType === "mouse" || !event.isPrimary || event.button !== 0) return
           originRef.current = { x: event.clientX, y: event.clientY }
           const rect = event.currentTarget.getBoundingClientRect()
           timerRef.current = window.setTimeout(() => {
@@ -421,7 +448,7 @@ function DrawerSessionRow({
         }}
       >
         <span className="pm-drawer-slot" aria-hidden>
-          <span className="pm-row-dot" data-marker={session.status.tone !== "idle" ? session.status.tone : session.unread ? "unread" : "idle"}>
+          <span className="pm-row-dot" data-marker={marker}>
             <span className="pm-dot-core" />
           </span>
         </span>

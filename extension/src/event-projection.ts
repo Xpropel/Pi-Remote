@@ -1,13 +1,8 @@
+import { redactDiagText } from "./diag";
+import { compactHistoryMessage } from "./message-view";
 import * as crypto from "node:crypto";
 import { FORWARD_RAW, FRAME_MAX_BYTES, HEAVY_FIELD_CHARS, IMAGE_MAX_CHARS, PARTIAL_TAIL_CHARS, PROTOCOL } from "./constants";
 import { dialogText } from "./dialog-approval";
-
-/** Never forward credentials attached to model endpoints. The runtime
- * keeps the original value. Model metadata is display-only. */
-export function displayModelEndpoint(value: unknown): string | undefined {
-  if (typeof value !== "string" || !value || /[?#@]/.test(value)) return undefined;
-  return value;
-}
 
 /** Official wire shape of a pi Model object (rpc-commands.md §Model object) plus modelId alias
  *  (existing contract is {provider, modelId, name}; the alias supports both conventions). */
@@ -18,7 +13,6 @@ export function toModel(m: any): any {
     name: m.name,
     api: m.api,
     provider: m.provider,
-    baseUrl: displayModelEndpoint(m.baseUrl),
     reasoning: m.reasoning,
     input: m.input,
     contextWindow: m.contextWindow,
@@ -103,6 +97,35 @@ export function projectNotifyEvent(event: any): any {
   return null;
 }
 
+// Provider failures can echo headers or signed URLs. Filter only the
+// diagnostic fields on the wire copy. Never rewrite Pi's session objects,
+// user text, model output, or tool data.
+function providerDiagnostics(value: any): any {
+  if (!value || typeof value !== "object" ||
+      (value.errorMessage == null && value.finalError == null)) return value;
+  let out = value;
+  for (const key of ["errorMessage", "finalError"]) {
+    const field = value[key];
+    if (field == null) continue;
+    const text = typeof field === "string" ? redactDiagText(field) : "Provider error";
+    if (field !== text) {
+      if (out === value) out = { ...value };
+      out[key] = text;
+    }
+  }
+  return out;
+}
+
+function projectedAssistant(message: any): any {
+  return message?.role === "assistant" ? providerDiagnostics(message) : message;
+}
+
+function projectedEntry(entry: any): any {
+  if (entry?.type !== "message") return entry;
+  const message = projectedAssistant(entry.message);
+  return message === entry.message ? entry : { ...entry, message };
+}
+
 function stripPartial(event: any): any {
   if (!event || event.type !== "message_update" || !event.assistantMessageEvent) return event;
   const ame = event.assistantMessageEvent;
@@ -110,6 +133,11 @@ function stripPartial(event: any): any {
   for (const k of Object.keys(ame)) {
     if (k !== "partial") cleanAme[k] = ame[k];
   }
+  if (ame.type === "error") {
+    if (typeof ame.error === "string") cleanAme.error = redactDiagText(ame.error);
+    else if (ame.error) cleanAme.error = providerDiagnostics(ame.error);
+  }
+  if (ame.type === "done" && ame.message) cleanAme.message = projectedAssistant(ame.message);
   return { type: "message_update", usage: event.usage, assistantMessageEvent: cleanAme };
 }
 
@@ -134,11 +162,12 @@ function entryTime(t: any): number {
  *  message as-is; custom_message -> role:"custom"; branch_summary -> branchSummary; compaction -> compactionSummary.
  *  Taking only type:"message" drops custom messages (remote bash output) and summaries that still arrive live via message_end,
  *  causing relay count mismatches and full resets on reconnect. system messages are excluded. */
-export function mirrorMessages(branch: any[]): any[] {
+export function mirrorMessages(branch: any[], ids?: string[]): any[] {
   if (!Array.isArray(branch)) return [];
   const out: any[] = [];
   for (const e of branch) {
     if (!e || typeof e !== "object") continue;
+    const before = out.length;
     if (e.type === "message") {
       const m = e.message;
       if (m && typeof m.role === "string" && m.role !== "system") out.push(addressMirroredMessage(m, e));
@@ -152,6 +181,7 @@ export function mirrorMessages(branch: any[]): any[] {
     } else if (!e.type && typeof e.role === "string" && e.role !== "system") {
       out.push(addressMirroredMessage(e, e));
     }
+    if (ids && out.length > before) ids.push(e.id);
   }
   return out;
 }
@@ -380,17 +410,12 @@ export function addressEntryImages(entry: any): any {
 /** Mirrored message: add addresses only when message.content is the exact original entry content array
  *  (context_edit / synthetic messages build new arrays whose indices do not match get_image). */
 function addressMirroredMessage(message: any, entry: any): any {
+  message = projectedAssistant(message);
   const entryId = entry && typeof entry.id === "string" ? entry.id : "";
   if (!entryId || !message || typeof message !== "object" || !Array.isArray(message.content)) return message;
   const raw = entryAddressableBlocks(entry);
   if (!raw || message.content !== raw) return message;
   return addressMessageImages(message, entryId);
-}
-
-/** Whether a projected message contains any image block replaced with an omitted placeholder. */
-export function projectedHasOmittedImage(message: any): boolean {
-  if (!message || !Array.isArray(message.content)) return false;
-  return message.content.some((b: any) => b && b.type === "image" && b.omitted === true);
 }
 
 /** Whether a raw message contains any image block with fetchable base64 data. */
@@ -416,7 +441,7 @@ function addressProjectedMessage(message: any, rawContent: any[], entryId: strin
     if (!raw || typeof raw !== "object" || raw.type !== "image") return message;
     if (typeof raw.data !== "string" || !raw.data) continue;
     if (shown.entryId === entryId && shown.blockIndex === i) continue;
-    if (!out) out = message.content.slice();
+    out ??= message.content.slice() as any[];
     out[i] = { ...shown, entryId, blockIndex: i };
   }
   return out ? { ...message, content: out } : message;
@@ -431,7 +456,7 @@ export function addressProjectedFrame(frame: any, rawContent: any[], entryId: st
 
 /** Raw entry: add addressing fields before image shrinking (shrinkDeep spread preserves them). */
 export function shrinkEntryDeep(entry: any): any {
-  return shrinkDeep(addressEntryImages(entry));
+  return shrinkDeep(addressEntryImages(projectedEntry(entry)));
 }
 
 /** Heavy field summary: {omitted:true, kind, length?, chars}. */
@@ -529,6 +554,11 @@ export function projectEvent(event: any): any {
   if (!event || typeof event !== "object") return event;
   const t = event.type;
   switch (t) {
+    case "auto_retry_start":
+    case "auto_retry_end":
+    case "session_compact_failed":
+    case "compaction_end":
+      return capHeavyFields(shrinkDeep(providerDiagnostics(event)), []);
     case "model_select":
       // Registry objects can carry live headers and provider credentials.
       return { type: t, model: toModel(event.model), previousModel: toModel(event.previousModel), source: event.source };
@@ -541,12 +571,12 @@ export function projectEvent(event: any): any {
         const chars = typeof m.content === "string" ? m.content.length : safeLen(m.content);
         return { type: t, message: { role: "system", timestamp: m.timestamp, chars, omitted: true } };
       }
-      const sm = shrinkDeep(m);
+      const sm = shrinkDeep(projectedAssistant(m));
       return sm === m ? event : { ...event, message: sm };
     }
     case "entry_appended": {
       // This event carries an entry id: attach entryId/blockIndex before shrinking images.
-      const entry = event.entry ? addressEntryImages(event.entry) : event.entry;
+      const entry = event.entry ? addressEntryImages(projectedEntry(event.entry)) : event.entry;
       const out = entry === event.entry ? event : { ...event, entry };
       return capHeavyFields(shrinkDeep(out), []);
     }
@@ -557,7 +587,8 @@ export function projectEvent(event: any): any {
         const v = event[k];
         if (k === "context") out.context = summarizeContext(v);
         else if (k === "entries" && Array.isArray(v)) out.entries = { omitted: true, kind: "array", length: v.length };
-        else if (k === "message" || k === "toolResults") out[k] = shrinkDeep(v);
+        else if (k === "message") out[k] = shrinkDeep(projectedAssistant(v));
+        else if (k === "toolResults") out[k] = shrinkDeep(v);
         else out[k] = v;
       }
       return capHeavyFields(out, ["message", "toolResults"]);
@@ -600,7 +631,10 @@ export function projectEvent(event: any): any {
         const { content, cut } = tailContent(pr.content, PARTIAL_TAIL_CHARS);
         const npr: any = { ...pr, content: shrinkDeep(content) };
         if (cut) npr.truncatedHead = true;
-        if ("details" in npr && safeLen(npr.details) > HEAVY_FIELD_CHARS) npr.details = summarizeField(npr.details, safeLen(npr.details));
+        if ("details" in npr) {
+          const chars = safeLen(npr.details);
+          if (chars > HEAVY_FIELD_CHARS) npr.details = summarizeField(npr.details, chars);
+        }
         return { ...event, partialResult: npr };
       }
       return capHeavyFields(event, []);
@@ -686,18 +720,6 @@ export function mergeableDelta(ev: any): boolean {
   return true;
 }
 
-/** Per-message wire cap: keep the head + truncation marker (preserving the head keeps hashOf unchanged). */
-export const OVERSIZE_STRING_KEEP = 256 * 1024;
-
-export function truncateStringsDeep(v: any, max: number, depth = 0): any {
-  if (typeof v === "string") return v.length > max ? v.slice(0, max) + `\n...[remote mirror truncated ${v.length - max} chars]` : v;
-  if (!v || typeof v !== "object" || depth > 12) return v;
-  if (Array.isArray(v)) return v.map((x) => truncateStringsDeep(x, max, depth + 1));
-  const o: any = {};
-  for (const k of Object.keys(v)) o[k] = truncateStringsDeep(v[k], max, depth + 1);
-  return o;
-}
-
 /** Fallback frame when exceeding the per-frame limit: truncate long message strings, error command results, or keep event type only. */
 export function oversizeFallback(obj: any, bytes: number): any {
   if (!obj || typeof obj !== "object") return null;
@@ -707,7 +729,8 @@ export function oversizeFallback(obj: any, bytes: number): any {
   }
   if (obj.type === "event" && obj.event && typeof obj.event === "object") {
     const ev = obj.event;
-    if (ev.message) return { ...obj, event: { ...ev, message: { ...truncateStringsDeep(ev.message, OVERSIZE_STRING_KEEP), truncated: true } } };
+    if (ev.enc === 1 || ev.message?.enc === 1 || ev.assistantMessageEvent?.enc === 1) return null;
+    if (ev.message) return { ...obj, event: { type: ev.type, message: compactHistoryMessage(ev.message) } };
     // Keep tool card identity fields (without toolCallId the card stays stuck on "running")
     // and small terminal exit/status metadata.
     const keep: any = { type: ev.type, omitted: true, bytes };
@@ -731,9 +754,13 @@ export function queueBody(text: any, images: any): string | null {
   return null;
 }
 
+function queuePreviewText(body: string, limit: number) {
+  return body.length > limit ? body.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "") : body;
+}
+
 /** Clip one queue_update body entry without mutating the full mirrored text. */
 export function clipQueueBody(body: string): string {
-  return body.length > QUEUE_BODY_MAX ? body.slice(0, QUEUE_BODY_MAX) : body;
+  return queuePreviewText(body, QUEUE_BODY_MAX);
 }
 
 /* ---------- Extension-managed remote pending buffer (P1 §6) ----------
@@ -750,6 +777,8 @@ export type RemoteQueueItem = {
   segment: RemoteQueueSegment;
   source: string;
   text: string;
+  /** Computed once per version of the complete editable text. */
+  textHash: string;
   /** pi image blocks (full base64); wire projection exposes only mimeType/bytes. */
   images: any[];
   status: RemoteQueueStatus;
@@ -762,6 +791,8 @@ export type RemoteQueueItem = {
   /** The user's choice must still hold when a queued turn reaches Pi.
    * Never copied into remote_queue_state. */
   expectedSelection?: unknown;
+  /** Local room binding at enqueue time. Never sent to the relay. */
+  sessionRevision: number;
   /** Internal cancellation flag: already removed from queue, but cmdQueueSend may still hold this reference
    *  while awaiting abort and must never inject a canceled message. */
   canceled?: boolean;
@@ -793,7 +824,7 @@ function remoteQueueImageMeta(images: any[]): { mimeType: string; bytes: number 
   for (const img of Array.isArray(images) ? images : []) {
     if (!img || typeof img !== "object" || typeof img.data !== "string") continue;
     const mimeType = typeof img.mimeType === "string" && img.mimeType ? img.mimeType : "image/png";
-    out.push({ mimeType, bytes: Math.floor((img.data.length * 3) / 4) });
+    out.push({ mimeType, bytes: Buffer.byteLength(img.data, "base64") });
   }
   return out;
 }
@@ -817,8 +848,8 @@ export function projectRemoteQueueItem(item: RemoteQueueItem): any {
     id: item.id,
     segment: item.segment,
     source: item.source,
-    text: truncated ? item.text.slice(0, REMOTE_QUEUE_WIRE_TEXT_MAX).replace(/[\uD800-\uDBFF]$/, "") : item.text,
-    textHash: remoteQueueTextHash(item.text),
+    text: queuePreviewText(item.text, REMOTE_QUEUE_WIRE_TEXT_MAX),
+    textHash: item.textHash,
     images: remoteQueueImageMeta(item.images),
     status: item.status,
     at: item.at,
@@ -853,7 +884,7 @@ export function deliveryMatches(pendingKey: string, seenKey: string): boolean {
 /** Delivery confirmation window when pi is idle before failing a pending message. */
 export const DELIVERY_TIMEOUT_MS = 15000;
 
-/** Max wait after going idle before failing delivery. While busy, wait indefinitely (queued messages may wait behind long tools). */
+/** First delivery check. A busy Pi gets more time. An idle Pi without a matching message reports an unknown outcome. */
 export const DELIVERY_MAX_WAIT_MS = 10 * 60 * 1000;
 
 /** Remote bash caps: command length / output tail returned / output tail added to model context. */
@@ -862,16 +893,6 @@ export const BASH_COMMAND_MAX_CHARS = 16000;
 export const BASH_RESULT_MAX_CHARS = 1024 * 1024;
 
 export const BASH_CONTEXT_MAX_CHARS = 100 * 1024;
-
-export function normalizeImages(list: any): any[] {
-  if (!Array.isArray(list)) return [];
-  const out: any[] = [];
-  for (const x of list) {
-    if (!x || typeof x !== "object" || typeof x.data !== "string" || !x.data) continue;
-    out.push({ type: "image", data: x.data, mimeType: typeof x.mimeType === "string" && x.mimeType ? x.mimeType : "image/png" });
-  }
-  return out;
-}
 
 /** Extract plain text from a message (string content or text blocks). */
 export function msgText(m: any): string {
@@ -892,7 +913,7 @@ export function contentHasImage(message: any): boolean {
   return false;
 }
 
-/** Redact sensitive keys recursively (used by get_settings).
+/** Redact sensitive keys recursively.
  *  Matches any value type (not just strings). Uses `token$` rather than `token` so count fields
  *  like maxTokens / reserveTokens / keepRecentTokens remain visible while accessToken / github_token / token are masked. */
 const SENSITIVE_KEY = /api[-_]?key|access[-_]?key|signing[-_]?key|private[-_]?key|session[-_]?key|client[-_]?secret|refresh[-_]?token|auth[-_]?token|jwt|passphrase|authorization|secret|password|passwd|credential|bearer|cookie|token$/i;

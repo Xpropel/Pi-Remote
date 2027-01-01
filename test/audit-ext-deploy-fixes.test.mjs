@@ -20,6 +20,7 @@ import { createJiti } from "jiti"
 
 const require = createRequire(import.meta.url)
 const attach = require("../deploy/attach.cjs")
+const { authenticated, receipt } = require("./helpers/attach-v5.cjs")
 const sessionLibrary = require("../deploy/session-library.cjs")
 const cloudflared = require("../deploy/cloudflared.cjs")
 const darwinDevice = require("../deploy/darwin/device.cjs")
@@ -239,7 +240,7 @@ test("H-9: encryptEventForRoom strips/seals all body-bearing events on enc:1 roo
 
   // Metadata-only events still flow
   assert.ok(sent.some((f) => f.event?.type === "agent_start"))
-  assert.ok(sent.some((f) => f.event?.type === "dialog_open" && f.event.title === "Choose option"))
+  assert.ok(!sent.some((f) => f.event?.type === "dialog_open" && f.event.title === "Choose option"))
   // Suppressed events omitted
   assert.equal(sent.some((f) => f.event?.type === "entry_appended"), false)
   assert.equal(sent.some((f) => f.event?.type === "queue_update"), false)
@@ -262,7 +263,7 @@ test("H-9: keyStale and pre-ACK relayEnc rooms block body events and refuse cmdS
   bridge.sendEvent({ type: "tool_execution_start", toolCallId: "t1", args: { cmd: "SECRET" } }, true)
   assert.equal(sent.length, 0, "body-bearing events must not leak for pre-ACK relayEnc room")
   bridge.sendEvent({ type: "dialog_open", id: "d1", kind: "confirm", title: "ok" }, true)
-  assert.equal(sent.length, 1, "dialog_open still flows")
+  assert.equal(sent.length, 0, "an encrypted room must also withhold private dialogs without a key")
 
   assert.throws(
     () => bridge.cmdShellOpen({ cols: 80, rows: 24 }),
@@ -306,36 +307,25 @@ test("H-9: keyStale and pre-ACK relayEnc rooms block body events and refuse cmdS
 
 /* ==================== 3. H-10: Encrypted viewer `message` frame ==================== */
 
-test("H-10: encrypted viewer message decrypts and verifies HMAC before inject; bad HMAC/ct/no-key fails cleanly", () => {
+test("H-10: a raw message cannot bypass target binding in a key-authenticated room", () => {
   const { bridge, sent, roomId } = readyEncBridge("room-h10")
   const entry = bridge.ensureRoomKey(roomId)
   const injected = []
-  bridge.inject = async (text, cid) => { injected.push({ text, cid }) }
-
-  const plain = "hello encrypted viewer"
+  bridge.executeCommand = async (...values) => { injected.push(values) }
+  bridge.pi = { sendUserMessage: content => { injected.push(content) } }
+  bridge.ctx = { isIdle: () => true, model: { id: "local" } }
+  const plain = "private viewer marker"
   const ct = refGcmSeal(entry.rck, plain)
-  const goodH = crypto.createHmac("sha256", entry.rck).update(plain, "utf8").digest("hex")
-
-  // Valid encrypted message -> decrypted & injected
-  bridge.handle({ type: "message", room: roomId, enc: 1, ct, h: goodH, cid: "cid-ok" })
-  assert.deepEqual(injected, [{ text: plain, cid: "cid-ok" }])
-
-  // Wrong HMAC -> rejected, not injected
-  bridge.handle({ type: "message", room: roomId, enc: 1, ct, h: "0".repeat(64), cid: "cid-bad-h" })
-  assert.equal(injected.length, 1)
-  assert.ok(sent.some((f) => f.event?.type === "remote_message_failed" && f.event.cid === "cid-bad-h"))
-
-  // Tampered ciphertext -> rejected, not injected
-  bridge.handle({ type: "message", room: roomId, enc: 1, ct: "AAAA", h: goodH, cid: "cid-bad-ct" })
-  assert.equal(injected.length, 1)
-  assert.ok(sent.some((f) => f.event?.type === "remote_message_failed" && f.event.cid === "cid-bad-ct"))
-
-  // Missing room key -> rejected with crypto_required, not injected
-  bridge.relayCaps = new Set(["crypto.auth"]) // contentReady -> false
-  bridge.handle({ type: "message", room: roomId, enc: 1, ct, h: goodH, cid: "cid-nokey" })
-  assert.equal(injected.length, 1)
-  assert.ok(sent.some((f) => f.event?.type === "remote_message_failed" && f.event.cid === "cid-nokey" && f.event.code === "crypto_required"))
-
+  const h = crypto.createHmac("sha256", entry.rck).update(plain, "utf8").digest("hex")
+  const inputs = [{ text: plain }, { enc: 1, ct, h }, { enc: 1, ct, h: "0".repeat(64) }, { enc: 1, ct: "AAAA", h }]
+  for (const [i, value] of inputs.entries()) {
+    bridge.handle({ type: "message", room: roomId, cid: "cid-" + i, ...value })
+  }
+  assert.equal(sent.length, 0, "a raw message cannot emit an echo, failure or a delivery receipt")
+  assert.equal(bridge.remoteQueue.length, 0)
+  assert.equal(bridge.pendingDeliveries.length, 0)
+  assert.equal(JSON.stringify(sent).includes(plain), false)
+  assert.equal(injected.length, 0)
   bridge.clearTimers()
 })
 
@@ -386,8 +376,10 @@ test("H-13 & M-16: live PTY handles >8KB paste without deadlock, tracks monotoni
     assert.equal(opened.seq, 0)
     assert.equal(opened.reused, false)
 
+    let inputSeq = 0
+    const nextInput = () => ({ shellId: opened.shellId, inputId: opened.inputId, seq: ++inputSeq })
     // Write a marker and wait for output + monotonic seq
-    bridge.cmdShellInput({ shellId: opened.shellId, data: "printf 'PTY_%s_OK\\n' SEQ\n" })
+    bridge.cmdShellInput({ ...nextInput(), data: "printf 'PTY_%s_OK\\n' SEQ\n" })
     await waitFor(() => allOut().includes("PTY_SEQ_OK"), 4000, "PTY echo output")
     const seqs = sent.filter((f) => f.event?.type === "shell_output").map((f) => f.event.seq)
     assert.ok(seqs.length >= 1)
@@ -404,16 +396,16 @@ test("H-13 & M-16: live PTY handles >8KB paste without deadlock, tracks monotoni
     // Use %s format so the echoed command line never matches the runtime sentinel.
     const pastePayload = "A".repeat(8192)
     bridge.cmdShellInput({
-      shellId: opened.shellId,
+      ...nextInput(),
       data: "stty -icanon -echo; printf 'READY_%s_PASTE\\n' FOR; n=$(dd bs=1 count=8192 2>/dev/null | wc -c | tr -d ' '); stty icanon echo; printf 'PASTE_GOT=%s_DONE\\n' \"$n\"\n",
     })
     await waitFor(() => allOut().includes("READY_FOR_PASTE"), 4000, "shell ready for raw paste")
-    bridge.cmdShellInput({ shellId: opened.shellId, data: pastePayload })
+    bridge.cmdShellInput({ ...nextInput(), data: pastePayload })
     await waitFor(() => allOut().includes("PASTE_GOT=8192_DONE"), 5000, "8192-byte PTY paste completes without deadlock")
 
     // Test orphan cleanup: spawn a background child (`sleep 60`), record its PID, closeActiveShell, verify child dies!
     const pidFile = path.join(TMP, "pty-child.pid")
-    bridge.cmdShellInput({ shellId: opened.shellId, data: `sleep 60 & echo $! > "${pidFile}"; echo PID_WRITTEN\n` })
+    bridge.cmdShellInput({ ...nextInput(), data: `sleep 60 & echo $! > "${pidFile}"; echo PID_WRITTEN\n` })
     await waitFor(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, "utf8").trim(), 4000, "child pid file")
     const childPid = Number(fs.readFileSync(pidFile, "utf8").trim())
     assert.ok(Number.isInteger(childPid) && childPid > 0)
@@ -459,12 +451,13 @@ test("M-9: encrypted syncSnapshot aligns oversized-image messages via shrinkImag
     ],
   })
   bridge.mirror = () => [bigMsg, nextMsg]
-  bridge.syncSnapshot({ msgCount: 1, firstH: sealedBig.h, lastH: sealedBig.h, tailHs: [sealedBig.h] })
+  bridge.syncSnapshot({ rev: "3d7ce49a1f2b", msgCount: 1, firstH: sealedBig.h, lastH: sealedBig.h, tailHs: [sealedBig.h] })
 
   const snap = sent.find((f) => f.type === "snapshot")
   assert.ok(snap)
   assert.equal(snap.mode, "append", "must align and append only the new message instead of full realign")
   assert.equal(snap.messages.length, 1)
+  assert.deepEqual(snap.base, { count: 1, hash: sealedBig.h, rev: "3d7ce49a1f2b" })
   bridge.clearTimers()
 })
 
@@ -490,9 +483,10 @@ test("M-9: maybeContentBecameReady preserves existing ackFp/rckWrap for relay-re
 
   // Simulate new ACK arriving via grant
   const granter = loadKeyWithAck(ackNew)
-  const g = ext.wrapAckGrant(granter.key, "admin", ackNew, key.keyFp, key.boxPubB64)
+  const g = ext.wrapAckGrant(granter.key, "admin", ackNew, key.keyFp, key.boxPubB64, { purpose: "rotation", supersedes: origFp })
   bridge.acceptContentKeyGrant({
     type: "content_key_grant",
+    accountId: "admin",
     to: g.to,
     from: granter.key.keyFp,
     fromBoxPub: granter.key.boxPubB64,
@@ -718,21 +712,32 @@ test("H-4 & L-6: renaming legacy flat session keeps all messages; ISO-8601 times
 
 /* ==================== 9. H-11: .dockerignore & Dockerfile ==================== */
 
-test("H-11: .dockerignore excludes nested .env & config.json while allowing ui/; Dockerfile is 2-stage and never copies deploy/docker/.env", () => {
+test("H-11: Docker targets share a restricted source context without nested secrets, databases or local signing files", () => {
   const ignore = fs.readFileSync(path.join(REPO, ".dockerignore"), "utf8")
   const lines = ignore.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"))
   assert.ok(lines.includes("**/.env"))
   assert.ok(lines.includes("**/.env.*"))
-  assert.ok(lines.includes("!**/.env.example"))
+  assert.equal(lines[0], "**")
+  assert.ok(lines.includes("!ui/src/**/*.ts"))
+  assert.ok(lines.includes("team/config.json"))
+  assert.ok(lines.includes("team/data"))
+  assert.ok(lines.includes("**/keystore.properties"))
+  assert.ok(lines.includes("**/*.pem"))
+  assert.ok(!lines.includes("!**/.env.example"))
   assert.ok(lines.includes("relay/config.json"))
   assert.ok(lines.includes("ui/node_modules"))
   assert.ok(!lines.includes("ui"), "ui/ must not be excluded from Docker build context")
 
   const dockerfile = fs.readFileSync(path.join(REPO, "deploy", "docker", "Dockerfile"), "utf8")
   assert.match(dockerfile, /FROM node:22-bookworm-slim AS web-builder/)
-  assert.match(dockerfile, /COPY --from=web-builder --chown=node:node \/build\/web \.\/web\//)
-  assert.match(dockerfile, /COPY --chown=node:node deploy\/docker\/pre-upgrade-check\.cjs \.\/deploy\/docker\/pre-upgrade-check\.cjs/)
-  assert.doesNotMatch(dockerfile, /COPY[^\n]*deploy\/docker\/\s/)
+  assert.match(dockerfile, /FROM server-base AS team\b[\s\S]+USER node[\s\S]+FROM server-base AS relay\b[\s\S]+USER node/)
+  assert.match(dockerfile, /ENTRYPOINT \["node", "deploy\/team\.cjs"\]/)
+  assert.match(dockerfile, /type=bind,from=web-builder,source=\/build\/web,target=\/compiled/)
+  assert.match(dockerfile, /cp -R \/compiled \.\/web/)
+  assert.match(dockerfile, /cp \/kit\/deploy\/docker\/pre-upgrade-check\.cjs \.\/deploy\/docker\//)
+  assert.doesNotMatch(dockerfile, /(?:COPY|cp -R)[^\n]*deploy\/docker\/?\s/)
+  assert.doesNotMatch(dockerfile, /(?:COPY|cp -R)\s+(?:\.|\/kit)\s/)
+  assert.match(dockerfile, /type=bind,source=ui,target=\/build\/ui,rw/)
 })
 
 /* ==================== 10. H-12, M-12, M-19, L-5: attach.cjs ==================== */
@@ -837,7 +842,7 @@ test("H-12 & M-12: restartLaunchedPi clears stale onlineRooms, preserves CLI sou
   assert.equal(res.roomId, "room-cli-2")
 })
 
-test("H-12: component-update pi restart defers until room_list and serializes before bootDirs dir launches", async () => {
+test("H-12: component-update pi restart defers until room_list and serializes before bootDirs dir launches", async t => {
   const dir = tmpDir("h12-order-")
   const proj = path.join(dir, "proj")
   fs.mkdirSync(proj)
@@ -855,6 +860,8 @@ test("H-12: component-update pi restart defers until room_list and serializes be
     deviceId: "dev-order",
     projects: [proj],
     dirs: [proj],
+    agentDir: dir,
+    env: { HOME: dir, PI_CODING_AGENT_DIR: dir },
     attachFile: path.join(dir, "remote-attach.json"),
     deployRoot: kit,
     extensionSyncFile: syncFile,
@@ -864,7 +871,15 @@ test("H-12: component-update pi restart defers until room_list and serializes be
     spawnImpl: () => ({ unref() {}, on() {} }),
     spawnSyncImpl: () => ({ status: 1, stdout: "", stderr: "" }),
   })
-  ctl.ws = { readyState: 1, send() {}, close() {} }
+  t.after(() => ctl.shutdown())
+  ctl.ws = {
+    readyState: 1,
+    send(raw) {
+      const frame = JSON.parse(raw)
+      if (frame.type === "session_manifest") queueMicrotask(() => ctl.handleMessage(receipt(frame)))
+    },
+    close() {},
+  }
   ctl.restartAllLaunchedPi = async () => {
     order.push("restart-start")
     await new Promise((r) => setTimeout(r, 30))
@@ -876,7 +891,8 @@ test("H-12: component-update pi restart defers until room_list and serializes be
     return { ok: true, status: "already_running" }
   }
 
-  await ctl.handleMessage({ type: "auth_result", ok: true })
+  await ctl.handleMessage(authenticated())
+  assert.equal(ctl.authed, true)
   // Immediately after auth_result (before room_list), restart must NOT have fired yet!
   assert.deepEqual(order, [])
 
@@ -893,6 +909,8 @@ test("M-19: onSetPreventSleep reports active: false on immediate spawn error and
       platform: "linux",
       relay: "ws://127.0.0.1:7001",
       deviceId: "dev-m19",
+      agentDir: dir,
+      env: { HOME: dir, PI_CODING_AGENT_DIR: dir },
       attachFile: path.join(dir, "remote-attach.json"),
       status: false,
       exit: () => {},
@@ -902,7 +920,10 @@ test("M-19: onSetPreventSleep reports active: false on immediate spawn error and
         child.unref = () => {}
         child.kill = () => {}
         if (spawnMode === "enoent") setImmediate(() => child.emit("error", Object.assign(new Error("ENOENT"), { code: "ENOENT" })))
-        else if (spawnMode === "ok") setImmediate(() => child.emit("spawn"))
+        else setImmediate(() => {
+          child.emit("spawn")
+          if (spawnMode === "unavailable") child.emit("exit", 1)
+        })
         return child
       },
       spawnSyncImpl: () => ({ status: 1, stdout: "", stderr: "" }),
@@ -915,6 +936,10 @@ test("M-19: onSetPreventSleep reports active: false on immediate spawn error and
   await bad.ctl.onSetPreventSleep({ id: "ps-1", args: { enabled: true } })
   assert.equal(bad.frames[0].ok, true)
   assert.equal(bad.frames[0].data.active, false, "must not claim active: true when spawn fails with ENOENT")
+
+  const early = makeTestCtl("unavailable")
+  await early.ctl.onSetPreventSleep({ id: "ps-exit", args: { enabled: true } })
+  assert.equal(early.frames[0].data.active, false)
 
   const good = makeTestCtl("ok")
   await good.ctl.onSetPreventSleep({ id: "ps-2", args: { enabled: true } })

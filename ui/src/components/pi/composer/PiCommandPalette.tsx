@@ -1,4 +1,5 @@
-import { useId, useState, type KeyboardEvent, type ReactNode } from "react"
+import { useSearchInput } from "@/pi/hooks/useSearchInput"
+import { useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
 import { Dialog } from "radix-ui"
 import { KeycapGroup } from "@/components/kit/controls/KeycapGroup"
 import {
@@ -19,8 +20,10 @@ import { paletteCommandDisabled, paletteKeysOf, paletteMatches } from "@/pi/mode
 import { piPlatformOf, type PiPlatform } from "@/pi/model/shortcuts"
 import type { PaletteCommand, PaletteSession } from "./types"
 import { C_SECONDARY, type CVariant } from "./styles"
-import { useListNav } from "./useListNav"
-import { t, tpl } from "../../../i18n/index.ts"
+import { useSearchNavigation } from "@/pi/hooks/useSearchNavigation"
+import { SearchSnippet } from "@/pi/sidebar/components/SearchSnippet"
+import { contentResultCount } from "@/shell/searchModel"
+import { t } from "../../../i18n/index.ts"
 
 const ICON: Record<PaletteCommand["icon"], ReactNode> = {
   new: <AgentPlaneIcon />,
@@ -49,7 +52,7 @@ export interface PiPaletteBodyHitView {
 /**
  * The palette's body-match section (A-3). Passed only while a body search
  * applies to the current query; the label names the searched device because
- * body search covers that device's plaintext session files only.
+ * explicit message search runs on that computer only.
  */
 export interface PiPaletteBodySection {
   label: string
@@ -74,6 +77,10 @@ export interface PiCommandPaletteProps extends PiOverlayControl {
   recentLimit?: number
   /** A-3: body-match group (supplied by host after searching body text on the selected device; omit to hide) */
   body?: PiPaletteBodySection
+  searchDeviceId?: string | null
+  searchTools?: ReactNode
+  moreSessions?: ReactNode
+  filtered?: boolean
   /** A-3: notify host on query changes (used to run body search; internal filtering still uses local query) */
   onQueryChange?: (query: string) => void
   /** P4 interactive: execute a row (Enter / click). Caller decides whether to close afterward (usually onOpenChange(false) then run) */
@@ -84,6 +91,8 @@ export interface PiCommandPaletteProps extends PiOverlayControl {
 
 interface RowProps {
   id?: string
+  session?: boolean
+  keyPeek?: boolean
   variant: CVariant
   icon: ReactNode
   label: ReactNode
@@ -97,7 +106,7 @@ interface RowProps {
   onClick?: () => void
 }
 
-function Row({ id, variant, icon, label, subtitle, trailing, active, disabled, onPointerMove, onClick }: RowProps) {
+function Row({ id, session, keyPeek, variant, icon, label, subtitle, trailing, active, disabled, onPointerMove, onClick }: RowProps) {
   const phone = variant === "phone"
   const interactive = onClick != null
   return (
@@ -107,11 +116,13 @@ function Row({ id, variant, icon, label, subtitle, trailing, active, disabled, o
       aria-selected={active || undefined}
       aria-disabled={disabled || undefined}
       data-active={active ? "" : undefined}
+      data-pi-palette-session={session ? "" : undefined}
+      data-key-peek={keyPeek && active ? "" : undefined}
       className={cn(
         "flex min-w-0 shrink-0 items-center select-none",
         phone
           ? cn("mx-1 gap-3 rounded-[12px] px-3 text-[15px]", subtitle != null ? "min-h-[56px] py-1.5" : "h-12")
-          : "mx-2.5 h-8 gap-2.5 rounded-[10px] pr-2 pl-[7px] text-(length:--cw-text-md)",
+          : cn("mx-2.5 gap-2.5 rounded-[10px] pr-2 pl-[7px] text-(length:--cw-text-md)", subtitle != null ? "min-h-[46px] py-1" : "h-8"),
         active ? "bg-(--cw-palette-row-selected)" : interactive ? undefined : "hover:bg-(--cw-palette-row-selected)",
         disabled ? "text-(--cw-text-4)" : "text-(--cw-text)",
       )}
@@ -135,8 +146,17 @@ function Row({ id, variant, icon, label, subtitle, trailing, active, disabled, o
       ) : (
         <span className="min-w-0 flex-1 truncate">{label}</span>
       )}
-      {trailing != null && <span className="ml-3 flex shrink-0 items-center">{trailing}</span>}
+      {trailing != null && <span className={cn("ml-3 flex shrink-0 items-center", session && "max-w-[40%]")}>{trailing}</span>}
     </div>
+  )
+}
+
+function BodySource({ hit }: { hit: PiPaletteBodyHitView }) {
+  return (
+    <span className="flex min-w-0 items-baseline gap-1 text-(length:--cw-text-sm) text-(--cw-text-2)">
+      <span className="truncate">{hit.group}</span>
+      <span className="shrink-0">· {contentResultCount(hit.matchCount)}</span>
+    </span>
   )
 }
 
@@ -239,7 +259,7 @@ function PaletteList({ variant, commands, sessions: allSessions, activeKey, offl
               label={hit.title}
               active={`body-${hit.id}` === active}
               subtitle={hit.snippet || undefined}
-              trailing={phone ? undefined : <span className="truncate text-(length:--cw-text-sm) text-(--cw-text-2)">{tpl`${hit.group} · ${hit.matchCount} matches`}</span>}
+              trailing={phone ? undefined : <BodySource hit={hit} />}
             />
           ))}
           {body.note ? <BodyNote variant={variant}>{body.note}</BodyNote> : null}
@@ -294,7 +314,7 @@ const PALETTE_CARD =
   "absolute top-[120px] left-1/2 w-(--cw-palette-w) -translate-x-1/2 overflow-hidden rounded-(--cw-radius-palette) bg-(--cw-palette-bg) shadow-(--cw-shadow-palette)"
 
 /** Interactive palette: search filtering, up/down / Enter, desktop PiOverlay, phone full-height PiSheet */
-function PaletteInteractive({ variant, commands, sessions, offline, offlineReason, recentLimit, body, onQueryChange, open, onOpenChange, onRun, returnFocus }: PiCommandPaletteProps) {
+function PaletteInteractive({ variant, commands, sessions, offline, offlineReason, recentLimit, body, searchDeviceId, searchTools, moreSessions, filtered, onQueryChange, open, onOpenChange, onRun, returnFocus }: PiCommandPaletteProps) {
   const phone = variant === "phone"
   const base = useId()
   const listId = `${base}-list`
@@ -303,22 +323,27 @@ function PaletteInteractive({ variant, commands, sessions, offline, offlineReaso
   const [platform] = useState(() => piPlatformOf(typeof navigator === "undefined" ? null : navigator))
   const shownCommands = commands.filter((c) => paletteMatches(query, c.label))
   // Empty query: recentLimit most recent; non-empty query: search across all sessions
-  const shownSessions = query.trim() || recentLimit == null ? sessions.filter((s) => paletteMatches(query, s.title, s.group)) : sessions.slice(0, recentLimit)
+  const shownSessions = query.trim() || recentLimit == null
+    ? filtered ? sessions : sessions.filter((s) => paletteMatches(query, s.title, s.group))
+    : sessions.slice(0, recentLimit)
   const shownBodyHits = body?.hits ?? []
   const rows: { id: string; run: PiPaletteRun; disabled: boolean }[] = [
     ...shownCommands.map((c) => ({ id: rowId(c.key), run: { kind: "command" as const, key: c.key }, disabled: paletteCommandDisabled(c.key, !!offline) })),
     ...shownSessions.map((s) => ({ id: rowId(s.id), run: { kind: "session" as const, id: s.id }, disabled: false })),
     ...shownBodyHits.map((hit) => ({ id: rowId(`body-${hit.id}`), run: { kind: "bodyHit" as const, id: hit.id }, disabled: false })),
   ]
-  const nav = useListNav(rows.map((r) => !r.disabled))
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const nav = useSearchNavigation(rows, query, searchDeviceId ?? null, scrollRef)
   const activeRow = rows[nav.active]
+  const { keyPeek } = nav
   const run = (index: number) => {
     const row = rows[index]
     if (!row || row.disabled) return
     onRun?.(row.run)
   }
   const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (nav.onKeyDown(event)) return
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return
+    if (nav.move(event)) return
     if (event.key === "Enter" && !event.nativeEvent.isComposing) {
       event.preventDefault()
       run(nav.active)
@@ -326,9 +351,14 @@ function PaletteInteractive({ variant, commands, sessions, offline, offlineReaso
   }
   const rowEvents = (index: number) => ({
     onPointerMove: () => {
-      if (index !== nav.active) nav.setActive(index)
+      const row = rows[index]
+      if (row && !row.disabled) nav.point(row.id)
     },
     onClick: () => run(index),
+  })
+  const field = useSearchInput(query, next => {
+    setQuery(next)
+    onQueryChange?.(next)
   })
   const input = (
     <input
@@ -342,12 +372,8 @@ function PaletteInteractive({ variant, commands, sessions, offline, offlineReaso
       placeholder={t("Search commands and sessions…")}
       autoComplete="off"
       spellCheck={false}
-      value={query}
-      onChange={(event) => {
-        setQuery(event.currentTarget.value)
-        onQueryChange?.(event.currentTarget.value)
-        nav.setActive(0)
-      }}
+      {...field}
+      onBlur={nav.blur}
       onKeyDown={onKeyDown}
       className={cn(
         // Fill search row height (phone 44, desktop 48) for >= 44px hit target (§4.4)
@@ -358,7 +384,7 @@ function PaletteInteractive({ variant, commands, sessions, offline, offlineReaso
   )
   const list = (
     <div role="listbox" id={listId} aria-label={t("Commands and sessions")} className="flex flex-col">
-      {rows.length === 0 && !body && (
+      {rows.length === 0 && !body && !searchTools && (
         <div className={cn("px-4 py-2", phone ? "text-[15px]" : "text-(length:--cw-text-md)", C_SECONDARY)}>{t("No matching commands or sessions")}</div>
       )}
       {shownCommands.length > 0 && <GroupTitle variant={variant}>{t("Commands")}</GroupTitle>}
@@ -391,6 +417,7 @@ function PaletteInteractive({ variant, commands, sessions, offline, offlineReaso
                 variant={variant}
                 icon={<PiRowMarker kind={s.marker} />}
                 label={s.title}
+                session keyPeek={keyPeek}
                 active={i === nav.active}
                 subtitle={phone ? s.group : undefined}
                 trailing={phone ? undefined : <span className="truncate text-(length:--cw-text-sm) text-(--cw-text-2)">{s.group}</span>}
@@ -412,9 +439,10 @@ function PaletteInteractive({ variant, commands, sessions, offline, offlineReaso
                 variant={variant}
                 icon={<PiRowMarker kind="idle" />}
                 label={hit.title}
+                session keyPeek={keyPeek}
                 active={i === nav.active}
-                subtitle={hit.snippet || undefined}
-                trailing={phone ? undefined : <span className="truncate text-(length:--cw-text-sm) text-(--cw-text-2)">{tpl`${hit.group} · ${hit.matchCount} matches`}</span>}
+                subtitle={hit.snippet ? <SearchSnippet text={hit.snippet} query={query} /> : undefined}
+                trailing={phone ? undefined : <BodySource hit={hit} />}
                 {...rowEvents(i)}
               />
             )
@@ -426,7 +454,7 @@ function PaletteInteractive({ variant, commands, sessions, offline, offlineReaso
   )
   if (phone) {
     return (
-      <PiSheet open={open} onOpenChange={onOpenChange} returnFocus={returnFocus} size="full" label={t("Command palette")} bodyClassName="px-2 pb-2">
+      <PiSheet open={open} onOpenChange={onOpenChange} returnFocus={returnFocus} size="full" label={t("Command palette")} bodyClassName="flex flex-col overflow-y-hidden px-2 pb-2">
         <div className="mx-2 mb-2 flex h-11 shrink-0 items-center gap-2 rounded-[14px] bg-(--cw-chip-bg) px-3">
           <Search aria-hidden strokeWidth={1.5} className="size-[18px] shrink-0 text-(--cw-text-4)" />
           {input}
@@ -434,7 +462,11 @@ function PaletteInteractive({ variant, commands, sessions, offline, offlineReaso
             <button type="button" className="relative text-[15px] text-(--cw-text-2) after:absolute after:-inset-x-2 after:-inset-y-3 after:content-['']">{t("Cancel")}</button>
           </Dialog.Close>
         </div>
-        {list}
+        <div ref={scrollRef} className="min-h-0 scroll-py-2 overflow-y-auto overscroll-contain">
+          {searchTools}
+          {list}
+          {moreSessions}
+        </div>
       </PiSheet>
     )
   }
@@ -446,13 +478,17 @@ function PaletteInteractive({ variant, commands, sessions, offline, offlineReaso
       label={t("Command palette")}
       focus="dialog"
       layerData={{ "data-slot": "pi-command-palette" }}
-      className={PALETTE_CARD}
+      className={cn(PALETTE_CARD, "top-[clamp(12px,100%_-_552px,120px)] flex max-h-[calc(100%_-_24px)] max-w-[calc(100%_-_24px)] flex-col")}
     >
-      <div className="flex h-12 items-center border-b border-solid border-(--cw-border) px-4 focus-within:border-(--cw-pi-field-focus-border)">
+      <div className="flex h-12 shrink-0 items-center border-b border-solid border-(--cw-border) px-4 focus-within:border-(--cw-pi-field-focus-border)">
         <Search aria-hidden strokeWidth={1.5} className="mr-2.5 size-4 shrink-0 text-(--cw-text-4)" />
         {input}
       </div>
-      <div className="max-h-[480px] overflow-y-auto pt-2 pb-2 [scrollbar-width:none]">{list}</div>
+      <div ref={scrollRef} className="min-h-0 max-h-[480px] scroll-py-2 overflow-y-auto overscroll-contain pt-2 pb-2 [scrollbar-width:none]">
+        {searchTools}
+        {list}
+        {moreSessions}
+      </div>
     </PiOverlay>
   )
 }

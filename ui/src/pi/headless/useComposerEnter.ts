@@ -68,7 +68,9 @@ export function useComposerEnter(options: PiComposerEnterOptions): (event: Keybo
     )
     if (decision === "send") {
       event.preventDefault()
-      if (!disabled && !readOnly && canSend) send()
+      // The Enter that confirmed an IME candidate or a file suggestion
+      // can still be held after the editor returns to normal input.
+      if (!event.repeat && !disabled && !readOnly && canSend) send()
       return true
     }
     if (decision === "newline") {

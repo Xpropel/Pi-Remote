@@ -1,14 +1,16 @@
-import { useEffect, useRef, useState, type ChangeEvent } from "react"
+import { useLayoutEffect, useRef, useState, type ChangeEvent } from "react"
 import { ModePicker } from "../team/ModeGate"
 import { useFromTeam } from "../team/mode"
 import { LanguagePicker } from "./LanguagePicker.tsx"
-import { PiLoginCard, PiQrScannerModal, PiQrSourceSheet } from "@/components/pi/shell"
-import { decodeQrFromImageFile } from "@/components/pi/shell/qrImageDecode"
-import { PiPhonePage, PiUndoToast, usePiFrame, usePiStatic } from "@/components/pi/shared"
-import { addressKey, changeRelayAddress, looksLikeViewerToken } from "@/relay/loginForm"
+import { PiLoginCard } from "@/components/pi/shell/PiLoginCard"
+import { PiPhonePage } from "@/components/pi/shared/PiShell"
+import { PiUndoToast } from "@/components/pi/shared/PiFeedback"
+import { usePiFrame } from "@/components/pi/shared/frame"
+import { usePiStatic } from "@/components/pi/shared/layers"
+import { addressKey, changeRelayAddress, looksLikeViewerToken, type RelayLoginFields } from "@/relay/loginForm"
+import { wsUrl } from "@/relay/targetUrl"
 import { rosterLimitText } from "@/relay/flowNotice"
-import { wsUrl } from "@/relay/relayHelpers"
-import { shouldAutoOpenDeviceHub, writeDeviceHubPicked } from "@/pi/model/deviceHub"
+import { shouldAutoOpenDeviceHub, writeDeviceHubPicked } from "@/pi/model/initialView"
 import { readPiSettingsPrefs } from "@/pi/model/settingsHost"
 import {
   hasTeamCredential,
@@ -19,9 +21,46 @@ import {
   relayDisplayHostFromUrl,
   type RelayServerProfile,
 } from "@/relay/relayEndpoint"
-import { nativeHapticConfirm, nativeHapticTap, nativeHapticWarn, nativePickAndScanQrPhoto, nativeReadClipboardText } from "@/platform/android"
-import type { PiContainerProps } from "./types"
+import { dismissNativeLaunchLink, nativeHapticConfirm, nativeHapticTap, nativeHapticWarn, nativePickAndScanQrPhoto, nativeReadClipboardText } from "@/platform/android"
+import { watchAppVisibility } from "@/platform/appVisibility"
+import type { PiContainerProps, Relay } from "./types"
 import { t, tpl } from "../../i18n/index.ts"
+
+/** A photo picker can return before Android reports the app is active.
+ * Keep just the selected file while suspended. Each foreground attempt
+ * owns its own decoder, and a new form interaction retires the selection. */
+function decodeLoginPhoto(file: File, signal: AbortSignal) {
+  return new Promise<string | null>(resolve => {
+    let attempt: AbortController | undefined
+    const finish = (value: string | null) => {
+      unwatch()
+      signal.removeEventListener("abort", cancel)
+      resolve(value)
+    }
+    const cancel = () => {
+      attempt?.abort()
+      finish(null)
+    }
+    const unwatch = watchAppVisibility(visible => {
+      if (!visible || signal.aborted) {
+        attempt?.abort()
+        return
+      }
+      const current = new AbortController()
+      attempt = current
+      // Opening the QR chooser already loads this module. Manual login
+      // remains independent of the optional image decoder.
+      void import("@/components/pi/shell/qrImageDecode")
+        .then(({ decodeQrFromImageFile }) => decodeQrFromImageFile(file, current.signal))
+        .catch(() => null)
+        .then(value => {
+          if (!current.signal.aborted) finish(value)
+        })
+    })
+    if (signal.aborted) cancel()
+    else signal.addEventListener("abort", cancel, { once: true })
+  })
+}
 
 /**
  * Login (plan section 7.1 login, lane a): PiLoginCard + relay.login / authError; "Connect" enables only when trimmed token is non-empty (design section 9.2).
@@ -29,7 +68,11 @@ import { t, tpl } from "../../i18n/index.ts"
  * Footnote relay URL precedence matches useRelay wsUrl (custom server > VITE_RELAY_URL > same origin > 127.0.0.1:7002).
  * Native Android app expands server picker and paste/QR actions by default; web stays minimal and expands on "Switch server".
  */
-export function LoginContainer(props: PiContainerProps) {
+export function LoginContainer(props: Pick<PiContainerProps, "act" | "variant" | "onReviewPair"> & {
+  prepare?: () => void
+  relay: Pick<Relay, "customRelayUrl" | "relayUrl" | "savedServers" | "removeSavedServer" |
+    "restoreSavedServer" | "login" | "switchServer" | "authError">
+}) {
   const { relay, act, variant } = props
   const frame = usePiFrame()
   const isStatic = usePiStatic()
@@ -42,7 +85,10 @@ export function LoginContainer(props: PiContainerProps) {
   const selected = serverEditable ? addressKey(serverValue) : initialAddress
   const host = selected ? relayDisplayHostFromUrl(selected) : ""
   const [serverError, setServerError] = useState("")
+  const [pair, setPair] = useState<{ address: string; code: string } | null>(null)
   const [value, setValue] = useState("")
+  const [qrControls, setQrControls] = useState<typeof import("@/components/pi/shell/PiQrScannerModal")>()
+  const { PiQrScannerModal, PiQrSourceSheet } = qrControls ?? {}
   const [qrChoiceOpen, setQrChoiceOpen] = useState(false)
   const [qrOpen, setQrOpen] = useState(false)
   const [qrDecoding, setQrDecoding] = useState(false)
@@ -50,19 +96,43 @@ export function LoginContainer(props: PiContainerProps) {
   const undoTimerRef = useRef<number | null>(null)
   const qrFileInputRef = useRef<HTMLInputElement | null>(null)
 
-  useEffect(
+  // A scan can resolve long after a person edits the form or moves to a
+  // different login. Only the latest interaction can supply credentials.
+  const read = useRef<AbortController | null>(null)
+  const cancelRead = () => {
+    if (native) dismissNativeLaunchLink()
+    if (!read.current) return
+    read.current.abort()
+    read.current = null
+    setQrDecoding(false)
+  }
+  const beginRead = (album: boolean) => {
+    if (native) dismissNativeLaunchLink()
+    read.current?.abort()
+    const controller = new AbortController()
+    read.current = controller
+    setQrDecoding(album)
+    return controller.signal
+  }
+
+  useLayoutEffect(
     () => () => {
+      read.current?.abort()
       if (undoTimerRef.current != null) window.clearTimeout(undoTimerRef.current)
     },
     [],
   )
 
   const handleDeleteServer = (id: string) => {
+    cancelRead()
     const found = (relay.savedServers ?? []).find((s) => s.id === id) ?? null
     relay.removeSavedServer?.(id)
     if (!found) return
     void nativeHapticWarn()
-    if (addressKey(serverValue) === found.url) setValue("")
+    if (selected === found.url) {
+      setValue("")
+      setPair(null)
+    }
     setDeletedServer({ ...found, token: undefined })
     if (undoTimerRef.current != null) window.clearTimeout(undoTimerRef.current)
     undoTimerRef.current = window.setTimeout(() => {
@@ -72,6 +142,7 @@ export function LoginContainer(props: PiContainerProps) {
   }
 
   const handleUndoDeleteServer = () => {
+    cancelRead()
     if (!deletedServer) return
     if (undoTimerRef.current != null) {
       window.clearTimeout(undoTimerRef.current)
@@ -80,13 +151,32 @@ export function LoginContainer(props: PiContainerProps) {
     const restore = deletedServer
     setDeletedServer(null)
     void nativeHapticConfirm()
+    // Undo restores the saved address only. Another relay or a new pairing
+    // may already be in the form, even if the removed entry was selected.
     relay.restoreSavedServer?.(restore)
-    setServerValue(restore.url)
-    setServerError("")
-    setValue("")
+  }
+
+  const showScanOptions = async () => {
+    if (qrControls) {
+      cancelRead()
+      setQrChoiceOpen(true)
+      return
+    }
+    const signal = beginRead(true)
+    try {
+      const controls = await import("@/components/pi/shell/PiQrScannerModal")
+      if (signal.aborted) return
+      setQrControls(controls)
+      setQrChoiceOpen(true)
+    } catch {
+      if (!signal.aborted) setServerError(t("Camera QR scanning is unavailable here; paste a link instead."))
+    } finally {
+      if (!signal.aborted) setQrDecoding(false)
+    }
   }
 
   const handleChooseCamera = () => {
+    cancelRead()
     setQrChoiceOpen(false)
     setQrOpen(true)
   }
@@ -96,9 +186,10 @@ export function LoginContainer(props: PiContainerProps) {
     setQrOpen(false)
     if (isIosNative()) {
       setServerError("")
-      setQrDecoding(true)
+      const signal = beginRead(true)
       void nativePickAndScanQrPhoto()
         .then((res) => {
+          if (signal.aborted) return
           if (res.handled) {
             if (res.ok && res.text) {
               void nativeHapticTap()
@@ -112,10 +203,10 @@ export function LoginContainer(props: PiContainerProps) {
           qrFileInputRef.current?.click()
         })
         .catch(() => {
-          setServerError(t("No QR code found in the image. Please choose a clearer image or paste the link instead."))
+          if (!signal.aborted) setServerError(t("No QR code found in the image. Please choose a clearer image or paste the link instead."))
         })
         .finally(() => {
-          setQrDecoding(false)
+          if (!signal.aborted) setQrDecoding(false)
         })
       return
     }
@@ -128,9 +219,10 @@ export function LoginContainer(props: PiContainerProps) {
     event.currentTarget.value = ""
     if (!file) return
     setServerError("")
-    setQrDecoding(true)
-    void decodeQrFromImageFile(file)
+    const signal = beginRead(true)
+    void decodeLoginPhoto(file, signal)
       .then((decoded) => {
+        if (signal.aborted) return
         if (decoded) {
           void nativeHapticTap()
           applyScannedOrPasted(decoded, { autoSubmit: true })
@@ -139,14 +231,18 @@ export function LoginContainer(props: PiContainerProps) {
         }
       })
       .catch(() => {
-        setServerError(t("No QR code found in the image. Please choose a clearer image or paste the link instead."))
+        if (!signal.aborted) setServerError(t("No QR code found in the image. Please choose a clearer image or paste the link instead."))
       })
       .finally(() => {
-        setQrDecoding(false)
+        if (!signal.aborted) setQrDecoding(false)
       })
   }
 
-  const finishAfterLogin = (effectiveToken: string) => {
+  const finishAfterLogin = (effectiveToken: string, review?: string) => {
+    if (review && props.onReviewPair) {
+      props.onReviewPair(review)
+      return
+    }
     writeDeviceHubPicked(false, typeof sessionStorage === "undefined" ? null : sessionStorage)
     const search = typeof location === "undefined" ? "" : location.search
     const startView = readPiSettingsPrefs(typeof localStorage === "undefined" ? null : localStorage).startView
@@ -164,6 +260,13 @@ export function LoginContainer(props: PiContainerProps) {
     }
   }
 
+  const updateAddress = (form: RelayLoginFields) => {
+    setServerValue(form.address)
+    setValue(form.token)
+    setServerError(form.error)
+    setPair(form.pairCode ? { address: form.address, code: form.pairCode } : null)
+  }
+
   const applyScannedOrPasted = (raw: string, opts?: { autoSubmit?: boolean }) => {
     const text = raw.trim()
     if (!text) return
@@ -174,16 +277,14 @@ export function LoginContainer(props: PiContainerProps) {
     }
     const parsed = parseRelayInput(text)
     setServerEditable(true)
-    setValue("")
     if ("error" in parsed) {
+      setPair(null)
+      setValue("")
       setServerError(parsed.error)
       return
     }
-    const form = changeRelayAddress("", "", text)
-    setServerValue(parsed.wsUrl)
-    setServerError(form.error)
+    updateAddress({ address: parsed.wsUrl, token: parsed.token ?? "", error: "", pairCode: parsed.pairCode })
     if (!parsed.token) return
-    setValue(parsed.token)
     if (opts?.autoSubmit && !isStatic) {
       const switched = relay.switchServer?.(parsed.wsUrl, {
         token: parsed.token,
@@ -193,32 +294,34 @@ export function LoginContainer(props: PiContainerProps) {
         setServerError(switched.error)
         return
       }
-      finishAfterLogin(parsed.token)
+      finishAfterLogin(parsed.token, switched?.ok && switched.url === parsed.wsUrl ? parsed.pairCode : undefined)
     }
   }
 
   const handleAddress = (next: string) => {
+    cancelRead()
     if (next.length - serverValue.length > 1 && looksLikeViewerToken(next)) {
       setValue(next.trim())
       setServerError("")
       return
     }
-    const form = changeRelayAddress(serverValue, value, next)
-    setServerValue(form.address)
-    setValue(form.token)
-    setServerError(form.error)
+    updateAddress(changeRelayAddress(serverValue, value, next))
   }
 
   const toggleEditor = () => {
+    cancelRead()
     if (serverEditable && selected !== initialAddress) setValue("")
+    setPair(null)
     setServerValue(initialAddress)
     setServerError("")
     setServerEditable(prev => !prev)
   }
 
   const handlePasteLink = () => {
+    const signal = beginRead(false)
     void (async () => {
       const nativeText = await nativeReadClipboardText()
+      if (signal.aborted) return
       if (nativeText !== null) {
         if (nativeText.trim()) applyScannedOrPasted(nativeText)
         else setServerError(t("Clipboard is empty"))
@@ -227,6 +330,7 @@ export function LoginContainer(props: PiContainerProps) {
       if (typeof navigator !== "undefined" && typeof navigator.clipboard?.readText === "function") {
         try {
           const text = await navigator.clipboard.readText()
+          if (signal.aborted) return
           if (text.trim()) applyScannedOrPasted(text)
           else setServerError(t("Clipboard is empty"))
           return
@@ -234,17 +338,20 @@ export function LoginContainer(props: PiContainerProps) {
           /* fall through */
         }
       }
-      setServerError(t("Unable to read clipboard; long-press the input field to paste manually"))
+      if (!signal.aborted) setServerError(t("Unable to read clipboard; long-press the input field to paste manually"))
     })()
   }
 
   const handlePickServer = (profile: RelayServerProfile) => {
+    cancelRead()
+    setPair(null)
     setServerValue(profile.url)
     setServerError("")
     setValue(profile.token || "")
   }
 
   const handleSubmit = () => {
+    cancelRead()
     let effectiveToken = value.trim()
     if (hasTeamCredential(effectiveToken)) {
       setValue("")
@@ -270,10 +377,11 @@ export function LoginContainer(props: PiContainerProps) {
         setServerError(switched.error)
         return
       }
+      finishAfterLogin(effectiveToken, switched?.ok && pair?.address === switched.url ? pair.code : undefined)
     } else {
       relay.login(effectiveToken)
+      finishAfterLogin(effectiveToken)
     }
-    finishAfterLogin(effectiveToken)
   }
 
   const card = (
@@ -284,6 +392,7 @@ export function LoginContainer(props: PiContainerProps) {
       state={value.trim() ? "typing" : relay.authError || (!serverEditable && serverError) ? "error" : "empty"}
       value={value}
       onValueChange={(next) => {
+        cancelRead()
         if (next.includes("://")) applyScannedOrPasted(next)
         else { setValue(next); setServerError("") }
       }}
@@ -291,18 +400,23 @@ export function LoginContainer(props: PiContainerProps) {
       serverValue={serverValue}
       onServerChange={handleAddress}
       serverError={serverError || undefined}
+      onCancelPair={pair && pair.address === selected ? () => {
+        cancelRead()
+        setPair(null)
+      } : undefined}
       savedServers={relay.savedServers}
       onPickServer={handlePickServer}
       onDeleteServer={relay.removeSavedServer ? handleDeleteServer : undefined}
       onPasteLink={handlePasteLink}
-      onScanQr={() => setQrChoiceOpen(true)}
+      onScanQr={showScanOptions}
       scanningQr={qrDecoding}
       onToggleServerEdit={native || (fromTeam && !activeUrl) ? undefined : toggleEditor}
       onSubmit={handleSubmit}
+      onConnectIntent={props.prepare}
       errorText={!serverEditable && serverError ? serverError : relay.authError === rosterLimitText() ? relay.authError : relay.authError ? tpl`${relay.authError} ${t("Check the server address and enter its viewer token again.")}` : undefined}
     />
   )
-  const qrChoiceSheet = (
+  const qrChoiceSheet = PiQrSourceSheet && !qrOpen && (
     <PiQrSourceSheet
       open={qrChoiceOpen}
       onOpenChange={setQrChoiceOpen}
@@ -321,18 +435,21 @@ export function LoginContainer(props: PiContainerProps) {
         data-cw-id="pi-qr-album-input"
         onChange={handleQrImageChange}
       />
-      <PiQrScannerModal
-        open={qrOpen}
-        onClose={() => setQrOpen(false)}
-        onDetected={(decoded) => {
-          void nativeHapticTap()
-          applyScannedOrPasted(decoded, { autoSubmit: true })
-        }}
-        onPickPhoto={handleChooseAlbum}
-      />
+      {PiQrScannerModal && (
+        <PiQrScannerModal
+          open={qrOpen}
+          onClose={() => setQrOpen(false)}
+          onDetected={(decoded) => {
+            void nativeHapticTap()
+            applyScannedOrPasted(decoded, { autoSubmit: true })
+          }}
+          onPickPhoto={handleChooseAlbum}
+        />
+      )}
       {deletedServer && (
         <PiUndoToast
           message={tpl`Removed ${deletedServer.name || deletedServer.host}`}
+          undoLabel={t("Undo")}
           onUndo={handleUndoDeleteServer}
           onDismiss={() => {
             if (undoTimerRef.current != null) {

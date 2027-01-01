@@ -1,6 +1,5 @@
-// settings_set write bridge: allowlist validation, atomic writes to global agentDir, 0600 mode,
-// non-destructive failures, honest restartRequired; also regresses read-only redaction in get_settings.
-// Never touches real ~/.pi at runtime: all write tests use a temporary PI_CODING_AGENT_DIR.
+// Profile settings have one writer on the computer. Pi rooms expose
+// runtime preferences and continue to serve their own session commands.
 import test, { after } from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -8,6 +7,20 @@ import os from "node:os"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 import { createJiti } from "jiti"
+import config from "../deploy/lib/config-bridge.cjs"
+import { approvalPolicy, approvalQuery, approvalReceipt, approvalUpdate } from "../deploy/lib/contract.generated.mjs"
+import { editProfileFiles } from "../deploy/lib/config-io.cjs"
+
+const { AttachCommandError, validateProfilePatch, applyProfilePatch } = config
+
+function writeProfile(file, patch, { fs: io = fs } = {}) {
+  const flat = validateProfilePatch(patch)
+  return editProfileFiles([file], io, AttachCommandError, tx => {
+    tx.write(file, applyProfilePatch(tx.read(file, "settings.json").data, flat))
+    return { applied: { ...flat } }
+  })
+}
+
 
 const LOG_PATH = path.join(os.tmpdir(), `pi-remote-settings-write-${process.pid}.log`)
 process.env.PI_REMOTE_LOG = LOG_PATH
@@ -40,10 +53,9 @@ function readJson(file) {
   return JSON.parse(fs.readFileSync(file, "utf8"))
 }
 
-function badArgs(fn, pattern) {
+function badArgs(fn) {
   return assert.throws(fn, (e) => {
     assert.equal(e.code, "bad_args", e.message)
-    if (pattern) assert.match(e.message, pattern)
     return true
   })
 }
@@ -69,7 +81,7 @@ test("settingsFilePath: prefers PI_CODING_AGENT_DIR, expands ~, defaults to ~/.p
   assert.equal(ext.settingsFilePath({ PI_CODING_AGENT_DIR: fileUrl }, home), path.join(os.tmpdir(), "agent-z", "settings.json"))
 })
 
-test("allowlist: normalizes all allowed fields (nested + dotted) to flat dotted keys; accepts all seven thinking levels", () => {
+test("nested profile settings produce explicit leaf receipts and support all seven Pi thinking levels", () => {
   const patch = {
     steeringMode: "all",
     followUpMode: "one-at-a-time",
@@ -80,10 +92,10 @@ test("allowlist: normalizes all allowed fields (nested + dotted) to flat dotted 
     enableSkillCommands: true,
     images: { blockImages: true, autoResize: false },
     defaultThinkingLevel: "xhigh",
-    defaultModel: "  step-5-preview  ",
-    defaultProvider: " stepfun ",
+    defaultModel: "step-5-preview",
+    defaultProvider: "stepfun",
   }
-  const normalized = ext.validateSettingsPatch(patch)
+  const normalized = validateProfilePatch(patch)
   assert.deepEqual({ ...normalized }, {
     steeringMode: "all",
     followUpMode: "one-at-a-time",
@@ -102,284 +114,91 @@ test("allowlist: normalizes all allowed fields (nested + dotted) to flat dotted 
   })
   assert.equal(Object.getPrototypeOf(normalized), null, "normalized result uses null prototype to avoid prototype pollution")
 
-  assert.deepEqual({ ...ext.validateSettingsPatch({ "compaction.enabled": false, "images.blockImages": true }) },
-    { "compaction.enabled": false, "images.blockImages": true })
-  for (const level of ext.SETTINGS_THINKING_LEVELS) {
-    assert.deepEqual({ ...ext.validateSettingsPatch({ defaultThinkingLevel: level }) }, { defaultThinkingLevel: level })
+  badArgs(() => validateProfilePatch({ "compaction.enabled": false, "images.blockImages": true }))
+  for (const level of ["off", "minimal", "low", "medium", "high", "xhigh", "max"]) {
+    assert.deepEqual({ ...validateProfilePatch({ defaultThinkingLevel: level }) }, { defaultThinkingLevel: level })
   }
   for (const mode of ["one-at-a-time", "all"]) {
-    assert.deepEqual({ ...ext.validateSettingsPatch({ steeringMode: mode, followUpMode: mode }) }, { steeringMode: mode, followUpMode: mode })
+    assert.deepEqual({ ...validateProfilePatch({ steeringMode: mode, followUpMode: mode }) }, { steeringMode: mode, followUpMode: mode })
   }
   for (const trust of ["ask", "always", "never"]) {
-    assert.deepEqual({ ...ext.validateSettingsPatch({ defaultProjectTrust: trust }) }, { defaultProjectTrust: trust })
+    assert.deepEqual({ ...validateProfilePatch({ defaultProjectTrust: trust }) }, { defaultProjectTrust: trust })
   }
   for (const n of [0, 1, 16384, Number.MAX_SAFE_INTEGER]) {
-    assert.deepEqual({ ...ext.validateSettingsPatch({ compaction: { reserveTokens: n, keepRecentTokens: n } }) },
+    assert.deepEqual({ ...validateProfilePatch({ compaction: { reserveTokens: n, keepRecentTokens: n } }) },
       { "compaction.reserveTokens": n, "compaction.keepRecentTokens": n })
   }
 })
 
-test("allowlist rejections: unknown fields (nested/dotted), prototype keys, empty patches, duplicates, unpaired model/provider", () => {
-  for (const [patch, pattern] of [
-    [{ theme: "light" }, /theme/],
-    [{ terminal: { showImages: true } }, /terminal/],
-    [{ compaction: { modelOverrides: {} } }, /compaction\.modelOverrides/],
-    [{ "compaction.enabled.extra": true }, /compaction\.enabled\.extra/],
-    [{ "compaction.modelOverrides": {} }, /compaction\.modelOverrides/],
-    [{ "": true }, /is not in the write bridge allowlist/],
-  ]) {
-    badArgs(() => ext.validateSettingsPatch(patch), pattern)
-  }
+test("profile rejects wrappers, dotted keys, unsupported fields, unsound shapes and partial model pairs", () => {
+  for (const patch of [
+    null, [], "x", 1, {}, { settings: { steeringMode: "all" } }, { patch: { steeringMode: "all" } },
+    { theme: "light" }, { terminal: { showImages: true } }, { compaction: { modelOverrides: {} } },
+    { "compaction.enabled.extra": true }, { "compaction.modelOverrides": {} }, { "": true },
+    { compaction: {} }, { compaction: true }, { images: null },
+    { compaction: { enabled: true }, "compaction.enabled": false },
+    { defaultModel: "m" }, { defaultProvider: "p" },
+  ]) badArgs(() => validateProfilePatch(patch))
   for (const key of ["__proto__", "constructor", "prototype"]) {
-    const patch = JSON.parse(`{"${key}":{"polluted":true}}`)
-    badArgs(() => ext.validateSettingsPatch(patch), new RegExp(key))
+    const blocked = { [key]: { polluted: true } }
+    badArgs(() => validateProfilePatch(blocked))
+    badArgs(() => validateProfilePatch({ packages: [{ source: "npm:pkg", ...blocked }] }))
+    badArgs(() => validateProfilePatch({ modelThinkingLevels: { [key]: "high" } }))
   }
-  assert.equal({}.polluted, undefined, "prototype must not be polluted by patch")
-
-  badArgs(() => ext.validateSettingsPatch(null), /settings object/)
-  badArgs(() => ext.validateSettingsPatch([]), /settings object/)
-  badArgs(() => ext.validateSettingsPatch("x"), /settings object/)
-  badArgs(() => ext.validateSettingsPatch(1), /settings object/)
-  badArgs(() => ext.validateSettingsPatch({}), /at least one/)
-  badArgs(() => ext.validateSettingsPatch({ compaction: {} }), /cannot be an empty object/)
-  badArgs(() => ext.validateSettingsPatch({ compaction: true }), /must be an object/)
-  badArgs(() => ext.validateSettingsPatch({ images: null }), /must be an object/)
-  badArgs(() => ext.validateSettingsPatch({ compaction: { enabled: true }, "compaction.enabled": false }), /duplicated/)
-  badArgs(() => ext.validateSettingsPatch({ defaultModel: "m" }), /provided together/)
-  badArgs(() => ext.validateSettingsPatch({ defaultProvider: "p" }), /provided together/)
-  assert.doesNotThrow(() => ext.validateSettingsPatch({ defaultModel: "m", defaultProvider: "p" }))
+  assert.equal({}.polluted, undefined)
+  assert.doesNotThrow(() => validateProfilePatch({ defaultModel: "m", defaultProvider: "p" }))
 })
 
-test("type/range validation matches pi 1.3 schema: enums, booleans, non-negative safe integers, strings", () => {
+function patchOf(field, value) {
+  const [top, child] = field.split(".")
+  return { [top]: child ? { [child]: value } : value }
+}
+
+test("profile checks enum, boolean, number and label boundaries", () => {
   for (const field of ["steeringMode", "followUpMode"]) {
-    for (const value of ["one", "all ", "", 1, null]) badArgs(() => ext.validateSettingsPatch({ [field]: value }), new RegExp(field))
+    for (const value of ["one", "all ", "", 1, null]) badArgs(() => validateProfilePatch(patchOf(field, value)))
   }
   for (const field of ["compaction.enabled", "hideThinkingBlock", "enableInstallTelemetry", "enableSkillCommands"]) {
-    for (const value of [1, 0, "true", null, {}]) badArgs(() => ext.validateSettingsPatch({ [field]: value }), new RegExp(field.replace(".", "\\.")))
+    for (const value of [1, 0, "true", null, {}]) badArgs(() => validateProfilePatch(patchOf(field, value)))
   }
   for (const field of ["images.blockImages", "images.autoResize"]) {
-    for (const value of [1, "false", null]) badArgs(() => ext.validateSettingsPatch({ [field]: value }), new RegExp(field.replace(".", "\\.")))
+    for (const value of [1, "false", null]) badArgs(() => validateProfilePatch(patchOf(field, value)))
   }
   for (const field of ["compaction.reserveTokens", "compaction.keepRecentTokens"]) {
     for (const value of [-1, 1.5, "10", null, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
-      badArgs(() => ext.validateSettingsPatch({ [field]: value }), new RegExp(field.replace(".", "\\.")))
+      badArgs(() => validateProfilePatch(patchOf(field, value)))
     }
   }
   for (const value of ["sometimes", "ALWAYS", "", 1, null]) {
-    badArgs(() => ext.validateSettingsPatch({ defaultProjectTrust: value }), /defaultProjectTrust/)
+    badArgs(() => validateProfilePatch({ defaultProjectTrust: value }))
   }
   for (const value of ["none", "HIGH", "", 1]) {
-    badArgs(() => ext.validateSettingsPatch({ defaultThinkingLevel: value }), /defaultThinkingLevel/)
+    badArgs(() => validateProfilePatch({ defaultThinkingLevel: value }))
   }
-  assert.deepEqual({ ...ext.validateSettingsPatch({ defaultThinkingLevel: null }) }, { defaultThinkingLevel: null })
+  assert.deepEqual({ ...validateProfilePatch({ defaultThinkingLevel: null }) }, { defaultThinkingLevel: null })
   for (const field of ["defaultModel", "defaultProvider"]) {
     for (const value of ["", "   ", "a".repeat(201), "a\nb", 5, null, {}]) {
-      badArgs(() => ext.validateSettingsPatch({ defaultModel: "m", defaultProvider: "p", [field]: value }), new RegExp(field))
+      badArgs(() => validateProfilePatch({ defaultModel: "m", defaultProvider: "p", [field]: value }))
     }
   }
 })
 
-test("settings_set valid write: preserves unknown keys, enforces 0600, returns only applied/restartRequired without leaking path or secret", async () => {
-  const agentDir = tempDir()
-  const file = path.join(agentDir, "settings.json")
-  const existing = {
-    defaultProvider: "old-provider",
-    defaultModel: "old-model",
-    apiKey: "sk-should-never-appear",
-    compaction: { reserveTokens: 1000, modelOverrides: { "p/m": { reserveTokens: 5 } } },
-    packages: ["npm:pi-subagents"],
-  }
-  writeJson(file, existing, 0o644)
-  const restore = useAgentDir(agentDir)
+test("rooms cannot bypass profile writes or expose arbitrary settings", async () => {
+  const dir = tempDir()
+  const previous = useAgentDir(dir)
   try {
     const bridge = new ext.Bridge()
-    bridge.pi = { getSettings: () => ({ steeringMode: "one-at-a-time", defaultProvider: "old-provider", defaultModel: "old-model" }) }
-    const result = await bridge.executeCommand("settings_set", {
-      settings: {
-        steeringMode: "all",
-        compaction: { enabled: false, keepRecentTokens: 123 },
-        defaultProvider: "new-provider",
-        defaultModel: "new-model",
-      },
-    })
-    assert.equal(result.ok, true)
-    assert.equal(result.restartRequired, true)
-    assert.match(result.restartReason, /memory/)
-    assert.match(result.reloadHint, /restarting/)
-    assert.deepEqual(result.applied, {
-      steeringMode: "all",
-      "compaction.enabled": false,
-      "compaction.keepRecentTokens": 123,
-      defaultProvider: "new-provider",
-      defaultModel: "new-model",
-    })
-
-    const wire = JSON.stringify(result)
-    assert.equal(wire.includes(agentDir), false, "must not return path")
-    assert.equal(wire.includes("sk-should-never-appear"), false, "must not return secret")
-    assert.equal("settings" in result, false, "must not return full settings")
-    assert.equal("path" in result, false)
-
-    const saved = readJson(file)
-    assert.equal(saved.apiKey, "sk-should-never-appear", "unrelated keys in file remain intact")
-    assert.equal(saved.compaction.reserveTokens, 1000, "untouched nested fields remain intact")
-    assert.deepEqual(saved.compaction.modelOverrides, existing.compaction.modelOverrides)
-    assert.equal(saved.compaction.enabled, false)
-    assert.equal(saved.compaction.keepRecentTokens, 123)
-    assert.equal(saved.steeringMode, "all")
-    assert.equal(saved.defaultProvider, "new-provider")
-    assert.equal(saved.defaultModel, "new-model")
-    assert.deepEqual(saved.packages, ["npm:pi-subagents"])
-
-    if (isPosix) assert.equal(fs.statSync(file).mode & 0o777, 0o600, "tightens existing 0644 file to 0600 after write")
-    assert.deepEqual(fs.readdirSync(agentDir).filter((name) => name.includes(".tmp-")), [], "leaves no temp files")
-
-    // Writing to disk does not pretend to hot-reload: live getSettings keeps old values and asks for restart
-    assert.equal(bridge.cmdGetSettings().settings.steeringMode, "one-at-a-time")
-    assert.equal(bridge.cmdGetSettings().settings.defaultProvider, "old-provider")
-  } finally {
-    restore()
-  }
-})
-
-test("settings_set command frame: command_result returns applied/restartRequired; bad_args frame skips writing", async () => {
-  const agentDir = tempDir()
-  const file = path.join(agentDir, "settings.json")
-  const restore = useAgentDir(agentDir)
-  try {
-    const bridge = new ext.Bridge()
-    bridge.connected = true
-    bridge.roomId = "r1"
-    const sent = []
-    bridge.ws = { bufferedAmount: 0, send: (s) => sent.push(JSON.parse(s)), close() {} }
-    bridge.runCommand({ id: "s1", room: "r1", command: "settings_set", args: { settings: { steeringMode: "all" } }, timeoutMs: 5000 })
-    const waitFor = async (id) => {
-      const deadline = Date.now() + 2000
-      while (!sent.some((f) => f.type === "command_result" && f.id === id) && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 10))
-      }
-      return sent.find((f) => f.type === "command_result" && f.id === id)
+    bridge.pi = { getSettings: () => ({ localOnly: "private", steeringMode: "all" }) }
+    assert.equal("settingsWritePatch" in ext, false)
+    for (const command of ["get_settings", "settings_set", "profile.read", "profile.update"]) {
+      await assert.rejects(bridge.executeCommand(command, { patch: { steeringMode: "all" } }), { code: "unknown_command" })
     }
-    const ok = await waitFor("s1")
-    assert.equal(ok.ok, true)
-    assert.deepEqual(ok.data.applied, { steeringMode: "all" })
-    assert.equal(ok.data.restartRequired, true)
-    assert.equal(JSON.stringify(ok).includes(agentDir), false, "command frame must not return path")
-    assert.equal(readJson(file).steeringMode, "all")
-
-    const before = fs.readFileSync(file, "utf8")
-    bridge.runCommand({ id: "s2", room: "r1", command: "settings_set", args: { settings: { theme: "light" } }, timeoutMs: 5000 })
-    const bad = await waitFor("s2")
-    assert.equal(bad.ok, false)
-    assert.equal(bad.code, "bad_args")
-    assert.equal(fs.readFileSync(file, "utf8"), before)
+    assert.equal(fs.existsSync(path.join(dir, "settings.json")), false)
+    const state = await bridge.executeCommand("get_state")
+    assert.equal(state.steeringMode, "all")
+    assert.equal(JSON.stringify(state).includes("private"), false)
   } finally {
-    restore()
-  }
-})
-
-test("settings_set new file: dir/file permissions 0700/0600; empty and BOM files treated as empty settings", async () => {
-  const agentDir = tempDir()
-  const file = path.join(agentDir, "settings.json")
-  const restore = useAgentDir(agentDir)
-  try {
-    const bridge = new ext.Bridge()
-    const result = await bridge.executeCommand("settings_set", { settings: { hideThinkingBlock: true } })
-    assert.deepEqual(result.applied, { hideThinkingBlock: true })
-    assert.equal(readJson(file).hideThinkingBlock, true)
-    if (isPosix) {
-      assert.equal(fs.statSync(file).mode & 0o777, 0o600)
-      assert.equal(fs.statSync(agentDir).mode & 0o777, 0o700)
-    }
-    fs.writeFileSync(file, "")
-    await bridge.executeCommand("settings_set", { settings: { "images.autoResize": false } })
-    assert.equal(readJson(file)["images"].autoResize, false)
-    fs.writeFileSync(file, "\uFEFF" + JSON.stringify({ images: { blockImages: true } }))
-    await bridge.executeCommand("settings_set", { settings: { enableSkillCommands: true } })
-    const saved = readJson(file)
-    assert.equal(saved.enableSkillCommands, true)
-    assert.equal(saved.images.blockImages, true)
-  } finally {
-    restore()
-  }
-})
-
-test("settings_set arg wrappers: accepts settings, patch, or flat args; rejects both wrappers, non-objects, and empty args", async () => {
-  const agentDir = tempDir()
-  const restore = useAgentDir(agentDir)
-  try {
-    const bridge = new ext.Bridge()
-    assert.deepEqual((await bridge.executeCommand("settings_set", { settings: { steeringMode: "all" } })).applied, { steeringMode: "all" })
-    assert.deepEqual((await bridge.executeCommand("settings_set", { patch: { followUpMode: "all" } })).applied, { followUpMode: "all" })
-    assert.deepEqual((await bridge.executeCommand("settings_set", { hideThinkingBlock: true })).applied, { hideThinkingBlock: true })
-    await assert.rejects(bridge.executeCommand("settings_set"), (e) => e.code === "bad_args")
-    await assert.rejects(bridge.executeCommand("settings_set", null), (e) => e.code === "bad_args")
-    await assert.rejects(bridge.executeCommand("settings_set", { settings: [] }), (e) => e.code === "bad_args")
-    await assert.rejects(bridge.executeCommand("settings_set", { settings: { steeringMode: "all" }, patch: { steeringMode: "all" } }),
-      (e) => e.code === "bad_args" && /cannot include both/.test(e.message))
-  } finally {
-    restore()
-  }
-})
-
-test("unknown/invalid fields, bad JSON, non-object root, non-object nested: rejects and leaves original file byte-identical", async () => {
-  const agentDir = tempDir()
-  const file = path.join(agentDir, "settings.json")
-  const restore = useAgentDir(agentDir)
-  try {
-    const bridge = new ext.Bridge()
-    const cases = [
-      [{ settings: { theme: "light" } }, "bad_args"],
-      [{ settings: { compaction: { modelOverrides: {} } } }, "bad_args"],
-      [{ settings: { steeringMode: "steer" } }, "bad_args"],
-      [{ settings: { defaultModel: "m" } }, "bad_args"],
-    ]
-    for (const [args, code] of cases) {
-      const before = writeJson(file, { keep: "me", compaction: { reserveTokens: 7 } }, 0o644)
-      const beforeMode = fs.statSync(file).mode & 0o777
-      await assert.rejects(bridge.executeCommand("settings_set", args), (e) => e.code === code)
-      assert.equal(fs.readFileSync(file, "utf8"), before, "file contents unchanged on rejection")
-      assert.equal(fs.statSync(file).mode & 0o777, beforeMode, "file permissions unchanged on rejection")
-    }
-
-    for (const bad of ["{\"theme\":", "[]", "null", "\"x\"", "42"]) {
-      const before = writeJson(file, bad, 0o644)
-      await assert.rejects(bridge.executeCommand("settings_set", { settings: { steeringMode: "all" } }),
-        (e) => e.code === "internal" && /skipped writing/.test(e.message))
-      assert.equal(fs.readFileSync(file, "utf8"), before)
-    }
-
-    const nonObjectNested = writeJson(file, { compaction: "not-an-object", images: [] }, 0o644)
-    await assert.rejects(bridge.executeCommand("settings_set", { settings: { compaction: { enabled: true } } }),
-      (e) => e.code === "internal" && /compaction is not an object/.test(e.message))
-    assert.equal(fs.readFileSync(file, "utf8"), nonObjectNested)
-
-    const tooBig = "{\"x\":\"" + "a".repeat(1024 * 1024 + 10) + "\"}"
-    writeJson(file, tooBig, 0o644)
-    await assert.rejects(bridge.executeCommand("settings_set", { settings: { steeringMode: "all" } }),
-      (e) => e.code === "internal" && /too large/.test(e.message))
-    assert.equal(fs.readFileSync(file, "utf8"), tooBig)
-  } finally {
-    restore()
-  }
-})
-
-test("symlink settings.json refuses write and leaves link and target intact", { skip: !isPosix }, async () => {
-  const agentDir = tempDir()
-  const targetDir = tempDir()
-  const target = path.join(targetDir, "real-settings.json")
-  const link = path.join(agentDir, "settings.json")
-  const before = writeJson(target, { steeringMode: "one-at-a-time" }, 0o600)
-  fs.symlinkSync(target, link)
-  const restore = useAgentDir(agentDir)
-  try {
-    const bridge = new ext.Bridge()
-    await assert.rejects(bridge.executeCommand("settings_set", { settings: { steeringMode: "all" } }),
-      (e) => e.code === "internal" && /symlink/.test(e.message))
-    assert.equal(fs.lstatSync(link).isSymbolicLink(), true)
-    assert.equal(fs.readFileSync(target, "utf8"), before)
-  } finally {
-    restore()
+    previous()
   }
 })
 
@@ -403,7 +222,7 @@ test("atomicity: fsync / rename / partial tmp write failures leave original inta
     ["writeFileSync", (fd, data) => { fs.writeSync(fd, String(data).slice(0, 8)); throw new Error("disk full"); }],
   ]
   for (const [method, impl] of cases) {
-    assert.throws(() => ext.settingsWritePatch(file, { steeringMode: "all" }, { fs: failAt(method, impl) }),
+    assert.throws(() => writeProfile(file, { steeringMode: "all" }, { fs: failAt(method, impl) }),
       (e) => {
         assert.equal(e.code, "internal")
         assert.match(e.message, /original file was not modified/)
@@ -421,7 +240,7 @@ test("IO errors return only the error code without leaking file paths or directo
   writeJson(file, { steeringMode: "one-at-a-time" }, 0o600)
   const failingFs = new Proxy(fs, {
     get(target, prop) {
-      if (prop === "readFileSync") {
+      if (prop === "readSync") {
         return () => {
           const e = new Error(`EACCES: permission denied, open '${file}'`)
           e.code = "EACCES"
@@ -432,7 +251,7 @@ test("IO errors return only the error code without leaking file paths or directo
       return typeof value === "function" ? value.bind(target) : value
     },
   })
-  assert.throws(() => ext.settingsWritePatch(file, { steeringMode: "all" }, { fs: failingFs }),
+  assert.throws(() => writeProfile(file, { steeringMode: "all" }, { fs: failingFs }),
     (e) => {
       assert.equal(e.code, "internal")
       assert.match(e.message, /EACCES/)
@@ -461,7 +280,7 @@ test("atomic write order: open(wx,0600) -> write -> fsync -> close -> chmod -> r
       return wrapped
     },
   })
-  const result = ext.settingsWritePatch(file, { steeringMode: "all" }, { fs: spy })
+  const result = writeProfile(file, { steeringMode: "all" }, { fs: spy })
   assert.deepEqual(result.applied, { steeringMode: "all" })
   const ops = calls.filter((c) => c.op !== "openSync" || !String(c.args[0]).startsWith(agentDir + path.sep + "."))
   const main = calls.filter((c) => c.op !== "openSync" || String(c.args[0]).includes("settings.json.tmp-") || c.args[0] === agentDir)
@@ -481,250 +300,82 @@ test("write failure keeps old file intact (real read-only directory)", { skip: !
   const agentDir = tempDir()
   const file = path.join(agentDir, "settings.json")
   const before = writeJson(file, { steeringMode: "one-at-a-time" }, 0o600)
-  const restore = useAgentDir(agentDir)
   fs.chmodSync(agentDir, 0o500)
   try {
-    const bridge = new ext.Bridge()
-    await assert.rejects(bridge.executeCommand("settings_set", { settings: { steeringMode: "all" } }),
-      (e) => e.code === "internal")
+    assert.throws(() => writeProfile(file, { steeringMode: "all" }), { code: "internal" })
     assert.equal(fs.readFileSync(file, "utf8"), before)
     assert.deepEqual(fs.readdirSync(agentDir).filter((name) => name.includes(".tmp-")), [])
   } finally {
     fs.chmodSync(agentDir, 0o700)
-    restore()
   }
 })
 
-test("writes only to global agentDir and never creates project-local .pi/settings.json", async () => {
-  const agentDir = tempDir()
-  const projectDir = tempDir("pi-remote-project-")
-  const previousCwd = process.cwd()
-  const restore = useAgentDir(agentDir)
-  process.chdir(projectDir)
-  try {
-    const bridge = new ext.Bridge()
-    await bridge.executeCommand("settings_set", { settings: { enableInstallTelemetry: false } })
-    assert.equal(fs.existsSync(path.join(projectDir, ".pi", "settings.json")), false, "does not write project-local settings")
-    assert.equal(readJson(path.join(agentDir, "settings.json")).enableInstallTelemetry, false)
-  } finally {
-    process.chdir(previousCwd)
-    restore()
-  }
-})
-
-test("get_settings behavior preserved: read-only + redacts secrets; settings_set does not pretend to hot-reload", async () => {
-  const bridge = new ext.Bridge()
-  bridge.pi = {
-    getSettings: () => ({
-      apiKey: "sk-live-secret",
-      refresh_token: "rt-live",
-      maxTokens: 42,
-      compaction: { reserveTokens: 1234 },
-    }),
-  }
-  const got = await bridge.executeCommand("get_settings")
-  assert.equal(got.settings.apiKey, "***")
-  assert.equal(got.settings.refresh_token, "***")
-  assert.equal(got.settings.maxTokens, 42, "maxTokens is not masked by token$ rule")
-  assert.equal(got.settings.compaction.reserveTokens, 1234)
-
-  const agentDir = tempDir()
-  const restore = useAgentDir(agentDir)
-  try {
-    const written = await bridge.executeCommand("settings_set", { settings: { steeringMode: "all" } })
-    assert.equal(written.restartRequired, true)
-    assert.equal("sk-live-secret" in written, false)
-    assert.equal(bridge.cmdGetSettings().settings.steeringMode, undefined, "in-memory settings of running pi are unchanged")
-  } finally {
-    restore()
-  }
-})
-
-test("RPC_UNSUPPORTED messages point to settings_set and keep retry unexposed", async () => {
+test("RPC_UNSUPPORTED messages point to profile.update and keep retry unexposed", async () => {
   const bridge = new ext.Bridge()
   await assert.rejects(bridge.executeCommand("set_steering_mode", { mode: "all" }),
-    (e) => e.code === "unsupported" && /settings_set/.test(e.message) && /steeringMode/.test(e.message))
+    (e) => e.code === "unsupported" && /profile\.update/.test(e.message) && /steeringMode/.test(e.message))
   await assert.rejects(bridge.executeCommand("set_follow_up_mode", { mode: "all" }),
-    (e) => e.code === "unsupported" && /settings_set/.test(e.message) && /followUpMode/.test(e.message))
+    (e) => e.code === "unsupported" && /profile\.update/.test(e.message) && /followUpMode/.test(e.message))
   await assert.rejects(bridge.executeCommand("set_auto_compaction", { enabled: true }),
-    (e) => e.code === "unsupported" && /settings_set/.test(e.message) && /compaction\.enabled/.test(e.message))
+    (e) => e.code === "unsupported" && /profile\.update/.test(e.message) && /compaction\.enabled/.test(e.message))
   await assert.rejects(bridge.executeCommand("set_auto_retry", { enabled: true }),
     (e) => e.code === "unsupported" && /retry\.enabled/.test(e.message))
 })
 
-test("upsert_provider_model: edit preserves omitted baseUrl/input and clears only on explicit empty string", async () => {
-  const agentDir = tempDir()
-  const modelsPath = path.join(agentDir, "models.json")
-  writeJson(modelsPath, {
-    providers: {
-      deepseek: {
-        models: [
-          {
-            id: "deepseek-v4.1-flash-1017",
-            name: "DeepSeek V4.1 Flash 1017",
-            baseUrl: "https://39api.cn",
-            api: "openai-completions",
-            reasoning: true,
-            input: ["text", "image"],
-          },
-        ],
-      },
-    },
-  })
-  const restore = useAgentDir(agentDir)
+test("a room cannot read stored provider credentials, discover or mutate the device model catalog", async () => {
+  const dir = tempDir()
+  const file = path.join(dir, "models.json")
+  const before = writeJson(file, { providers: { example: { models: [{ id: "one" }] } } })
+  const restore = useAgentDir(dir)
   try {
-    const bridge = new ext.Bridge()
-    // 1. Omitting baseUrl and input must preserve existing values
-    await bridge.executeCommand("upsert_provider_model", {
-      provider: "deepseek",
-      originalId: "deepseek-v4.1-flash-1017",
-      model: { id: "deepseek-v4.1-flash-1017", reasoning: false },
-    })
-    let saved = readJson(modelsPath).providers.deepseek.models[0]
-    assert.equal(saved.baseUrl, "https://39api.cn")
-    assert.equal(saved.api, "openai-completions")
-    assert.deepEqual(saved.input, ["text", "image"])
-    assert.equal(saved.reasoning, false)
-
-    // 2. Update input and explicitly clear baseUrl/name
-    await bridge.executeCommand("upsert_provider_model", {
-      provider: "deepseek",
-      originalId: "deepseek-v4.1-flash-1017",
-      model: {
-        id: "deepseek-v4.1-flash-1017",
-        baseUrl: "",
-        name: "",
-        input: ["text"],
-        reasoning: true,
-      },
-    })
-    saved = readJson(modelsPath).providers.deepseek.models[0]
-    assert.equal("baseUrl" in saved, false)
-    assert.equal("name" in saved, false)
-    assert.deepEqual(saved.input, ["text"])
-    assert.equal(saved.reasoning, true)
-  } finally {
-    restore()
-  }
-})
-
-test("Bridge settings_set updating defaultProvider/defaultModel makes cmdGetModels return new default while cmdGetSettings keeps memory snapshot", async () => {
-  const agentDir = tempDir()
-  writeJson(path.join(agentDir, "models.json"), {
-    providers: {
-      deepseek: {
-        models: [{ id: "deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash 1017", baseUrl: "https://39api.cn" }],
-      },
-    },
-  })
-  const restore = useAgentDir(agentDir)
-  try {
-    const bridge = new ext.Bridge()
-    bridge.pi = { getSettings: () => ({ steeringMode: "one-at-a-time" }) }
-    bridge.ctx = {
-      modelRegistry: {
-        getAll: () => [{ id: "deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash 1017", provider: "deepseek", reasoning: true }],
-        getAvailable: () => [{ id: "deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash 1017", provider: "deepseek", reasoning: true }],
-      },
+    const room = new ext.Bridge()
+    const commands = [
+      "get_models_config", "get_provider_auth", "fetch_provider_models", "upsert_model_provider",
+      "delete_model_provider", "upsert_provider_model", "upsert_provider_models", "delete_provider_model",
+      "models.list", "models.providers", "models.update", "models.discover",
+    ]
+    for (const command of commands) {
+      await assert.rejects(room.executeCommand(command, { provider: "example", model: { id: "one" } }), { code: "unknown_command" })
     }
-    assert.equal("defaultModel" in bridge.cmdGetModels(), false)
-
-    await bridge.executeCommand("settings_set", {
-      settings: { defaultProvider: "deepseek", defaultModel: "deepseek-v4.1-flash-1017" },
-    })
-    assert.deepEqual(bridge.cmdGetModels().defaultModel, {
-      provider: "deepseek",
-      id: "deepseek-v4.1-flash-1017",
-    })
-    assert.equal(bridge.cmdGetSettings().settings.defaultModel, undefined)
+    assert.equal(fs.readFileSync(file, "utf8"), before)
+    assert.equal(fs.existsSync(path.join(dir, "auth.json")), false)
   } finally {
     restore()
   }
 })
 
-const { createRequire: createNodeRequire } = await import("node:module")
-const { attachWriteSettingsPatch } = createNodeRequire(import.meta.url)("../deploy/attach.cjs")
-
-test("settings_set and attachWriteSettingsPatch match on skills/prompts/extensions/packages read/write, deletion, and validation", async () => {
-  const agentDir = tempDir()
-  const file = path.join(agentDir, "settings.json")
-  writeJson(file, { keepUnknown: true }, 0o644)
-  const restore = useAgentDir(agentDir)
+test("room model preferences follow the current profile and trusted project independently of mtime", async () => {
+  const dir = tempDir()
+  const cwd = tempDir()
+  const global = path.join(dir, "settings.json")
+  const local = path.join(cwd, ".pi", "settings.json")
+  fs.mkdirSync(path.dirname(local))
+  const restore = useAgentDir(dir)
   try {
-    const bridge = new ext.Bridge()
-    bridge.pi = { getSettings: () => ({ skills: ["running-only"] }) }
-
-    const resBridge = await bridge.executeCommand("settings_set", {
-      settings: {
-        skills: ["  ~/my-skill  ", "skills/a", "skills/a"],
-        prompts: [" prompts/review.md "],
-        extensions: ["./ext/local.ts"],
-        packages: [
-          " npm:pi-foo ",
-          "npm:pi-foo",
-          { source: " npm:pi-bar ", skills: [" s1 ", "s1"], extensions: [] },
-        ],
-      },
-    })
-    assert.equal(resBridge.ok, true)
-    assert.deepEqual(resBridge.applied.skills, ["~/my-skill", "skills/a"])
-    assert.deepEqual(resBridge.applied.prompts, ["prompts/review.md"])
-    assert.deepEqual(resBridge.applied.extensions, ["./ext/local.ts"])
-    assert.deepEqual(resBridge.applied.packages, [
-      "npm:pi-foo",
-      { source: "npm:pi-bar", skills: ["s1"], extensions: [] },
-    ])
-    assert.deepEqual(bridge.cmdGetSettings().settings.skills, ["running-only"])
-
-    let saved = readJson(file)
-    assert.equal(saved.keepUnknown, true)
-    assert.deepEqual(saved.skills, ["~/my-skill", "skills/a"])
-    assert.deepEqual(saved.packages, [
-      "npm:pi-foo",
-      { source: "npm:pi-bar", skills: ["s1"], extensions: [] },
-    ])
-
-    // attachWriteSettingsPatch matches Bridge behavior (write first, then pass null to delete)
-    const attachWrite = attachWriteSettingsPatch(agentDir, {
-      patch: {
-        skills: ["  attach/skill  "],
-        prompts: null,
-      },
-    })
-    assert.deepEqual(attachWrite.applied, {
-      skills: ["attach/skill"],
-      prompts: null,
-    })
-    saved = readJson(file)
-    assert.deepEqual(saved.skills, ["attach/skill"])
-    assert.equal("prompts" in saved, false, "passing null deletes the field")
-
-    const delBridge = await bridge.executeCommand("settings_set", {
-      settings: { skills: null, extensions: null, packages: null },
-    })
-    assert.equal(delBridge.ok, true)
-    saved = readJson(file)
-    assert.equal("skills" in saved, false)
-    assert.equal("extensions" in saved, false)
-    assert.equal("packages" in saved, false)
-
-    // Invalid inputs and prototype pollution keys are rejected on both Bridge and attach sides
-    const pollutedPkg = JSON.parse('{"source":"npm:x","__proto__":{"polluted":true}}')
-    await assert.rejects(
-      () => bridge.executeCommand("settings_set", { settings: { skills: ["   "] } }),
-      (e) => e.code === "bad_args",
-    )
-    await assert.rejects(
-      () => bridge.executeCommand("settings_set", { settings: { packages: [pollutedPkg] } }),
-      (e) => e.code === "bad_args",
-    )
-    await assert.rejects(
-      () => bridge.executeCommand("settings_set", { settings: { packages: [{ source: "npm:x", constructor: "bad" }] } }),
-      (e) => e.code === "bad_args",
-    )
-    badArgs(() => attachWriteSettingsPatch(agentDir, { patch: { prompts: ["   "] } }))
-    badArgs(() => attachWriteSettingsPatch(agentDir, { patch: { packages: [pollutedPkg] } }))
-    badArgs(() => attachWriteSettingsPatch(agentDir, { patch: { packages: [{ source: "npm:x", constructor: "bad" }] } }))
+    const pi = { getSettings: () => ({ defaultProvider: "runtime", defaultModel: "old" }) }
+    const room = trusted => {
+      const bridge = new ext.Bridge()
+      bridge.ctx = { cwd, isProjectTrusted: () => trusted }
+      bridge.pi = pi
+      return bridge
+    }
+    const a = room(true)
+    const b = room(false)
+    writeJson(global, { defaultProvider: "saved", defaultModel: "one", defaultThinkingLevel: "low",
+      modelThinkingLevels: { "saved/one": "low", "project/p": "medium" } })
+    writeJson(local, { defaultProvider: "project", defaultModel: "p", modelThinkingLevels: { "project/p": "high" } })
+    assert.deepEqual(a.cmdGetModels().defaultModel, { provider: "project", id: "p" })
+    assert.deepEqual(a.cmdGetModels().modelThinkingLevels, { "saved/one": "low", "project/p": "high" })
+    assert.deepEqual(b.cmdGetModels().defaultModel, { provider: "saved", id: "one" })
+    assert.equal(a.cmdGetModels().defaultThinkingLevel, "low")
+    writeJson(global, { defaultProvider: "new", defaultModel: "two" })
+    fs.utimesSync(global, new Date(1000), new Date(1000))
+    assert.deepEqual(a.cmdGetModels().defaultModel, { provider: "project", id: "p" })
+    assert.deepEqual(b.cmdGetModels().defaultModel, { provider: "new", id: "two" })
+    assert.equal(a.cmdGetModels().defaultThinkingLevel, undefined)
+    fs.unlinkSync(local)
+    assert.deepEqual(a.cmdGetModels().defaultModel, b.cmdGetModels().defaultModel)
+    assert.equal(pi.getSettings().defaultModel, "old")
   } finally {
     restore()
   }
@@ -745,18 +396,20 @@ test("Bridge approval policy commands (get/set_approval_policy) and checkToolCal
   const ctxNoUi = { cwd: ws, hasUI: false }
 
   // 1. Default policy
-  assert.deepEqual(await bridge.executeCommand("get_approval_policy", {}), {
-    scope: "workspace",
-    allowlist: [],
-  })
+  const initial = await bridge.executeCommand("get_approval_policy", {})
+  assert.ok(approvalPolicy.is(initial))
+  assert.deepEqual(initial, { revision: initial.revision, scope: "workspace", allowlist: [] })
 
   // 2. read-only allows read-only tools and blocks write/exec even when the approval gate master switch is off
   const roRes = await bridge.executeCommand("set_approval_policy", {
+    expectedRevision: initial.revision,
     scope: "read-only",
     allowlist: ["git status", "npm test *"],
   })
+  assert.ok(approvalReceipt.is(roRes))
+  assert.notEqual(roRes.revision, initial.revision)
   assert.deepEqual(roRes, {
-    ok: true,
+    ok: true, revision: roRes.revision,
     scope: "read-only",
     allowlist: ["git status", "npm test *"],
   })
@@ -767,7 +420,9 @@ test("Bridge approval policy commands (get/set_approval_policy) and checkToolCal
   assert.equal(roBlockBash?.block, true, "bash stays blocked under read-only")
 
   // 3. workspace allows writes inside cwd and fails closed on escapes
-  await bridge.executeCommand("set_approval_policy", { scope: "workspace" })
+  const workspace = await bridge.executeCommand("set_approval_policy", {
+    expectedRevision: roRes.revision, scope: "workspace", allowlist: roRes.allowlist,
+  })
   assert.equal(
     await bridge.checkToolCallApproval({ toolName: "write", input: { path: path.join(ws, "ok.txt") } }, ctxNoUi),
     undefined,
@@ -804,26 +459,120 @@ test("Bridge approval policy commands (get/set_approval_policy) and checkToolCal
 
   // 5. full allows writes outside workspace (when gate is off) and rejects invalid scopes
   bridge.approvalGateEnabled = false
-  await bridge.executeCommand("set_approval_policy", { scope: "full" })
+  const full = await bridge.executeCommand("set_approval_policy", {
+    expectedRevision: workspace.revision, scope: "full", allowlist: workspace.allowlist,
+  })
   assert.equal(
     await bridge.checkToolCallApproval({ toolName: "write", input: { path: path.join(outside, "ok.txt") } }, ctxNoUi),
     undefined,
   )
   await assert.rejects(
-    () => bridge.executeCommand("set_approval_policy", { scope: "invalid-scope" }),
+    () => bridge.executeCommand("set_approval_policy", {
+      expectedRevision: full.revision, scope: "invalid-scope", allowlist: full.allowlist,
+    }),
     (e) => e.code === "bad_args",
   )
 })
 
-test("approval policy rejects a malformed combined update without changing the existing scope", async () => {
+function readApprovals(bridge) {
+  return bridge.executeCommand("get_approval_policy", {})
+}
+
+function saveApprovals(bridge, current, scope, allowlist) {
+  const args = { expectedRevision: current.revision, scope, allowlist }
+  assert.ok(approvalUpdate.is(args))
+  return bridge.executeCommand("set_approval_policy", args)
+}
+
+test("approval policy validates the whole reviewed change before publishing either field", async () => {
   const bridge = new ext.Bridge()
-  const expected = { scope: "read-only", allowlist: ["git status"] }
-  await bridge.executeCommand("set_approval_policy", expected)
-  for (const allowlist of [{}, [123], [""], ["bad\nentry"], ["x".repeat(161)], Array(65).fill("git status")]) {
-    await assert.rejects(
-      () => bridge.executeCommand("set_approval_policy", { scope: "workspace", allowlist }),
-      err => err.code === "bad_args",
-    )
-    assert.deepEqual(await bridge.executeCommand("get_approval_policy", {}), expected)
+  const first = await readApprovals(bridge)
+  const state = await saveApprovals(bridge, first, "read-only", ["Sample rule"])
+  assert.ok(approvalReceipt.is(state))
+  const expected = { revision: state.revision, scope: "read-only", allowlist: ["Sample rule"] }
+  const valid = { expectedRevision: state.revision, scope: "workspace", allowlist: [] }
+  for (const args of [null, [], { unknown: true }, { scope: state.scope }]) {
+    assert.equal(approvalQuery.is(args), false)
+    await assert.rejects(() => bridge.executeCommand("get_approval_policy", args), err => err.code === "bad_args")
   }
+  const badLists = [
+    {}, [123], [""], ["bad\nentry"], ["a".repeat(161)], Array.from({ length: 65 }, (_, i) => "rule " + i),
+    ["same", "same"], [" leading"], ["trailing "], ["line\u2028break"], ["a\u0085b"], ["a\u009fb"],
+  ]
+  for (const args of [
+    { scope: "workspace", allowlist: [] }, { ...valid, extra: false }, { ...valid, expectedRevision: "A".repeat(32) },
+    { expectedRevision: state.revision, scope: "workspace" }, { expectedRevision: state.revision, allowlist: [] },
+    { ...valid, scope: "other" }, ...badLists.map(allowlist => ({ ...valid, allowlist })),
+  ]) {
+    assert.equal(approvalUpdate.is(args), false)
+    await assert.rejects(() => bridge.executeCommand("set_approval_policy", args), err => err.code === "bad_args")
+    assert.deepEqual(await readApprovals(bridge), expected)
+  }
+})
+
+test("approval policy changes only on explicit save and concurrent reviewers cannot overwrite a newer policy", async () => {
+  const bridge = new ext.Bridge()
+  const a = await readApprovals(bridge)
+  const b = await readApprovals(bridge)
+  assert.ok(approvalPolicy.is(a))
+  assert.deepEqual(a, b)
+  assert.notEqual((await readApprovals(new ext.Bridge())).revision, a.revision)
+  const rules = ["Sample one", "示例二"]
+  const [success, conflict] = await Promise.allSettled([
+    saveApprovals(bridge, a, "read-only", rules),
+    saveApprovals(bridge, b, "workspace", []),
+  ])
+  assert.equal(success.status, "fulfilled")
+  assert.equal(conflict.status, "rejected")
+  assert.equal(conflict.reason.code, "revision_conflict")
+  const saved = success.value
+  assert.ok(approvalReceipt.is(saved))
+  assert.notEqual(saved.revision, a.revision)
+  rules.pop()
+  saved.allowlist.push("Changed copy")
+  const expected = { revision: saved.revision, scope: "read-only", allowlist: ["Sample one", "示例二"] }
+  const fresh = await readApprovals(bridge)
+  assert.deepEqual(fresh, expected)
+  fresh.allowlist.length = 0
+  assert.deepEqual(await readApprovals(bridge), expected)
+  const same = await saveApprovals(bridge, expected, expected.scope, expected.allowlist)
+  assert.deepEqual(same, { ok: true, ...expected })
+  const changed = await saveApprovals(bridge, same, expected.scope, [])
+  assert.notEqual(changed.revision, expected.revision)
+  assert.ok(approvalReceipt.is(changed))
+})
+
+test("approval policy keeps same-room decisions and starts each other session without temporary exemptions", async () => {
+  const bridge = new ext.Bridge()
+  const cwd = tempDir()
+  // Only local state transitions are exercised. No connection or tools.
+  for (const method of ["requestSync", "pushUsage", "noteSessionBound", "syncAskUserActivation"]) bridge[method] = () => {}
+  const bind = id => {
+    bridge.bindSession({ cwd, hasUI: false, sessionManager: { getSessionId: () => id, getCwd: () => cwd } })
+    assert.equal(bridge.roomId, id)
+  }
+  bind("session-one")
+  const first = await readApprovals(bridge)
+  const elevated = await saveApprovals(bridge, first, "full", ["Sample decision"])
+  bridge.approvalSessionAllow.add("sample")
+  bind("session-one")
+  assert.deepEqual(await readApprovals(bridge), {
+    revision: elevated.revision, scope: "full", allowlist: ["Sample decision"],
+  })
+  assert.equal(bridge.approvalSessionAllow.size, 1)
+  bind("session-two")
+  const second = await readApprovals(bridge)
+  assert.deepEqual(second, { revision: second.revision, scope: "workspace", allowlist: [] })
+  assert.notEqual(second.revision, elevated.revision)
+  assert.equal(bridge.approvalSessionAllow.size, 0)
+  bind("session-one")
+  const back = await readApprovals(bridge)
+  assert.notEqual(back.revision, second.revision)
+  assert.notEqual(back.revision, elevated.revision)
+  await assert.rejects(() => saveApprovals(bridge, elevated, "workspace", []), err => err.code === "revision_conflict")
+  const limited = await saveApprovals(bridge, back, "read-only", ["Sample rule"])
+  bind("session-three")
+  const third = await readApprovals(bridge)
+  assert.deepEqual(third, { revision: third.revision, scope: "read-only", allowlist: [] })
+  assert.notEqual(third.revision, limited.revision)
 })

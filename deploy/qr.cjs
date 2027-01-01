@@ -93,7 +93,8 @@ function resolveQrConfig(cli = {}, options = {}) {
   }
   const configPath = path.join(root, "relay", "config.json");
   const hasRelay = !cli.envFile && fs.existsSync(configPath);
-  const relayCfg = hasRelay ? readJsonQuiet(configPath) || {} : {};
+  const relayCfg = hasRelay ? readJsonQuiet(configPath) : {};
+  if (!relayCfg || Array.isArray(relayCfg)) throw new Error("Cannot read relay/config.json. Check it before sharing a QR code.");
   const envTarget = env.PI_REMOTE_VIEWER_TOKEN || env.PI_REMOTE_VIEWER_PORT ||
     env.PI_REMOTE_VIEWER_HOST || env.PI_REMOTE_VIEWER_BIND || env.PI_REMOTE_PUBLIC_URL;
   const dockerEnvPath = path.join(root, "deploy", "docker", ".env");
@@ -140,27 +141,25 @@ function resolveQrConfig(cli = {}, options = {}) {
     dockerEnvVars.PI_REMOTE_SERVER_NAME,
     os.hostname(),
   );
-  const envPublicUrl = localQr.normalizeViewerOrigin(
-    pick(explicitEnvVars.PI_REMOTE_PUBLIC_URL, env.PI_REMOTE_PUBLIC_URL, dockerEnvVars.PI_REMOTE_PUBLIC_URL),
-  );
   const qrEnv = { ...dockerEnvVars, ...env, ...explicitEnvVars };
+  const network = require("../relay/config").resolveNetworkConfig(relayCfg, qrEnv, { getInterfaces: options.getInterfaces });
+  const envPublicUrl = localQr.normalizeViewerOrigin(network.publicUrl);
   const publishedViewer = localQr.publishedViewer(qrEnv);
   if (publishedViewer && cli.viewerPort > 0) publishedViewer.port = viewerPort;
   const activeTunnelUrl = !cli.envFile && !fallback && !publishedViewer && !cli.url && !envPublicUrl && !cli.tunnel
     ? detectActiveLocalTunnelUrl(env, viewerPort) : "";
   const publicUrl = cli.url || envPublicUrl || activeTunnelUrl;
 
-  const viewerHost = pick(explicitEnvVars.PI_REMOTE_VIEWER_HOST, env.PI_REMOTE_VIEWER_HOST,
-    relayCfg.viewerHost, dockerEnvVars.PI_REMOTE_VIEWER_HOST);
+  const { viewerHost, lanPolicy, allowIpv6Lan } = network;
   const personalAccess = relayCfg.personalAccess;
   const result = { viewerPort, localPort, viewerToken, serverName, publicUrl,
-    ...(relayCfg.lanPolicy ? { lanPolicy: relayCfg.lanPolicy } : {}),
-    ...(relayCfg.allowIpv6Lan === true ? { allowIpv6Lan: true } : {}),
+    ...(lanPolicy ? { lanPolicy } : {}),
+    ...(allowIpv6Lan ? { allowIpv6Lan } : {}),
     ...(publishedViewer ? { publishedViewer } : {}),
     ...(localQr.parseRelayCliArgs([], qrEnv).urlOnlyQr ? { urlOnlyQr: true } : {}),
     ...(viewerHost ? { viewerHost } : {}), ...(personalAccess != null ? { personalAccess } : {}) };
   if (personalAccess) Object.defineProperty(result, "localConfig", {
-    value: { ...relayCfg, viewerPort, localPort, viewerToken, viewerHost },
+    value: { ...relayCfg, ...network, viewerPort, localPort, viewerToken },
   });
   return result;
 }
@@ -269,7 +268,7 @@ async function main(argv, options = {}) {
   }
   let cfg;
   try {
-    cfg = resolveQrConfig(cli, { root: options.root || ROOT, env: options.env || process.env });
+    cfg = resolveQrConfig(cli, { root: options.root || ROOT, env: options.env || process.env, getInterfaces: options.lanDeps?.networkInterfaces });
     if (cfg.urlOnlyQr) cli.urlOnly = true;
   } catch (e) {
     err("[qr] " + (e && e.message ? e.message : String(e)));
@@ -378,8 +377,8 @@ async function main(argv, options = {}) {
     }
   }
   if (cfg.allowIpv6Lan === true) {
-    const { lanIpv6Candidates } = require("../relay/access");
-    const v6 = lanIpv6Candidates(options.lanDeps?.networkInterfaces)[0];
+    const { viewerIpv6Candidates } = require("../relay/access");
+    const v6 = !cfg.publishedViewer && viewerIpv6Candidates(cfg, options.lanDeps?.networkInterfaces)[0];
     if (v6) {
       out("");
       out(`[qr] Optional IPv6 LAN address (plaintext HTTP/WS; ensure firewall permits port ${cfg.viewerPort}): http://[${v6.address}]:${cfg.viewerPort}/`);

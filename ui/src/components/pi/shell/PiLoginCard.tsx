@@ -1,11 +1,11 @@
-import { useId, type ReactNode } from "react"
+import { useId, useState, type ReactNode } from "react"
 import { Camera, ClipboardPaste, Server, X } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { PiSpinner } from "@/components/pi/shared/PiSpinner"
-import { PiMark, usePiStatic } from "@/components/pi/shared"
+import { PiMark } from "@/components/pi/shared/PiMark"
+import { usePiStatic } from "@/components/pi/shared/layers"
 import { hapticImpact, hapticSelection } from "@/platform/haptics"
-import { addressKey } from "@/relay/loginForm"
-import type { RelayServerProfile } from "@/relay/relayEndpoint"
+import { parseRelayInput, type RelayServerProfile } from "@/relay/relayEndpoint"
 import { APrimaryButton, ATokenInput } from "./parts"
 import { t, tpl } from "../../../i18n/index.ts"
 
@@ -24,6 +24,7 @@ export interface PiLoginCardProps {
   onValueChange?: (value: string) => void
   /** P5: click "Connect" / press Enter (called only when trimmed token is non-empty) */
   onSubmit?: () => void
+  onConnectIntent?: () => void
   /** P5: red text under input (humanized relay.authError); defaults to generic copy in error state */
   errorText?: string
   /** Multi-relay server input (expanded by default in Android App; toggleable from footnote on Web) */
@@ -31,6 +32,7 @@ export interface PiLoginCardProps {
   serverValue?: string
   onServerChange?: (value: string) => void
   serverError?: string
+  onCancelPair?: () => void
   savedServers?: readonly RelayServerProfile[]
   onPickServer?: (profile: RelayServerProfile) => void
   onDeleteServer?: (id: string) => void
@@ -60,11 +62,13 @@ export function PiLoginCard({
   value = "",
   onValueChange,
   onSubmit,
+  onConnectIntent,
   errorText,
   serverEditable = false,
   serverValue = "",
   onServerChange,
   serverError,
+  onCancelPair,
   savedServers,
   onPickServer,
   onDeleteServer,
@@ -82,7 +86,10 @@ export function PiLoginCard({
   const serverErrorId = useId()
   const phone = variant === "phone"
   const scale = phone ? "lg" : "field"
-  const endpoint = serverEditable ? addressKey(serverValue) : ""
+  const [addressChecked, setAddressChecked] = useState(false)
+  const parsed = serverEditable ? parseRelayInput(serverValue) : undefined
+  const endpoint = parsed && !("error" in parsed) ? parsed.wsUrl : ""
+  const addressError = serverError || (addressChecked && parsed && "error" in parsed ? parsed.error : undefined)
   const serverReady = !serverEditable || !!endpoint
   const ready = value.trim().length > 0 && serverReady
   const connecting = state === "connecting"
@@ -137,11 +144,13 @@ export function PiLoginCard({
             <div className="pi-edge-fade-x flex flex-nowrap gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" data-cw-id="pi-login-saved-servers">
               {savedServers.map((srv) => {
                 const active = srv.url === endpoint
+                const label = srv.name || srv.host
                 return (
                   <div
                     key={srv.id}
                     className={cn(
-                      "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-solid pl-2.5 pr-1 text-(length:--cw-text-sm) transition-colors",
+                      "inline-flex max-w-full shrink-0 items-center gap-1.5 rounded-full border border-solid pr-1 text-(length:--cw-text-sm) transition-colors",
+                      phone ? "h-12" : "h-8",
                       active
                         ? "border-(--pi-tint-blue-border) bg-(--pi-tint-blue) font-medium text-(--cw-text) shadow-(--cw-shadow-card)"
                         : "border-(--cw-border) bg-(--pi-nested-bg) text-(--cw-pi-text-secondary)",
@@ -150,24 +159,28 @@ export function PiLoginCard({
                     <button
                       type="button"
                       data-pi-press="sm"
+                      aria-pressed={active}
                       onClick={() => {
                         hapticSelection()
                         onPickServer?.(srv)
                       }}
-                      className="inline-flex min-w-0 items-center gap-1.5 bg-transparent p-0 text-inherit"
+                      className="inline-flex min-w-0 items-center gap-1.5 self-stretch bg-transparent py-0 pr-0 pl-2.5 text-inherit"
                       title={srv.host}
                     >
                       <Server size={12} strokeWidth={1.8} className="shrink-0" aria-hidden />
-                      <span className="max-w-[170px] truncate">{srv.name || srv.host}</span>
+                      <span className="max-w-[170px] truncate">{label}</span>
                     </button>
                     {onDeleteServer && (
                       <button
                         type="button"
-                        aria-label={t("Remove saved server")}
+                        aria-label={t("Remove saved server") + " · " + label}
                         onClick={() => onDeleteServer(srv.id)}
-                        className="inline-flex size-5 items-center justify-center rounded-full bg-transparent text-(--cw-text-3) hover:text-(--cw-text)"
+                        className={cn(
+                          "inline-flex shrink-0 items-center justify-center rounded-full bg-transparent text-(--cw-text-3) hover:text-(--cw-text)",
+                          phone ? "size-11" : "size-7",
+                        )}
                       >
-                        <X size={11} strokeWidth={2} aria-hidden />
+                        <X size={14} strokeWidth={2} aria-hidden />
                       </button>
                     )}
                   </div>
@@ -188,16 +201,28 @@ export function PiLoginCard({
                 autoCorrect="off"
                 spellCheck={false}
                 aria-label={t("Relay server address")}
-                aria-invalid={serverError ? true : undefined}
-                aria-describedby={serverError ? serverErrorId : undefined}
+                aria-invalid={addressError ? true : undefined}
+                aria-describedby={addressError ? serverErrorId : undefined}
                 placeholder={t("192.168.1.10:7002 or https://...")}
                 value={serverValue}
-                onChange={(e) => onServerChange?.(e.target.value)}
+                onChange={(e) => {
+                  setAddressChecked(false)
+                  onServerChange?.(e.target.value)
+                }}
+                onBlur={event => {
+                  // Inserting a warning between pointerdown and click can
+                  // move Paste or Scan out from under the user's finger.
+                  if (!(event.relatedTarget instanceof HTMLButtonElement)) setAddressChecked(true)
+                }}
+                onKeyDown={event => {
+                  if (event.nativeEvent.isComposing || event.keyCode === 229) return
+                  if (event.key === "Enter" || event.key === "Tab") setAddressChecked(true)
+                }}
                 className={cn(
                   "w-full rounded-(--cw-pi-r-composer-inner) border border-solid bg-(--cw-bg) pl-3.5 text-(--cw-text) placeholder:text-(--cw-text-3) transition-colors focus:border-(--cw-pi-field-focus-border) focus:outline-none",
                   serverValue.trim() ? "pr-16" : "pr-3.5",
                   phone ? "h-12 text-[15px]" : "h-10 text-(length:--cw-text-base)",
-                  serverError ? "border-(--cw-pi-error)" : "border-(--cw-border)",
+                  addressError ? "border-(--cw-pi-error)" : "border-(--cw-border)",
                 )}
               />
               {(() => {
@@ -219,10 +244,20 @@ export function PiLoginCard({
                 )
               })()}
             </div>
-            {serverError && (
+            {addressError && (
               <p id={serverErrorId} role="alert" className="m-0 text-(length:--cw-text-sm) text-(--cw-pi-error)">
-                {serverError}
+                {addressError}
               </p>
+            )}
+            {onCancelPair && (
+              <div className="flex items-center gap-2 rounded-(--cw-radius-button) bg-(--cw-bg) ps-3 pe-1 text-(length:--cw-text-sm)">
+                <p role="status" className="my-2 min-w-0 flex-1 text-(--cw-text-2)">
+                  {t("Sign in to review this computer before granting access.")}
+                </p>
+                <button type="button" onClick={onCancelPair} className="min-h-10 shrink-0 px-2 font-medium text-(--cw-text)">
+                  {t("Cancel")}
+                </button>
+              </div>
             )}
             {(onPasteLink || onScanQr) && (
               <div className="grid grid-cols-2 gap-2">
@@ -290,6 +325,8 @@ export function PiLoginCard({
       )}
       <APrimaryButton
         type="submit"
+        onFocus={disabled ? undefined : onConnectIntent}
+        onPointerEnter={disabled ? undefined : onConnectIntent}
         scale={scale}
         disabled={disabled}
         className={cn(

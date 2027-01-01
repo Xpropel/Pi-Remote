@@ -1,9 +1,12 @@
 /**
  * Settings > Devices · Remote controller devices (Pi remotes: Web / mobile / tablet) and "Add controller" QR share panel.
- * Desktop and Mobile DevicesPage share the same data surface (relay.remoteControllers) and QR generation logic.
+ * Desktop and Mobile DevicesPage share the same data surface (relay.controllerFeed) and QR generation logic.
  * Strictly avoid hex / rgb color literals in the whole component; consume --st-* tokens and named colors only.
  */
-import { useEffect, useMemo, useState } from "react"
+import { useControllerShare } from "@/relay/useControllerShare"
+import { ControllerTokenOption } from "@/components/pi/shell/ControllerTokenOption"
+import { useMemo, useState } from "react"
+import { useRemoteControllers } from "@/relay/useRemoteControllers"
 import { Check, ChevronRight, Copy, Download, Globe, QrCode, RefreshCw, Smartphone, Tablet, X } from "lucide-react"
 import { LocalAccessSteps } from "@/components/pi/shell/LocalAccessSteps"
 import { PiMiddleTruncate, PiSegmentedControl } from "@/components/pi/shared"
@@ -11,19 +14,17 @@ import { qrToSvgDataUrl, renderQrToPngBlob } from "@/lib/qrEncode"
 import { hapticSelection, hapticSuccess } from "@/platform/haptics"
 import {
   buildControllerAccessOptions,
-  buildControllerJoinPayload,
-  buildLocalFallbackControllersState,
   isLoopbackOrigin,
   normalizeOriginUrl,
   type ControllerAccessOption,
-  type ControllerQrMode,
   type RemoteController,
   type RemoteControllerAppKind,
   type RemoteControllerCategory,
 } from "@/relay/controllers"
 import { useNow } from "@/pi/hooks/useNow"
-import { isAndroidNative, nativeCopyText, nativeSaveFile } from "@/platform/android"
-import { useSettings } from "../SettingsContext"
+import { nativeCopyText } from "@/platform/android"
+import { savePng } from "@/platform/download"
+import { useSettings } from "../useSettings"
 import { SettingsGroup, SettingsStatusDot } from "../ui"
 import { lastOnlineTextOf } from "./devicesLogic"
 import { MobileActionRow, MobileCard, MobileGroup, MobileTag } from "../mobile/atoms"
@@ -72,34 +73,11 @@ async function copyTextFallback(text: string): Promise<boolean> {
   }
 }
 
-function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => {
-      const result = typeof reader.result === "string" ? reader.result : ""
-      const idx = result.indexOf(",")
-      resolve(idx >= 0 ? result.slice(idx + 1) : result)
-    }
-    reader.onerror = () => reject(reader.error || new Error("read failed"))
-    reader.readAsDataURL(blob)
-  })
-}
-
 function useRemoteControllersData() {
   const { p } = useSettings()
   const { relay } = p
-  const [refreshing, setRefreshing] = useState(false)
-
-  useEffect(() => {
-    if (!relay.authed) return
-    relay.refreshRemoteControllers?.()
-  }, [relay.authed])
-
-  const state = useMemo(() => {
-    const live = relay.remoteControllers
-    if (live && live.loaded) return live
-    return buildLocalFallbackControllersState()
-  }, [relay.remoteControllers])
+  const { state, refresh } = useRemoteControllers(relay)
+  const refreshing = state.refreshing
 
   const accessOptions = useMemo(
     () =>
@@ -108,14 +86,6 @@ function useRemoteControllersData() {
       }),
     [state.access, relay.relayUrl],
   )
-
-  const refresh = () => {
-    if (refreshing) return
-    const sent = relay.refreshRemoteControllers?.()
-    if (!sent) return
-    setRefreshing(true)
-    window.setTimeout(() => setRefreshing(false), 600)
-  }
 
   return {
     relay,
@@ -131,6 +101,7 @@ function useRemoteControllersData() {
 interface ControllerQrPanelProps {
   variant: "desktop" | "mobile"
   options: readonly ControllerAccessOption[]
+  connectionId?: string
   viewerToken: string
   serverName: string
   onClose: () => void
@@ -140,39 +111,24 @@ interface ControllerQrPanelProps {
 function ControllerQrPanel({
   variant,
   options,
+  connectionId,
   viewerToken,
   serverName,
   onClose,
   onNotify,
 }: ControllerQrPanelProps) {
-  const hasToken = Boolean(viewerToken.trim())
-  const [selectedUrl, setSelectedUrl] = useState(() => options[0]?.url ?? "")
+  const [selectedUrl, setSelectedUrl] = useState("")
   const [customOpen, setCustomOpen] = useState(false)
   const [customInput, setCustomInput] = useState("")
-  const [mode, setMode] = useState<ControllerQrMode>(() => (hasToken ? "join" : "url"))
   const [copiedKind, setCopiedKind] = useState<"payload" | "url" | null>(null)
   const [savingPng, setSavingPng] = useState(false)
-
-  useEffect(() => {
-    if (!options.length) { setSelectedUrl(""); return }
-    if (!selectedUrl || !options.some((opt) => opt.url === selectedUrl)) {
-      setSelectedUrl(options[0].url)
-    }
-  }, [options, selectedUrl])
-
-  useEffect(() => {
-    if (!hasToken && mode === "join") setMode("url")
-  }, [hasToken, mode])
 
   const customNormalized = customOpen ? normalizeOriginUrl(customInput) : ""
   const activeOrigin = customOpen ? customNormalized : options.find(opt => opt.url === selectedUrl)?.url || options[0]?.url || ""
   const onlyLoopback = Boolean(activeOrigin && isLoopbackOrigin(activeOrigin))
 
-  const qrPayload = useMemo(
-    () => buildControllerJoinPayload(activeOrigin, { mode, viewerToken: hasToken ? viewerToken : "", serverName }),
-    [activeOrigin, mode, hasToken, viewerToken, serverName],
-  )
-
+  const { mode, setMode, hasToken, includeToken, setIncludeToken, qrPayload } =
+    useControllerShare(true, activeOrigin, connectionId, viewerToken, serverName)
   const qrDataUrl = useMemo(() => (qrPayload ? qrToSvgDataUrl(qrPayload) : ""), [qrPayload])
 
   const copyPayload = (kind: "payload" | "url") => {
@@ -190,38 +146,21 @@ function ControllerQrPanel({
     })
   }
 
-  const downloadQrImage = () => {
+  const downloadQrImage = async () => {
     if (!qrPayload || savingPng) return
     setSavingPng(true)
-    void renderQrToPngBlob(qrPayload, 640)
-      .then(async (blob) => {
-        if (!blob) {
-          onNotify(t("Failed to generate QR code image"))
-          return
-        }
-        if (isAndroidNative()) {
-          const base64 = await blobToBase64(blob)
-          const res = await nativeSaveFile({
-            name: "pi-remote-controller-qr.png",
-            mimeType: "image/png",
-            encoding: "base64",
-            data: base64,
-          })
-          if (res?.saved) onNotify(t("Saved QR code image — ready to share and scan on mobile"))
-          else onNotify(t("Failed to generate QR code image"))
-          return
-        }
-        const url = URL.createObjectURL(blob)
-        const anchor = document.createElement("a")
-        anchor.href = url
-        anchor.download = "pi-remote-controller-qr.png"
-        document.body.appendChild(anchor)
-        anchor.click()
-        document.body.removeChild(anchor)
-        window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-        onNotify(t("Saved QR code image — ready to share and scan on mobile"))
-      })
-      .finally(() => setSavingPng(false))
+    try {
+      const blob = await renderQrToPngBlob(qrPayload, 640)
+      if (!blob) {
+        onNotify(t("Failed to generate QR code image"))
+        return
+      }
+      const saved = await savePng(blob, "pi-remote-controller-qr.png")
+      if (!saved.ok) onNotify(t("Failed to export file, please retry"))
+      else if (!saved.shared) onNotify(t("Saved QR code image — ready to share and scan on mobile"))
+    } finally {
+      setSavingPng(false)
+    }
   }
 
   const clsPrefix = variant === "mobile" ? "sm-ctrl-qr" : "settings-ctrl-qr"
@@ -324,6 +263,10 @@ function ControllerQrPanel({
 
       {onlyLoopback ? <LocalAccessSteps /> : null}
 
+      {qrPayload && mode === "app" && hasToken && (
+        <ControllerTokenOption checked={includeToken} onChange={setIncludeToken} />
+      )}
+
       {/* QR code body */}
       {qrPayload && <div className={`${clsPrefix}-body`}>
         <div className={`${clsPrefix}-card`}>
@@ -420,11 +363,9 @@ export function DesktopRemoteControllersSection() {
         </button>
       </div>
 
-      {!state.supported ? (
-        <div className="settings-ctrl-legacy-hint">{t("This relay server has not been upgraded to v2.2.2 yet, so only this device is shown. Upgrade the deployed relay to see all online Web, phone, and tablet controllers in real time.")}</div>
-      ) : null}
+      {state.error && <div role="alert">{state.error}</div>}
 
-      {state.controllers.length === 0 ? (
+      {state.loaded && state.controllers.length === 0 ? (
         <div className="settings-row">
           <span className="settings-device-empty">{t("No online remote control devices")}</span>
         </div>
@@ -475,6 +416,7 @@ export function DesktopRemoteControllersSection() {
         <ControllerQrPanel
           variant="desktop"
           options={accessOptions}
+          connectionId={state.controllers[0]?.id}
           viewerToken={viewerToken}
           serverName={serverName}
           onClose={() => setQrOpen(false)}
@@ -509,9 +451,7 @@ export function MobileRemoteControllersSection() {
           </button>
         </div>
 
-        {!state.supported ? (
-          <div className="sm-ctrl-legacy-hint">{t("This relay server has not been upgraded to v2.2.2 yet, so only this device is shown. Upgrade the deployed relay to see all online controllers in real time.")}</div>
-        ) : null}
+        {state.error && <div role="alert">{state.error}</div>}
 
         {state.controllers.map((ctrl) => (
           <div key={ctrl.id} className="sm-device" data-remote-controller={ctrl.id}>
@@ -538,6 +478,7 @@ export function MobileRemoteControllersSection() {
           <ControllerQrPanel
             variant="mobile"
             options={accessOptions}
+            connectionId={state.controllers[0]?.id}
             viewerToken={viewerToken}
             serverName={serverName}
             onClose={() => setQrOpen(false)}

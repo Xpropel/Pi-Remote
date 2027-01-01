@@ -1,31 +1,49 @@
 /**
  * Sidebar data source (plan section 7.1 session-list, P5.3; brief 16:45 G2 and cross-device sidebar). Pure functions, directly loadable by node --test.
  * - sidebarSessionsOf: sessions from all devices, calling mergeDeviceSessions per device with deviceId attached (without widening useRelay; relay.listedSessions covers selected device only).
- *   Note: useRelay fetches get_sessions only for the selected device, so other devices' sessionsByDevice are usually empty and show live rooms only.
+ *   The selected computer owns the active catalog window. Other devices can retain previously visited sessions.
  * - attentionWithOfflineDevices (G2): attentionItemsOf emits "device-offline" only for the selected device; this adds one entry per unselected offline device,
  *   sorted identically to relay/attention.ts (waiting -> error -> device-offline -> done, then timestamp, then key). Leaves attention.ts untouched.
  */
 import { attentionItemsOf, type AttentionItem, type AttentionKind, type AttentionSnapshot, type AttentionTurnEnd } from "../../relay/attention.ts"
-import { attributeSessionsAcrossDevices, mergeDeviceSessions, roomActivityAt, UNREGISTERED_DEVICE_ID, type Device, type ListedSession, type RoomInfo, type SessionEntry } from "../../relay/devices.ts"
+import { mergeDeviceSessions, roomActivityAt, roomCandidatesForDevices, UNREGISTERED_DEVICE_ID, type Device, type DeviceSession, type ListedSession, type RoomInfo, type SessionEntry } from "../../relay/devices.ts"
 import { roomStatusLine, type RoomStatusLine } from "../../relay/roomStatus.ts"
 import { sortShellDevices } from "../../shell/deviceStripModel.ts"
+import { sidebarSessionKeyOf } from "../sidebar/model.ts"
 import { t } from "../../i18n/index.ts"
 
 /** Sidebar session row: ListedSession + owning device */
-export type PiDeviceListedSession = ListedSession & { deviceId: string }
+export type PiDeviceListedSession = DeviceSession
 
-/** Merge sessions across devices (preserves device order; per-device order from mergeDeviceSessions).
- *  Runs cross-device attribution last (B-1) so a session claimed by two devices appears once under its owner. */
+/** A copied file retains its header ID. Only merge records on the same
+ * computer, even when the IDs and file paths are identical. */
 export function sidebarSessionsOf(
   devices: readonly Device[],
   rooms: readonly RoomInfo[],
   sessionsByDevice: Readonly<Record<string, readonly SessionEntry[] | undefined>>,
+  selected?: { deviceId: string; rows: DeviceSession[] },
 ): PiDeviceListedSession[] {
-  return attributeSessionsAcrossDevices(
-    devices.flatMap((device) =>
-      mergeDeviceSessions(device, [...rooms], [...(sessionsByDevice[device.id] ?? [])]).map((row) => ({ ...row, deviceId: device.id })),
-    ),
-  )
+  if (selected && devices.length === 1 && devices[0].id === selected.deviceId) return selected.rows
+  const deviceRooms = roomCandidatesForDevices(rooms, selected ? devices.length - 1 : devices.length)
+  const rows: DeviceSession[] = []
+  for (const device of devices) {
+    const list = device.id === selected?.deviceId ? selected.rows :
+      mergeDeviceSessions(device, deviceRooms(device.id), sessionsByDevice[device.id] ?? [])
+    for (const row of list) rows.push(row)
+  }
+  return rows
+}
+
+export type SessionDirectory = { devices: Device[]; sessions: PiDeviceListedSession[] }
+
+/** One projection for the session list, page headers, launch checks,
+ * global shortcuts and phone status. Rebuild only when a source changes. */
+export function sessionDirectoryOf(
+  devices: readonly Device[], rooms: readonly RoomInfo[], sessionsByDevice: PiSidebarSourceInput["sessionsByDevice"],
+  selected?: { deviceId: string; rows: DeviceSession[] },
+): SessionDirectory {
+  const ordered = sortShellDevices(devices)
+  return { devices: ordered, sessions: sidebarSessionsOf(ordered, rooms, sessionsByDevice, selected) }
 }
 
 /**
@@ -42,11 +60,23 @@ export function sidebarRowForKey(
   sessionsByDevice: Readonly<Record<string, readonly SessionEntry[] | undefined>>,
   key: string,
 ): PiDeviceListedSession | null {
-  const at = key.indexOf("::")
+  const at = key.lastIndexOf("::")
   const deviceId = at >= 0 ? key.slice(0, at) : null
   const id = at >= 0 ? key.slice(at + 2) : key
+  return entryForAddress(sidebarSessionsOf(devices, rooms, sessionsByDevice), id, deviceId)
+}
+
+/** A bare session ID can match two computers. Only a unique, scoped
+ * address can identify the intended entry. */
+export function entryForAddress<T extends NamedSession>(sessions: readonly T[], id: string, deviceId?: string | null) {
   if (!id) return null
-  return sidebarSessionsOf(devices, rooms, sessionsByDevice).find((s) => s.id === id && (!deviceId || s.deviceId === deviceId)) ?? null
+  let match: T | null = null
+  for (const row of sessions) {
+    if (row.id !== id || (deviceId && (row.deviceId || UNREGISTERED_DEVICE_ID) !== deviceId)) continue
+    if (match) return null
+    match = row
+  }
+  return match
 }
 
 /** Session count per device (for device rows in display options) */
@@ -90,7 +120,11 @@ export function attentionWithOfflineDevices(
  * and "device-offline" for the current session's device (already shown as offline on the page).
  */
 export function otherAttentionCount(items: readonly AttentionItem[], currentRoomId: string, currentDeviceId: string | null): number {
-  return items.filter((a) => a.roomId !== currentRoomId && !(a.kind === "device-offline" && currentDeviceId != null && a.deviceId === currentDeviceId)).length
+  return items.filter(item => {
+    const sameComputer = !item.deviceId || !currentDeviceId || item.deviceId === currentDeviceId
+    if (item.kind === "device-offline" && currentDeviceId && item.deviceId === currentDeviceId) return false
+    return !sameComputer || item.roomId !== currentRoomId
+  }).length
 }
 
 /** Relay slice expected by sidebarDataOf (field names match useRelay return) */
@@ -117,26 +151,48 @@ export type PiSidebarData = {
   attention: AttentionItem[]
 }
 
+type NamedSession = { id: string; deviceId?: string | null }
+
+/** Unscoped lookups are safe only when there is a single matching row.
+ * A bare session ID is never sufficient to select one of multiple files. */
+export function indexSessions<T extends NamedSession>(rows: readonly T[]): Map<string, T> {
+  const result = new Map<string, T>()
+  const duplicate = new Set<string>()
+  for (const row of rows) {
+    if (row.deviceId) result.set(sidebarSessionKeyOf(row.deviceId, row.id), row)
+    if (result.has(row.id)) duplicate.add(row.id)
+    else result.set(row.id, row)
+  }
+  for (const id of duplicate) result.delete(id)
+  return result
+}
+
+export function sessionForTarget<T extends NamedSession>(
+  index: ReadonlyMap<string, T>, target: { roomId: string; deviceId?: string | null },
+): T | undefined {
+  const { deviceId, roomId } = target
+  const row = (deviceId ? index.get(sidebarSessionKeyOf(deviceId, roomId)) : undefined) ?? index.get(roomId)
+  return row?.deviceId && deviceId && row.deviceId !== deviceId ? undefined : row
+}
+
 /**
  * Replace session titles on attention items with the matching sidebar row title (attentionItemsOf only sees rooms, whereas sidebar rows also merge
  * session list entries and same-folder timestamp suffixes) so both surfaces agree. Device-offline titles stay as device names.
  */
 export function attentionTitledBySessions(items: readonly AttentionItem[], sessions: readonly PiDeviceListedSession[]): AttentionItem[] {
   if (!items.some((item) => item.kind !== "device-offline" && item.roomId)) return [...items]
-  const rowById = new Map<string, PiDeviceListedSession>()
-  for (const s of sessions) if (!rowById.has(s.id)) rowById.set(s.id, s)
+  const rowById = indexSessions(sessions)
   return items.map((item) => {
     if (item.kind === "device-offline" || !item.roomId) return item
-    const row = rowById.get(item.roomId)
-    if (!row || (item.deviceId && row.deviceId !== item.deviceId) || row.title === item.title) return item
+    const row = sessionForTarget(rowById, item)
+    if (!row || row.title === item.title) return item
     return { ...item, title: row.title }
   })
 }
 
 /** Shared slice for sidebar, search, session menu, and topbar: devices, all-device sessions, and attention */
-export function sidebarDataOf(r: PiSidebarSourceInput): PiSidebarData {
-  const devices = sortShellDevices(r.devices)
-  const sessions = sidebarSessionsOf(devices, r.rooms, r.sessionsByDevice)
+export function sidebarDataOf(r: PiSidebarSourceInput, directory?: SessionDirectory): PiSidebarData {
+  const { devices, sessions } = directory ?? sessionDirectoryOf(r.devices, r.rooms, r.sessionsByDevice)
   const attention = attentionWithOfflineDevices(
     attentionTitledBySessions(
       attentionItemsOf({
@@ -161,7 +217,7 @@ export type PiOpenSessionRelay = {
   roomId: string
   selectedDeviceId: string | null
   selectDevice: (id: string) => void
-  selectRoom: (id: string) => void
+  selectRoom: (id: string, expected?: PiDeviceListedSession) => void
   selectListedSession: (row: ListedSession) => void
 }
 
@@ -173,7 +229,7 @@ export type PiOpenSessionRelay = {
 export function openSessionRow(relay: PiOpenSessionRelay, row: PiDeviceListedSession, onOpened: () => void): void {
   if (row.id !== relay.roomId || (!!row.deviceId && row.deviceId !== relay.selectedDeviceId)) {
     if (row.deviceId && row.deviceId !== relay.selectedDeviceId) relay.selectDevice(row.deviceId)
-    if (row.openable) relay.selectRoom(row.id)
+    if (row.openable) relay.selectRoom(row.id, row)
     else relay.selectListedSession(row)
   }
   onOpened()

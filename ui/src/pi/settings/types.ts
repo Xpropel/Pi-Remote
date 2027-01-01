@@ -12,6 +12,7 @@
  */
 import type { PiContainerProps } from "@/pi/containers/types"
 import { t } from "../../i18n/index.ts"
+import { LANGUAGE_LABELS, SUPPORTED_LANGUAGES } from "../../i18n/locale.ts"
 
 /* ------------------------------------------------------------------ */
 /* Page IA                                                             */
@@ -155,8 +156,12 @@ export const SETTINGS_NEW_SESSION_MODES = ["agent", "ask"] as const
 export type SettingsNewSessionMode = (typeof SETTINGS_NEW_SESSION_MODES)[number]
 
 /** Interface languages; values are stable persisted preference IDs. */
-export const SETTINGS_LANGUAGES = ["en", "zh-CN", "ja", "ko", "es", "fr"] as const
+export const SETTINGS_LANGUAGES = SUPPORTED_LANGUAGES
 export type SettingsLanguage = (typeof SETTINGS_LANGUAGES)[number]
+export const DICTATION_LANGUAGES = ["auto", ...SETTINGS_LANGUAGES] as const
+export const DICTATION_OPTIONS = DICTATION_LANGUAGES.map(value => ({
+  value, label: value === "auto" ? t("System default") : LANGUAGE_LABELS[value],
+}))
 
 export const SETTINGS_SEND_KEYS = ["enter", "ctrl-enter"] as const
 export type SettingsSendKey = (typeof SETTINGS_SEND_KEYS)[number]
@@ -164,7 +169,7 @@ export type SettingsSendKey = (typeof SETTINGS_SEND_KEYS)[number]
 export const SETTINGS_AUTO_ARCHIVE = ["never", "7d", "30d"] as const
 export type SettingsAutoArchive = (typeof SETTINGS_AUTO_ARCHIVE)[number]
 
-/** Delivery enum for settings_set (matches pi settings.json); write bridge lives in pages/settingsWrite.ts. */
+/** Delivery enum for profile.update (matches pi settings.json); write bridge lives in pages/settingsWrite.ts. */
 export const SETTINGS_DELIVERY_MODES = ["one-at-a-time", "all"] as const
 export type SettingsDeliveryMode = (typeof SETTINGS_DELIVERY_MODES)[number]
 
@@ -216,7 +221,7 @@ export const SETTINGS_CONTENT_WIDTH_MAX = 1120
 export const SETTINGS_CONTENT_WIDTH_DEFAULT = 860
 export const SETTINGS_APPROVAL_SCOPES = ["read-only", "workspace", "full"] as const
 export type SettingsApprovalScope = (typeof SETTINGS_APPROVAL_SCOPES)[number]
-export const SETTINGS_APPROVAL_ALLOWLIST_DEFAULT = ["git status", "cat *", "npm run test"] as const
+export const SETTINGS_APPROVAL_ALLOWLIST_DEFAULT: readonly string[] = []
 export const SETTINGS_MONTHLY_TOKEN_BUDGET_MAX = 1_000_000_000_000
 
 /* ------------------------------------------------------------------ */
@@ -298,6 +303,7 @@ export interface SettingsPrefs {
   autoArchive: SettingsAutoArchive
   micDevice: string
   speechToText: boolean
+  dictationLanguage: (typeof DICTATION_LANGUAGES)[number]
   dictationShortcut: string
   newSessionMode: SettingsNewSessionMode
   newSessionAutoTitle: boolean
@@ -325,7 +331,7 @@ export interface SettingsPrefs {
   /* Shortcuts (local only; unrelated to pi keybindings.json) */
   shortcuts: SettingsShortcutMap
 
-  /* Approval policy (supplemental real-time gate prefs, stored locally and synced to active room) */
+  /* Existing local drafts only. A live policy requires an explicit, versioned room edit. */
   approvalUseAllowlist: boolean
   approvalScope: SettingsApprovalScope
   approvalUnlockHighRisk: boolean
@@ -371,7 +377,7 @@ export type SettingsSetPref = <K extends keyof SettingsPrefs>(key: K, value: Set
 /** Local pref writers; supplied by useSettingsLocalState(). */
 export interface SettingsPrefsActions {
   setPref: SettingsSetPref
-  mergePrefs: (patch: Partial<SettingsPrefs>) => void
+  mergePrefs: (patch: Partial<SettingsPrefs>, reviewed?: SettingsPrefs) => boolean
   resetPrefs: () => void
 }
 

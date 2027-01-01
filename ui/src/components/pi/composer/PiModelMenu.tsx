@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode } from "react"
+import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode } from "react"
 import {
   MENU_ROW_HL_HOVER,
   MenuItem,
@@ -683,9 +683,8 @@ function ModelMenuStatic({
  * so reopening the model menu never leaves a stale thinking panel open.
  */
 function MenuPresenceReset({ onClose }: { onClose: () => void }) {
-  const onCloseRef = useRef(onClose)
-  onCloseRef.current = onClose
-  useEffect(() => () => onCloseRef.current(), [])
+  const reset = useEffectEvent(onClose)
+  useEffect(() => () => reset(), [])
   return null
 }
 

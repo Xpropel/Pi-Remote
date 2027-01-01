@@ -3,7 +3,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import { ContextMenu, Dialog, DropdownMenu } from "radix-ui"
 import type { PiLayout } from "@/components/pi/shared/viewport"
 import { cn } from "@/lib/utils"
-import { GhostIconButton } from "@/components/kit"
+import { GhostIconButton } from "@/components/kit/controls/GhostIconButton"
 import { X } from "@/components/kit/icons"
 import { usePiMotion } from "@/pi/hooks/useReducedMotion"
 import { sheetLayout, type PiSheetLayout } from "@/pi/model/phoneDock"

@@ -7,6 +7,7 @@
  * bootstrap fast and completely decoupled from native runtime globals.
  */
 import { isAndroidNative, isIosNative, isNativeApp } from "../relay/relayEndpoint.ts"
+import { setNativeAppActive } from "./appVisibility.ts"
 
 export type AndroidBackAction =
   | "close-menu"
@@ -122,23 +123,22 @@ interface PiFileSaverBridge {
   saveFile(options: NativeSaveFileInput): Promise<NativeSaveFileResult>
 }
 
-let cachedFileSaver: PiFileSaverBridge | null | undefined
+let fileSaverLoad: Promise<PiFileSaverBridge | null> | undefined
 
-async function getFileSaverPlugin(): Promise<PiFileSaverBridge | null> {
-  if (!isAndroidNative()) return null
-  if (cachedFileSaver !== undefined) return cachedFileSaver
-  try {
-    const { registerPlugin } = await import("@capacitor/core")
-    const raw = registerPlugin<PiFileSaverBridge>("PiFileSaver")
-    // Wrap Capacitor's Proxy so returning from an async fn never triggers `then()` lookup.
-    cachedFileSaver = {
-      saveFile: (options) => raw.saveFile(options),
-    }
-    return cachedFileSaver
-  } catch {
-    cachedFileSaver = null
-    return null
-  }
+function getFileSaverPlugin(): Promise<PiFileSaverBridge | null> {
+  if (!isAndroidNative()) return Promise.resolve(null)
+  // Different exports can start while the first dynamic import is pending.
+  // Share registration, while each request still has its own result.
+  return fileSaverLoad ??= import("@capacitor/core")
+    .then(({ registerPlugin }) => {
+      const raw = registerPlugin<PiFileSaverBridge>("PiFileSaver")
+      // Do not return a raw Capacitor proxy from a promise (then lookup).
+      return { saveFile: (options: NativeSaveFileInput) => raw.saveFile(options) }
+    })
+    .catch(() => {
+      fileSaverLoad = undefined
+      return null
+    })
 }
 
 /**
@@ -202,7 +202,7 @@ export async function nativeShareFile(input: {
       encoding: input.encoding,
       mimeType: input.mimeType || "",
     })
-    return { handled: true, ok: res?.ok !== false, error: res?.error }
+    return { handled: true, ok: res?.ok === true, error: res?.error }
   } catch (err) {
     return { handled: true, ok: false, error: err instanceof Error ? err.message : String(err) }
   }
@@ -256,32 +256,46 @@ export async function nativePickAndScanQrPhoto(): Promise<{
   }
 }
 
+let statusBarRevision = 0
+
+async function syncAndroidCanvas(theme: "light" | "dark") {
+  const cap = (
+    globalThis as {
+      Capacitor?: { Plugins?: { PiSystemUi?: { setTheme?: (opts: { theme: "light" | "dark" }) => Promise<void> | void } } }
+    }
+  ).Capacitor
+  await cap?.Plugins?.PiSystemUi?.setTheme?.({ theme })
+}
+
+async function syncNativeBars(theme: "light" | "dark", revision: number) {
+  const { StatusBar, Style } = await import("@capacitor/status-bar")
+  if (revision !== statusBarRevision) return
+  if (isAndroidNative()) {
+    // Android queues these in order on the UI thread. An unsupported or slow
+    // overlay reply must not block styling or trigger stale writes later.
+    await Promise.allSettled([
+      StatusBar.setOverlaysWebView({ overlay: false }),
+      StatusBar.setStyle({ style: theme === "dark" ? Style.Dark : Style.Light }),
+      StatusBar.setBackgroundColor({ color: theme === "dark" ? "#111111" : "#F5F6F8" }),
+    ])
+  } else if (isIosNative()) {
+    await StatusBar.setOverlaysWebView({ overlay: true })
+    if (revision !== statusBarRevision) return
+    await StatusBar.setStyle({ style: theme === "dark" ? Style.Dark : Style.Light })
+    const { Keyboard, KeyboardStyle } = await import("@capacitor/keyboard")
+    if (revision !== statusBarRevision) return
+    await Keyboard.setStyle({ style: theme === "dark" ? KeyboardStyle.Dark : KeyboardStyle.Light })
+  }
+}
+
 /** Sync native status bar (and iOS keyboard theme) with the active light/dark theme. */
 export async function nativeSyncStatusBar(theme: "light" | "dark"): Promise<void> {
   if (!isNativeApp()) return
-  try {
-    const { StatusBar, Style } = await import("@capacitor/status-bar")
-    if (isAndroidNative()) {
-      await StatusBar.setOverlaysWebView({ overlay: false })
-      await StatusBar.setStyle({ style: theme === "dark" ? Style.Dark : Style.Light })
-      await StatusBar.setBackgroundColor({ color: theme === "dark" ? "#111111" : "#F5F6F8" })
-      const cap = (
-        globalThis as {
-          Capacitor?: { Plugins?: { PiSystemUi?: { setTheme?: (opts: { theme: "light" | "dark" }) => Promise<void> | void } } }
-        }
-      ).Capacitor
-      if (cap?.Plugins?.PiSystemUi?.setTheme) {
-        await cap.Plugins.PiSystemUi.setTheme({ theme })
-      }
-    } else if (isIosNative()) {
-      await StatusBar.setOverlaysWebView({ overlay: true })
-      await StatusBar.setStyle({ style: theme === "dark" ? Style.Dark : Style.Light })
-      const { Keyboard, KeyboardStyle } = await import("@capacitor/keyboard")
-      await Keyboard.setStyle({ style: theme === "dark" ? KeyboardStyle.Dark : KeyboardStyle.Light })
-    }
-  } catch {
-    /* ignore unsupported environments */
-  }
+  // The Android edge-to-edge canvas is available even without the StatusBar plugin.
+  await Promise.allSettled([
+    syncNativeBars(theme, ++statusBarRevision),
+    isAndroidNative() ? syncAndroidCanvas(theme) : undefined,
+  ])
 }
 
 /** Light haptic tap (ticks: segmented control, switch, QR scan, PTY key). */
@@ -398,6 +412,15 @@ export async function nativeFireNotification(title: string, body: string, tag: s
   }
 }
 
+// Capacitor can return the same launch intent for the life of the webview.
+// A newer scan, explicit form edit or mode choice owns that visit. Keep only
+// the eligibility bit here, never the key or URL itself.
+let acceptLaunchLink = true
+
+export function dismissNativeLaunchLink() {
+  acceptLaunchLink = false
+}
+
 /**
  * Subscribe to Android hardware/gesture Back button, foreground resume, and
  * deep-link opens (`pi-remote://...`). Returns an async-safe cleanup callback.
@@ -410,6 +433,8 @@ export function attachAndroidAppListeners(handlers: {
 }): () => void {
   if (!isNativeApp()) return () => {}
   let disposed = false
+  if (!handlers.onDeepLink) dismissNativeLaunchLink()
+  let readingLaunch = false
   let lastRootBackAt = 0
   const handles: Array<{ remove: () => Promise<void> }> = []
   let iosEdgeBackHandler: (() => void) | null = null
@@ -426,8 +451,45 @@ export function attachAndroidAppListeners(handlers: {
       const { App } = await import("@capacitor/app")
       if (disposed) return
 
+      // Register independently. A slow keyboard or Back bridge must not
+      // keep the listener for a freshly opened link from reaching the app.
+      const keep = async (registration: Promise<{ remove: () => Promise<void> }>) => {
+        try {
+          const handle = await registration
+          if (disposed) await handle.remove()
+          else handles.push(handle)
+        } catch {
+          /* this plugin event is unavailable */
+        }
+      }
+
+      if (handlers.onDeepLink) {
+        void keep(App.addListener("appUrlOpen", ({ url }) => {
+          if (disposed || !url) return
+          dismissNativeLaunchLink()
+          handlers.onDeepLink?.(url)
+        }))
+      }
+      if (handlers.onResume) {
+        let receivedEvent = false
+        const activity = App.addListener("appStateChange", ({ isActive }) => {
+          if (disposed || typeof isActive !== "boolean") return
+          receivedEvent = true
+          setNativeAppActive(isActive)
+          if (isActive) handlers.onResume?.()
+        })
+        void keep(activity)
+        // Capacitor doesn't replay a suspension that predates registration.
+        // Seed presentation state only. A snapshot is never a reconnect event.
+        void activity.then(async () => {
+          if (disposed || receivedEvent) return
+          const state = await App.getState()
+          if (!disposed && !receivedEvent && typeof state?.isActive === "boolean") setNativeAppActive(state.isActive)
+        }).catch(() => { /* an older bridge may only support events */ })
+      }
       if (isAndroidNative()) {
-        const backHandle = await App.addListener("backButton", () => {
+        void keep(App.addListener("backButton", () => {
+          if (disposed) return
           if (handlers.onBack()) {
             lastRootBackAt = 0
             return
@@ -439,50 +501,19 @@ export function attachAndroidAppListeners(handlers: {
           }
           lastRootBackAt = now
           handlers.onExitWarn?.()
-        })
-        if (disposed) {
-          void backHandle.remove()
-          return
-        }
-        handles.push(backHandle)
+        }))
       }
-
       if (isIosNative()) {
-        try {
-          const { Keyboard } = await import("@capacitor/keyboard")
-          if (!disposed) {
-            await Keyboard.setAccessoryBarVisible({ isVisible: false })
-          }
-        } catch {
-          /* ignore keyboard plugin error */
-        }
+        void import("@capacitor/keyboard").then(({ Keyboard }) => {
+          if (!disposed) return Keyboard.setAccessoryBarVisible({ isVisible: false })
+        }).catch(() => {})
       }
-
-      if (handlers.onResume) {
-        const stateHandle = await App.addListener("appStateChange", ({ isActive }) => {
-          if (isActive) handlers.onResume?.()
-        })
-        if (disposed) {
-          void stateHandle.remove()
-          return
-        }
-        handles.push(stateHandle)
-      }
-
-      if (handlers.onDeepLink) {
-        const urlHandle = await App.addListener("appUrlOpen", ({ url }) => {
-          if (url) handlers.onDeepLink?.(url)
-        })
-        if (disposed) {
-          void urlHandle.remove()
-          return
-        }
-        handles.push(urlHandle)
-
+      if (handlers.onDeepLink && acceptLaunchLink) {
+        readingLaunch = true
         const launch = await App.getLaunchUrl()
-        if (!disposed && launch?.url) {
-          handlers.onDeepLink(launch.url)
-        }
+        if (disposed || !acceptLaunchLink) return
+        dismissNativeLaunchLink()
+        if (launch?.url) handlers.onDeepLink(launch.url)
       }
     } catch {
       /* ignore plugin init failure */
@@ -491,6 +522,7 @@ export function attachAndroidAppListeners(handlers: {
 
   return () => {
     disposed = true
+    if (readingLaunch) dismissNativeLaunchLink()
     if (iosEdgeBackHandler && typeof window !== "undefined") {
       window.removeEventListener("pi:ios-edge-back", iosEdgeBackHandler)
       iosEdgeBackHandler = null

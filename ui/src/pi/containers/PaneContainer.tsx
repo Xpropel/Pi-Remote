@@ -4,10 +4,11 @@ import { fileKindOf } from "@/components/kit/diff/shared"
 import { InlineLink } from "@/components/kit"
 import { cn } from "@/lib/utils"
 import { piCopyText } from "@/components/pi/conversation/clipboard"
-import { changesOfSessionCached, createChangesCache } from "@/components/pi/composer/sessionChanges"
+import { changeTotalsOf, createChangesCache } from "@/components/pi/composer/sessionChanges"
 import { PiChangesPane, type PiChangedFile } from "@/components/pi/conversation/PiChangesPane"
 import { PiFileLoading, PiFileOpenRow, PiFilePane, PiFileToolbar } from "@/components/pi/conversation/PiFilePane"
 import { PiPaneRail, PiPaneTabs, PiPaneTitle, type PiPaneKind } from "@/components/pi/conversation/PiPaneTabs"
+import { shellAccessOf } from "../model/shellAccess"
 import { PiShellPane } from "@/components/pi/conversation/PiShellPane"
 import { PiTerminalPane, PiTerminalToolbar, type PiTerminalActions } from "@/components/pi/conversation/PiTerminalPane"
 import { PiCenteredState, PiPhonePage, PiTopBar } from "@/components/pi/shared"
@@ -16,14 +17,14 @@ import type { PiFileResult } from "@/components/pi/shared/types"
 import { terminalSessionItems, type TerminalItem } from "@/chat/capsules/terminalModel"
 import { splitExitTrailer } from "@/components/pi/conversation/tools"
 import { useNow } from "@/pi/hooks/useNow"
-import { changesViewOf, type PiPaneDiffRow } from "@/pi/model/changesView"
-import { fileErrorTextOf, filePayloadOf, type PiFilePayload } from "@/pi/model/filePayload"
+import { createChangesReader, type PiPaneDiffRow } from "@/pi/model/changesView"
+import { fileErrorTextOf, filePayloadBytes, filePayloadOf, type PiFilePayload } from "@/pi/model/filePayload"
 import { formatFileTarget, parseFileTarget } from "@/shell/filePreview"
-import { isAndroidNative, isIosNative, nativeSaveFile, nativeShareFile } from "@/platform/android"
+import { useDownload } from "./useDownload"
 import type { Item } from "@/relay/transcript"
 import { sessionLoaded } from "./cShared"
 import type { PiContainerProps } from "./types"
-import { translate as __piT, tpl } from "../../i18n/index.ts"
+import { translate as __piT } from "../../i18n/index.ts"
 
 /**
  * Right pane / mobile pushed page (plan §7.2 changes-pane / terminal-pane / file-pane, P5.4 lane b): view in ui.pane (act.setPane), file path in ui.file.
@@ -34,30 +35,35 @@ import { translate as __piT, tpl } from "../../i18n/index.ts"
  *   Toolbar: line numbers toggle, copy all output, jump to latest.
  * - Unloaded session (only local record selected): local records contain text only and no tool calls, so empty Changes / Terminal states say "Available after loading" rather than "none".
  * - File: relay.getFile (G10: response fields verified against extension readFileInRoot, see model/filePayload.ts; omit missing fields).
- *   Loading / error ("Load failed · Retry") / text / image; truncation notes "Showing first 5 MB" (extension's real cap); downloads are generated locally in the browser.
+ *   Loading / error ("Load failed · Retry") / text / image; truncation notes "Showing first 5 MB" (extension's real cap); downloads use the active platform and the reviewed payload.
  * Desktop sits in shell pane slot (PiPaneTabs + view, × calls act.setPane(null)); mobile is full page (PiPhonePage + subHeader toolbar, M-10; ‹ returns to chat).
  */
 export function PaneContainer(props: PiContainerProps) {
   const { relay, ui, act, variant } = props
   const phone = variant === "phone"
   const view: PiPaneKind = ui.pane ?? "changes"
-  const roomEncrypted = isRoomEncrypted(relay)
-  const showShell = !roomEncrypted || relay.roomCryptoStatus === "ready"
-  const now = useNow(1000)
+  const { available: showShell, encrypted: roomEncrypted } = shellAccessOf(relay)
   const items: Item[] = relay.roomId ? relay.transcript.items : EMPTY_ITEMS
   const unloaded = !sessionLoaded(relay)
 
-  const [openedShellRoom, setOpenedShellRoom] = useState<string | null>(null)
-  const nextShellRoom = showShell && relay.roomId && view === "shell" ? relay.roomId : openedShellRoom === relay.roomId && showShell ? openedShellRoom : null
-  if (nextShellRoom !== openedShellRoom) setOpenedShellRoom(nextShellRoom)
-  const shellMounted = showShell && !!relay.roomId && (view === "shell" || openedShellRoom === relay.roomId)
+  const shellKey = useMemo(() => showShell ? JSON.stringify([
+    relay.settingsSession?.id, relay.selectedDeviceId, relay.roomId, relay.draftKey,
+  ]) : null, [showShell, relay.settingsSession?.id, relay.selectedDeviceId, relay.roomId, relay.draftKey])
+  const [openedShell, setOpenedShell] = useState<string | null>(null)
+  const mountedShellKey = view === "shell" || openedShell === shellKey ? shellKey : null
+  if (openedShell !== mountedShellKey) setOpenedShell(mountedShellKey)
 
-  const changes = useMemo(() => changesViewOf(items), [items])
+  // The inactive Changes tab needs only its count. Defer file rows,
+  // hunk separators and line folding until that tab is actually visible.
+  const [counts] = useState(createChangesCache)
+  const [readChanges] = useState(createChangesReader)
+  const changes = useMemo(() => readChanges(view === "changes" ? items : null), [readChanges, view, items])
+  const summary = useMemo(() => view === "changes" ? changes : changeTotalsOf(items, counts), [view, changes, items, counts])
   const files = useMemo<PiChangedFile[]>(
     () => (changes?.files ?? []).map((f) => ({ path: f.path, added: f.added, removed: f.removed, isNew: f.isNew, edits: f.edits, rows: f.rows.map(kitRow), truncated: f.truncated })),
     [changes],
   )
-  const total = { added: changes?.added ?? 0, removed: changes?.removed ?? 0 }
+  const total = useMemo(() => ({ added: summary?.added ?? 0, removed: summary?.removed ?? 0 }), [summary])
 
   // Terminal view = commands run in this session: transcript command cards in order, using live entries when present (not evicted by retention, unlike tray "Terminal N")
   const busy = relay.busy
@@ -65,6 +71,8 @@ export function PaneContainer(props: PiContainerProps) {
     () => terminalSessionItems(items, relay.terminalItems, busy).map(withExitTrailer),
     [items, relay.terminalItems, busy],
   )
+  const timing = view === "terminal" && terminals.some(t => t.state === "running" && t.startedAt != null)
+  const now = useNow(timing ? 1000 : 0)
   const [lineNumbers, setLineNumbers] = useState<boolean | null>(null)
   const numbers = lineNumbers ?? !phone
   const terminalActions = useMemo<PiTerminalActions>(
@@ -79,9 +87,11 @@ export function PaneContainer(props: PiContainerProps) {
 
   const parsedFile = useMemo(() => (ui.file ? parseFileTarget(ui.file) : null), [ui.file])
   const requestPath = parsedFile?.path ?? (ui.file || null)
+  const startLine = parsedFile?.line
+  const endLine = parsedFile?.endLine
   const highlightRange = useMemo(
-    () => (parsedFile?.line ? { start: parsedFile.line, end: parsedFile.endLine ?? parsedFile.line } : undefined),
-    [parsedFile?.line, parsedFile?.endLine],
+    () => startLine ? { start: startLine, end: endLine ?? startLine } : undefined,
+    [startLine, endLine],
   )
   const openFileTarget = useCallback(
     (raw: string) => {
@@ -92,17 +102,26 @@ export function PaneContainer(props: PiContainerProps) {
   )
   const [mdPreviewState, setMdPreviewState] = useState<{ key: string | null; preview: boolean }>({ key: null, preview: false })
   const mdPreview = mdPreviewState.key === ui.file ? mdPreviewState.preview : false
-  const file = useFileView(relay.getFile, view === "file" ? requestPath : null, relay.roomId)
+  const file = useFileView(relay.getFile, view === "file" ? requestPath : null, relay.draftKey)
+  const payload = file.status === "ready" ? file.payload : null
+  const displayPath = payload?.resolvedPath || requestPath || ui.file || ""
+  const preview = useMemo(() => payload ? {
+    result: fileResultOf(payload, displayPath),
+    input: downloadInput(payload, displayPath),
+  } : null, [payload, displayPath])
+  const { onDownload, downloading } = useDownload(preview?.input ?? null, relay.notify)
 
   let body: ReactNode = null
   let subHeader: ReactNode = undefined
   if (view === "changes") {
-    body = <PiChangesPane files={files} total={total} variant={variant} unloaded={unloaded} onOpenFile={openFileTarget} />
+    body = <PiChangesPane key={JSON.stringify([relay.settingsSession?.id, relay.roomId, relay.historyEpoch])} files={files} total={total} variant={variant} unloaded={unloaded} onOpenFile={openFileTarget} />
   } else if (view === "terminal") {
     body = <PiTerminalPane items={terminals} now={now} key={relay.roomId} variant={variant} toolbar={!phone} lineNumbers={numbers} actions={terminalActions} unloaded={unloaded} />
     if (phone && terminals.length > 0) subHeader = <PiTerminalToolbar items={terminals} variant="phone" lineNumbers={numbers} actions={terminalActions} />
   } else if (view === "shell") {
-    if (!showShell) {
+    if (!showShell && (unloaded || !roomEncrypted)) {
+      body = <PaneState title={__piT("Session not loaded")} body={__piT("Send a message or load this session first to open an interactive shell")} />
+    } else if (!showShell) {
       body = <PaneState title={__piT("Encrypted shell waiting for content key")} body={__piT("An end-to-end encrypted interactive shell will be available once this device obtains the room content key")} />
     } else if (!relay.roomId) {
       body = <PaneState title={__piT("No session selected yet")} body={__piT("Open a session before using Shell")} />
@@ -131,10 +150,8 @@ export function PaneContainer(props: PiContainerProps) {
         />
       </>
     )
-  } else {
-    const displayPath = file.payload.resolvedPath || requestPath || ui.file
-    const result = fileResultOf(file.payload, displayPath)
-    const download = () => downloadFile(file.payload, displayPath, relay.notify)
+  } else if (preview) {
+    const { result } = preview
     const isMarkdown = result.encoding === "utf-8" && /\.(?:md|markdown)$/i.test(result.path)
     const toggleMarkdown = isMarkdown
       ? () => setMdPreviewState({ key: ui.file, preview: !mdPreview })
@@ -145,7 +162,8 @@ export function PaneContainer(props: PiContainerProps) {
         variant={variant}
         toolbar={!phone}
         truncatedNote={__piT("File is too large; showing only the first 5 MB")}
-        onDownload={download}
+        onDownload={onDownload}
+        downloading={downloading}
         onOpenPath={openFileTarget}
         onRefresh={file.refresh}
         highlightRange={highlightRange}
@@ -159,7 +177,8 @@ export function PaneContainer(props: PiContainerProps) {
         <PiFileToolbar
           file={result}
           variant="phone"
-          onDownload={download}
+          onDownload={onDownload}
+          downloading={downloading}
           onOpenPath={openFileTarget}
           onRefresh={file.refresh}
           markdownPreview={isMarkdown && mdPreview}
@@ -171,9 +190,10 @@ export function PaneContainer(props: PiContainerProps) {
 
   const content = (
     <>
-      {shellMounted && (
+      {mountedShellKey && (
         <div className={cn("min-h-0 flex-1 flex-col", view === "shell" ? "flex" : "hidden")}>
           <PiShellPane
+            key={mountedShellKey}
             roomId={relay.roomId}
             variant={variant}
             online={relay.authed && relay.online && (relay.selectedDevice?.online ?? true)}
@@ -195,8 +215,10 @@ export function PaneContainer(props: PiContainerProps) {
   const tabFile = tabFilePath ? { name: piBaseName(tabFilePath), kind: fileKindOf(tabFilePath) } : undefined
 
   if (phone) {
-    const shellActive = view === "shell" && shellMounted
-    const fillViewport = shellActive || (view === "file" && !!ui.file && file.status === "loading")
+    const shellActive = view === "shell" && !!mountedShellKey
+    // The change list owns the scrollport used to decorate nearby rows.
+    // Keep its totals and collapse button reachable on a long mobile diff.
+    const fillViewport = shellActive || view === "changes" || (view === "file" && !!ui.file && file.status === "loading")
     return (
       <PiPhonePage
         topBar={
@@ -241,19 +263,14 @@ export function PaneContainer(props: PiContainerProps) {
 
 const EMPTY_ITEMS: Item[] = []
 
-function isRoomEncrypted(relay: PiContainerProps["relay"]): boolean {
-  const room = relay.rooms.find((r) => r.id === relay.roomId)
-  return room?.enc === true || relay.roomCryptoStatus != null
-}
-
 /** Floating quick-action bar at top-right of desktop chat: when right pane is collapsed, offers direct access to Expand / Changes / Terminal / Shell / Files */
 export function PaneRailContainer(props: PiContainerProps) {
   const { relay, ui, act } = props
   const items: Item[] = relay.roomId ? relay.transcript.items : EMPTY_ITEMS
   const [changesCache] = useState(createChangesCache)
-  const changes = useMemo(() => changesOfSessionCached(items, changesCache), [items, changesCache])
-  const hasChanges = changes != null && changes.files.length > 0
-  const showShell = !isRoomEncrypted(relay) || relay.roomCryptoStatus === "ready"
+  const changes = useMemo(() => changeTotalsOf(items, changesCache), [items, changesCache])
+  const hasChanges = changes !== null
+  const showShell = shellAccessOf(relay).available
   const terminalRunning =
     relay.authed &&
     relay.browserOnline &&
@@ -263,7 +280,7 @@ export function PaneRailContainer(props: PiContainerProps) {
   return (
     <PiPaneRail
       hasChanges={hasChanges}
-      changesStat={hasChanges ? { added: changes.added, removed: changes.removed } : undefined}
+      changesStat={changes ?? undefined}
       terminalRunning={terminalRunning}
       showShell={showShell}
       fileName={railFilePath ? piBaseName(railFilePath) : undefined}
@@ -319,12 +336,9 @@ function jumpToLatest(phone: boolean) {
 
 /** get_file response -> component PiFileResult (compute missing size from received content: UTF-8 bytes for text, decoded bytes for base64) */
 function fileResultOf(payload: PiFilePayload, path: string): PiFileResult {
-  const size =
-    payload.size ??
-    (payload.encoding === "utf8" ? new TextEncoder().encode(payload.data).length : Math.floor((payload.data.length * 3) / 4))
   return {
     path,
-    size,
+    size: filePayloadBytes(payload),
     mime: payload.mimeType,
     encoding: payload.encoding === "utf8" ? "utf-8" : "base64",
     truncated: payload.truncated,
@@ -332,59 +346,18 @@ function fileResultOf(payload: PiFilePayload, path: string): PiFileResult {
   }
 }
 
-/** Download: generate file locally in browser from received content (never re-sent to server); use base filename only */
-function downloadFile(payload: PiFilePayload, path: string, onNotify?: (text: string, tone?: "warn" | "bad") => void) {
-  // Replace control chars and path / OS-reserved chars with underscores (prevents path traversal, matching legacy fileDownloadName)
-  const name = [...(payload.name || piBaseName(path) || "download")].map((ch) => (ch.charCodeAt(0) < 32 || '<>:"/\\|?*'.includes(ch) ? "_" : ch)).join("")
-  if (isIosNative()) {
-    void nativeShareFile({
-      name,
-      data: payload.data,
-      encoding: payload.encoding,
-      mimeType: payload.mimeType,
-    }).then((res) => {
-      if (res.handled && !res.ok) {
-        onNotify?.(__piT("Failed to export file, please retry"), "bad")
-      }
-    })
-    return
+/** Use only the base name. Mark an excerpt before the filename so it
+ * remains recognizable even if the OS shortens a long name. */
+function downloadInput(payload: PiFilePayload, path: string) {
+  const name = [...(payload.name || piBaseName(path) || "download")]
+    .map(ch => ch.charCodeAt(0) < 32 || '<>:"/\\|?*'.includes(ch) ? "_" : ch)
+    .join("")
+  return {
+    name: payload.truncated ? "preview-" + name : name,
+    mimeType: payload.mimeType || (payload.encoding === "utf8" ? "text/plain" : "application/octet-stream"),
+    encoding: payload.encoding,
+    data: payload.data,
   }
-  if (isAndroidNative()) {
-    void nativeSaveFile({
-      name,
-      mimeType: payload.mimeType || (payload.encoding === "utf8" ? "text/plain" : "application/octet-stream"),
-      encoding: payload.encoding,
-      data: payload.data,
-    }).then((res) => {
-      if (res?.saved) {
-        onNotify?.(tpl`Saved to Downloads: ${res.relativePath || `Download/Pi-Remote/${name}`}`)
-      } else {
-        onNotify?.(__piT("Download failed: could not save to device Downloads"), "bad")
-      }
-    })
-    return
-  }
-  let blob: Blob
-  if (payload.encoding === "utf8") blob = new Blob([payload.data], { type: payload.mimeType || "text/plain" })
-  else {
-    try {
-      const bin = atob(payload.data.replace(/\s+/g, ""))
-      const bytes = new Uint8Array(bin.length)
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
-      blob = new Blob([bytes], { type: payload.mimeType || "application/octet-stream" })
-    } catch {
-      onNotify?.(__piT("Download failed: error decoding file contents"), "bad")
-      return
-    }
-  }
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement("a")
-  a.href = url
-  a.download = name
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 type FileView =

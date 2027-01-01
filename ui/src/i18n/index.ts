@@ -39,6 +39,7 @@ export function translate(source: string, values: readonly unknown[] = [], langu
     const catalog = CATALOGS[language]
     message = (catalog ? lookup(catalog, source) : null) ?? source
   }
+  if (!values.length) return message
   return message.replace(/\{(\d+)\}/g, (placeholder, index: string) => {
     const position = Number(index)
     return position < values.length ? String(values[position]) : placeholder
@@ -48,9 +49,17 @@ export function translate(source: string, values: readonly unknown[] = [], langu
 /** Short alias for explicit English-first UI copy translation. */
 export const t = translate
 
+// Template literal arrays are stable at a call site. Cache only the
+// source key, never substituted data or the active translation.
+const templateKeys = new WeakMap<TemplateStringsArray, string>()
+
 /** Tagged template helper preserving evaluation order and keeping dynamic values out of catalogs. */
 export function template(parts: TemplateStringsArray, ...values: unknown[]): string {
-  const source = parts.reduce((message, part, index) => message + (index ? `{${index - 1}}` : "") + part, "")
+  let source = templateKeys.get(parts)
+  if (source === undefined) {
+    source = parts.reduce((message, part, index) => message + (index ? `{${index - 1}}` : "") + part, "")
+    templateKeys.set(parts, source)
+  }
   return translate(source, values)
 }
 

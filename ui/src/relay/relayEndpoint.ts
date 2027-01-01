@@ -1,3 +1,5 @@
+import { cleanServerName, hasAsciiControl } from "../lib/plainText.ts"
+import type { ViewerEndpoints } from "./data/contract.generated.ts"
 /**
  * Multi-server relay endpoint parser & localStorage profile store.
  *
@@ -6,12 +8,29 @@
  * directly. Used by both Web (optional custom server) and the Capacitor Android
  * app (where there is no same-origin relay host).
  */
-import { normalizePairCodeInput } from "./pairLink.ts"
+import { normalizePairCodeInput } from "./pairEntry.ts"
 import { t } from "../i18n/index.ts"
 
 import { hasTeamCredential } from "./credentials.ts"
 export { hasTeamCredential }
 export const teamCredentialHint = () => t("Choose Team to use a member key or invitation.")
+
+/** Obsolete storage location, used only to remove a previously saved credential. */
+export const ADMIN_TOKEN_STORAGE_KEY = "pi_remote_admin_token"
+
+/** Banner copy when opened over a Cloudflare tunnel (serverless mode §4.3). */
+export const TUNNEL_COPY = {
+  badge: t("Connected through a Cloudflare tunnel"),
+} as const
+
+/**
+ * Whether the current page is loaded via a Cloudflare quick tunnel: quick tunnel URLs are always
+ * https://<random>.trycloudflare.com, so hostname ending in .trycloudflare.com matches.
+ * Pure frontend check, zero backend change; excludes bare trycloudflare.com and spoofed suffixes.
+ */
+export function isViaTunnelHostname(hostname: string): boolean {
+  return typeof hostname === "string" && hostname.toLowerCase().endsWith(".trycloudflare.com")
+}
 
 export const RELAY_SERVERS_STORAGE_KEY = "pi_remote_relay_servers_v1"
 export const RELAY_ACTIVE_URL_KEY = "pi_remote_relay_active_url_v1"
@@ -128,6 +147,10 @@ function isLocalOrIpHostname(hostname: string): boolean {
   return false
 }
 
+function invalidLinkText(value: string): boolean {
+  return /\s/.test(value) || hasAsciiControl(value)
+}
+
 function extractParamFromQueryOrHash(url: URL, keys: readonly string[]): string {
   for (const key of keys) {
     const q = url.searchParams.get(key)
@@ -168,7 +191,7 @@ export function parseRelayInput(raw: string): ParsedRelayInput | { error: string
   const trimmed = String(raw || "").trim()
   if (hasTeamCredential(trimmed)) return { error: teamCredentialHint() }
   if (!trimmed) return { error: t("Enter a relay server address") }
-  if (/[\u0000-\u001f\u007f\s]/.test(trimmed)) {
+  if (invalidLinkText(trimmed)) {
     return { error: t("Server address cannot contain spaces or line breaks") }
   }
 
@@ -188,7 +211,9 @@ export function parseRelayInput(raw: string): ParsedRelayInput | { error: string
     const token = extractParamFromQueryOrHash(deep, ["token", "t"]) || inner.token
     const rawPair = extractParamFromQueryOrHash(deep, ["pair"])
     const pairCode = normalizePairCodeInput(rawPair) || inner.pairCode
-    const name = extractParamFromQueryOrHash(deep, ["name"]) || inner.name
+    const name = cleanServerName(extractParamFromQueryOrHash(deep, ["name"]) || inner.name)
+    if (token && hasTeamCredential(token)) return { error: teamCredentialHint() }
+    if (token && invalidLinkText(token)) return { error: t("Invalid link format") }
     return {
       ...inner,
       ...(token ? { token } : {}),
@@ -237,6 +262,8 @@ export function parseRelayInput(raw: string): ParsedRelayInput | { error: string
   const wsUrl = `${wsProto}//${parsed.host}${cleanPath}`
 
   const token = extractParamFromQueryOrHash(parsed, ["token", "t"])
+  if (hasTeamCredential(token)) return { error: teamCredentialHint() }
+  if (invalidLinkText(token)) return { error: t("Invalid link format") }
   const rawPair = extractParamFromQueryOrHash(parsed, ["pair"])
   const pairCode = normalizePairCodeInput(rawPair)
 
@@ -335,7 +362,7 @@ export function loadSavedServers(storage: StorageLike | null = defaultStorage())
       const relayId = typeof rec.relayId === "string" && /^[a-f0-9]{32}$/.test(rec.relayId) ? rec.relayId : undefined
       out.push({
         id: typeof rec.id === "string" && rec.id ? rec.id : parsed.wsUrl,
-        name: typeof rec.name === "string" && rec.name.trim() ? rec.name.trim().slice(0, 64) : parsed.host,
+        name: cleanServerName(typeof rec.name === "string" ? rec.name : null) || parsed.host,
         url: parsed.wsUrl,
         host: parsed.host,
         ...(typeof rec.token === "string" && rec.token.trim() && !hasTeamCredential(rec.token) ? { token: rec.token.trim() } : {}),
@@ -363,7 +390,7 @@ export function saveServerProfile(
   const prev = existing.find((s) => s.url === parsed.wsUrl)
   const nextProfile: RelayServerProfile = {
     id: prev?.id ?? parsed.wsUrl,
-    name: (input.name && input.name.trim().slice(0, 64)) || prev?.name || parsed.host,
+    name: cleanServerName(input.name) || prev?.name || parsed.host,
     url: parsed.wsUrl,
     host: parsed.host,
     ...(input.token && input.token.trim()
@@ -432,6 +459,8 @@ export function updateServerProfileCandidates(
   const list = loadSavedServers(storage)
   const target = list.find((s) => s.url === parsedPrimary.wsUrl)
   if (!target) return list
+  const before = target.fallbackUrls
+  const previousId = target.relayId
   if (typeof update.relayId === "string" && /^[a-f0-9]{32}$/.test(update.relayId)) {
     target.relayId = update.relayId
   }
@@ -452,6 +481,8 @@ export function updateServerProfileCandidates(
     target.fallbackUrls = cleaned
     if (cleaned.length === 0) delete target.fallbackUrls
   }
+  if (previousId === target.relayId && before?.length === target.fallbackUrls?.length &&
+      (!before || before.every((value, index) => value === target.fallbackUrls?.[index]))) return list
   if (storage) {
     try {
       storage.setItem(RELAY_SERVERS_STORAGE_KEY, JSON.stringify(list))
@@ -491,14 +522,16 @@ export function classifyEndpointTier(wsUrl: string): number {
  * Note: `relayId` is a non-secret routing hint only (never an authentication factor);
  * session security relies on token / identity-key auth and E2EE.
  */
-export async function probeFastestRelayEndpoint(options: {
+type ProbeOptions = {
   primaryUrl: string
   candidates?: string[]
   expectedRelayId?: string
   pageProtocol?: string
   timeoutMs?: number
   fetchImpl?: typeof fetch
-}): Promise<{ url: string; latencyMs: number | null; relayId: string }> {
+}
+
+async function probeRelayEndpoints(options: ProbeOptions) {
   const {
     primaryUrl,
     candidates = [],
@@ -508,7 +541,7 @@ export async function probeFastestRelayEndpoint(options: {
     fetchImpl = typeof fetch === "function" ? fetch : undefined,
   } = options
   if (!fetchImpl || !candidates.length) {
-    return { url: primaryUrl, latencyMs: null, relayId: expectedRelayId }
+    return []
   }
   const unique: string[] = []
   for (const raw of [primaryUrl, ...candidates]) {
@@ -518,7 +551,7 @@ export async function probeFastestRelayEndpoint(options: {
     if (!unique.includes(parsed.wsUrl)) unique.push(parsed.wsUrl)
   }
   if (unique.length <= 1) {
-    return { url: primaryUrl, latencyMs: null, relayId: expectedRelayId }
+    return []
   }
 
   const results = await Promise.all(unique.map(async (wsUrl) => {
@@ -528,7 +561,7 @@ export async function probeFastestRelayEndpoint(options: {
     const timer = setTimeout(() => ctrl.abort(), timeoutMs)
     const started = Date.now()
     try {
-      const res = await fetchImpl(`${base}/healthz`, { method: "GET", cache: "no-store", signal: ctrl.signal })
+      const res = await fetchImpl(`${base}/healthz`, { method: "GET", cache: "no-store", redirect: "error", signal: ctrl.signal })
       if (!res.ok) return null
       const data = await res.json() as Record<string, unknown>
       if (!data || data.ok !== true) return null
@@ -543,66 +576,93 @@ export async function probeFastestRelayEndpoint(options: {
   }))
 
   const valid = results.filter((r): r is NonNullable<typeof r> => r !== null)
-  if (!valid.length) return { url: primaryUrl, latencyMs: null, relayId: expectedRelayId }
-  valid.sort((a, b) => a.tier - b.tier || a.latencyMs - b.latencyMs)
-  return { url: valid[0].url, latencyMs: valid[0].latencyMs, relayId: valid[0].relayId }
+  return valid.sort((a, b) => a.tier - b.tier || a.latencyMs - b.latencyMs)
 }
 
-/** Collect candidate URLs from a controllers access snapshot and persist them under the verified /healthz relayId. */
-export function recordDiscoveredRelayEndpoints(params: {
-  primaryUrl: string
-  access: { lanUrls?: string[]; tailscaleUrl?: string; tailscaleUrls?: string[]; ipv6Urls?: string[]; publicUrl?: string }
-  cachedRelayId: string
-  storage: StorageLike
-  onRelayId: (id: string) => void
-}): void {
-  const { primaryUrl, access, cachedRelayId, storage, onRelayId } = params
-  if (!primaryUrl || typeof fetch !== "function") return
-  const urls: string[] = [
-    ...(access.lanUrls || []),
+export async function probeFastestRelayEndpoint(options: ProbeOptions) {
+  const [best] = await probeRelayEndpoints(options)
+  return best
+    ? { url: best.url, latencyMs: best.latencyMs, relayId: best.relayId }
+    : { url: options.primaryUrl, latencyMs: null, relayId: options.expectedRelayId || "" }
+}
+
+/** A healthy HTTP endpoint can reject WebSocket upgrades. Try every
+ * verified address before recycling any failed one, even if probes finish
+ * before the socket closes or the ranking changes between dials. */
+export class RelayEndpointRotation {
+  private primary = ""
+  private ranked: string[] = []
+  private failed = new Set<string>()
+
+  probed(urls: string[]): string | undefined {
+    this.ranked = urls
+    return this.best()
+  }
+
+  private best() {
+    return this.ranked.find(url => !this.failed.has(url))
+  }
+
+  next(primary: string): string {
+    if (this.primary && this.primary !== primary) {
+      this.ranked = []
+      this.failed.clear()
+    }
+    this.primary = primary
+    const next = this.best()
+    if (next) return next
+    this.failed.clear()
+    return primary
+  }
+
+  disconnected(url: string, state: { signedIn: boolean; authUnavailable: boolean; verifying: boolean }) {
+    // Only a failed connection warrants trying the next address. A registry
+    // outage or a local proof in progress is not evidence of a bad route.
+    if (!state.signedIn && !state.authUnavailable && !state.verifying) this.failedBeforeAuth(url)
+  }
+
+  failedBeforeAuth(url: string) {
+    this.failed.add(url)
+  }
+
+  authenticated(url: string) {
+    this.ranked = [url]
+    this.failed.clear()
+  }
+}
+
+/** The authenticated connection identifies the relay. A fresh empty
+ * advertisement revokes stale alternate addresses. Each alternative still
+ * has to pass its own relay-id check during endpoint selection. */
+export function recordDiscoveredRelayEndpoints(primaryUrl: string, update: ViewerEndpoints, storage: StorageLike) {
+  const { access, relayId } = update
+  const fallbackUrls = [
+    ...access.lanUrls,
     ...(access.tailscaleUrl ? [access.tailscaleUrl] : []),
-    ...(access.tailscaleUrls || []),
-    ...(access.ipv6Urls || []),
+    ...(access.tailscaleUrls ?? []),
+    ...(access.ipv6Urls ?? []),
     ...(access.publicUrl ? [access.publicUrl] : []),
   ]
-  if (!urls.length) return
-  if (cachedRelayId) {
-    updateServerProfileCandidates(primaryUrl, { relayId: cachedRelayId, fallbackUrls: urls }, storage)
-    return
-  }
-  const base = relayHttpBaseFromUrl(primaryUrl)
-  if (!base) return
-  void fetch(`${base}/healthz`, { method: "GET", cache: "no-store" })
-    .then((r) => (r.ok ? r.json() : null))
-    .then((d: Record<string, unknown> | null) => {
-      const id = d && typeof d.relayId === "string" && /^[a-f0-9]{32}$/.test(d.relayId) ? d.relayId : ""
-      if (id) {
-        onRelayId(id)
-        updateServerProfileCandidates(primaryUrl, { relayId: id, fallbackUrls: urls }, storage)
-      }
-    })
-    .catch(() => {})
+  updateServerProfileCandidates(primaryUrl, { relayId, fallbackUrls }, storage)
 }
 
-/** Race saved same-instance alternate endpoints in the background and report a faster/higher-priority URL. */
+/** Report the full ranked list. The fastest candidate may speak only HTTP. */
 export function scheduleEndpointProbe(params: {
   primaryUrl: string
-  activeWsUrl: string
   storage: StorageLike
   isActive: () => boolean
-  onBetterUrl: (url: string) => void
+  onCandidates: (urls: string[]) => void
 }): void {
-  const { primaryUrl, activeWsUrl, storage, isActive, onBetterUrl } = params
+  const { primaryUrl, storage, isActive, onCandidates } = params
   if (!primaryUrl || typeof fetch !== "function") return
   const saved = loadSavedServers(storage).find((s) => s.url === primaryUrl)
   if (!saved?.relayId || !saved.fallbackUrls?.length) return
-  void probeFastestRelayEndpoint({
+  void probeRelayEndpoints({
     primaryUrl,
     candidates: saved.fallbackUrls,
     expectedRelayId: saved.relayId,
-  }).then((best) => {
-    if (!isActive() || !best.url || best.url === activeWsUrl) return
-    onBetterUrl(best.url)
+  }).then((ranked) => {
+    if (isActive()) onCandidates(ranked.map(candidate => candidate.url))
   }).catch(() => {})
 }
 
@@ -668,7 +728,7 @@ export function extractViewerTokenFromHash(hash: string): { token: string; restH
           /* keep raw */
         }
         const cleaned = raw.trim()
-        if (!token && cleaned && !/[\u0000-\u001f\u007f\s]/.test(cleaned)) {
+        if (!token && cleaned && !invalidLinkText(cleaned) && !hasTeamCredential(cleaned)) {
           token = cleaned
         }
         continue

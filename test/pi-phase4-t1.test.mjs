@@ -10,7 +10,7 @@ import assert from "node:assert/strict"
 const devices = await import("../ui/src/relay/devices.ts")
 const devicesLogic = await import("../ui/src/pi/settings/pages/devicesLogic.ts")
 
-const { parseRooms, parseEncReason, encBadgeLabelOf, ENC_REASON_LABELS, ENC_FALLBACK_LABEL, mergeDeviceSessions } = devices
+const { parseRooms, parseEncReason, encBadgeLabelOf, sessionEncryptionOf, ENC_REASON_LABELS, ENC_FALLBACK_LABEL, mergeDeviceSessions } = devices
 const { plaintextRoomGroupsOf, plaintextRoomTitleOf, PLAINTEXT_ACTION_LABELS } = devicesLogic
 
 test("T-1 parse: encReason survives parseRooms only for known classes", () => {
@@ -98,4 +98,17 @@ test("T-1 groups: row titles fall back name > first message > label > folder > s
   assert.equal(plaintextRoomTitleOf({ id: "abcdef123456", cwd: "/home/dev/proj" }), "proj")
   assert.equal(plaintextRoomTitleOf({ id: "abcdef123456", cwd: "C:\\work\\proj" }), "proj")
   assert.equal(plaintextRoomTitleOf({ id: "abcdef123456" }), "abcdef12")
+})
+
+test("open-session encryption state: crypto status wins, plaintext delivery is reported, unknown stays silent", () => {
+  const base = { enc: undefined, encReason: undefined, cryptoStatus: null, live: true, hasTranscript: false }
+  assert.equal(sessionEncryptionOf(base), null, "nothing observed yet: no claim")
+  assert.equal(sessionEncryptionOf({ ...base, live: false, hasTranscript: true }), null, "a cached transcript proves nothing")
+  assert.deepEqual(sessionEncryptionOf({ ...base, hasTranscript: true }), { encrypted: false, label: "Unencrypted" })
+  assert.deepEqual(sessionEncryptionOf({ ...base, enc: true }), { encrypted: true, label: "Encrypted" })
+  assert.deepEqual(sessionEncryptionOf({ ...base, cryptoStatus: "waiting-ack", hasTranscript: true }), { encrypted: true, label: "Encrypted" })
+  assert.deepEqual(sessionEncryptionOf({ ...base, enc: false, encReason: "host_keyless" }), {
+    encrypted: false,
+    label: "Unencrypted (device encryption not enabled)",
+  })
 })

@@ -1,4 +1,5 @@
 "use strict";
+const { reviewLink, approveLink, issuePairing } = require("./helpers/device-admin.cjs");
 /**
  * Comprehensive regression tests for verified relay security & reliability fixes:
  * C-1, H-1, H-2, H-3, H-5, H-6, H-8, M-1, M-2, M-3, M-4, M-5, M-6, M-7, M-8, L-1..L-4.
@@ -129,7 +130,7 @@ function client(port) {
 async function tokenViewer(relay, caps = []) {
   const v = client(relay.viewerPort);
   await v.opened;
-  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 4, caps });
+  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 5, caps });
   const auth = await v.type("auth_result");
   assert.equal(auth.ok, true, JSON.stringify(auth));
   return { v, auth };
@@ -138,7 +139,7 @@ async function tokenViewer(relay, caps = []) {
 async function tokenLocal(relay, caps = []) {
   const c = client(relay.localPort);
   await c.opened;
-  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 4, caps });
+  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5, caps });
   const auth = await c.type("auth_result");
   assert.equal(auth.ok, true, JSON.stringify(auth));
   return c;
@@ -173,7 +174,7 @@ async function keyAuthViewer(relay, viewerId, keys, caps = ["crypto.auth", "cryp
   await v.opened;
   const clientNonce = crypto.randomBytes(16);
   v.send({
-    type: "auth", role: "viewer", proto: 4, caps,
+    type: "auth", role: "viewer", proto: 5, caps,
     viewerId, keyFp: keyFingerprint(keys.signPub), clientNonce: clientNonce.toString("base64"),
   });
   const ch = await v.type("auth_challenge");
@@ -192,12 +193,12 @@ async function keyAuthViewer(relay, viewerId, keys, caps = ["crypto.auth", "cryp
 
 async function pairTokenDevice(relay, adminV, deviceId, name = "dev") {
   const reqId = "pc-" + deviceId + "-" + Math.random().toString(16).slice(2, 6);
-  adminV.send({ type: "pair_create", id: reqId, adminToken: ADMIN_TOKEN, name });
-  const ack = await adminV.type("ack", (f) => f.id === reqId);
+  adminV.send(issuePairing(relay, reqId, ADMIN_TOKEN, { name }));
+  const ack = await adminV.type("result", (f) => f.id === reqId);
   assert.equal(ack.ok, true, JSON.stringify(ack));
   const c = client(relay.localPort);
   await c.opened;
-  c.send({ type: "pair", code: ack.data.code, device: { id: deviceId, name, platform: "linux" } });
+  c.send({ type: "pair", proto: 5, code: ack.data.code, device: { id: deviceId, name, platform: "linux" } });
   const res = await c.type("pair_result");
   c.close();
   assert.equal(res.ok, true, JSON.stringify(res));
@@ -206,14 +207,14 @@ async function pairTokenDevice(relay, adminV, deviceId, name = "dev") {
 
 async function pairKeyDevice(relay, adminV, deviceId, keys) {
   const reqId = "pck-" + deviceId;
-  adminV.send({ type: "pair_create", id: reqId, adminToken: ADMIN_TOKEN });
-  const ack = await adminV.type("ack", (f) => f.id === reqId);
+  adminV.send(issuePairing(relay, reqId, ADMIN_TOKEN));
+  const ack = await adminV.type("result", (f) => f.id === reqId);
   assert.equal(ack.ok, true);
   const c = client(relay.localPort);
   await c.opened;
   const pop = crypto.sign(null, Buffer.from(normalizePairCode(ack.data.code), "utf8"), keys.signPriv).toString("base64");
   c.send({
-    type: "pair",
+    type: "pair", proto: 5,
     code: ack.data.code,
     device: { id: deviceId, name: deviceId, platform: "linux" },
     keys: { signPub: keys.signPub, boxPub: keys.boxPub, pop },
@@ -229,7 +230,7 @@ async function keyAuthDevice(relay, deviceId, keys, caps = ["crypto.auth", "cryp
   await c.opened;
   const clientNonce = crypto.randomBytes(16);
   c.send({
-    type: "auth", role: "local", proto: 4, caps,
+    type: "auth", role: "local", proto: 5, caps,
     deviceId, keyFp: keyFingerprint(keys.signPub), clientNonce: clientNonce.toString("base64"),
   });
   const ch = await c.type("auth_challenge");
@@ -273,7 +274,7 @@ test("C-1: pair cannot redeem or delete a pending pair_request QR code; admin ap
   const waiting = client(relay.localPort);
   t.after(() => waiting.close());
   await waiting.opened;
-  waiting.send({ type: "pair_request", device: { name: "legit-mac", platform: "darwin" } });
+  waiting.send({ type: "pair_request", proto: 5, device: { name: "legit-mac", platform: "darwin" } });
   const reqRes = await waiting.type("pair_request_result");
   assert.equal(reqRes.ok, true);
 
@@ -281,7 +282,7 @@ test("C-1: pair cannot redeem or delete a pending pair_request QR code; admin ap
   const attacker = client(relay.localPort);
   t.after(() => attacker.close());
   await attacker.opened;
-  attacker.send({ type: "pair", code: reqRes.code, device: { id: "attacker-dev", name: "evil", platform: "linux" } });
+  attacker.send({ type: "pair", proto: 5, code: reqRes.code, device: { id: "attacker-dev", name: "evil", platform: "linux" } });
   const attackRes = await attacker.type("pair_result");
   assert.equal(attackRes.ok, false, "pending QR code must never be redeemed via pair");
   assert.equal(attackRes.code, "pair_invalid");
@@ -290,12 +291,11 @@ test("C-1: pair cannot redeem or delete a pending pair_request QR code; admin ap
   // Legitimate pending QR code must NOT have been deleted by the failed attack
   const { v } = await tokenViewer(relay);
   t.after(() => v.close());
-  v.send({ type: "pair_lookup", id: "lk-after-attack", code: reqRes.code });
-  const look = await v.type("pair_lookup_result", (f) => f.id === "lk-after-attack");
+  const look = await reviewLink(relay, v, "lk-after-attack", reqRes.code);
   assert.equal(look.name, "legit-mac");
 
-  v.send({ type: "pair_approve", id: "ap-after-attack", code: reqRes.code, adminToken: ADMIN_TOKEN });
-  const approveAck = await v.type("ack", (f) => f.id === "ap-after-attack");
+  v.send(approveLink(relay, "ap-after-attack", ADMIN_TOKEN, look));
+  const approveAck = await v.type("result", (f) => f.id === "ap-after-attack");
   assert.equal(approveAck.ok, true);
   const legitPaired = await waiting.type("pair_result");
   assert.equal(legitPaired.ok, true);
@@ -309,7 +309,7 @@ test("C-1: expired pair_request waiting socket receives pair_expired and closes 
   const waiting = client(relay.localPort);
   t.after(() => waiting.close());
   await waiting.opened;
-  waiting.send({ type: "pair_request", device: { name: "expiring", platform: "linux" } });
+  waiting.send({ type: "pair_request", proto: 5, device: { name: "expiring", platform: "linux" } });
   const reqRes = await waiting.type("pair_request_result");
   assert.equal(reqRes.ok, true);
 
@@ -323,7 +323,7 @@ test("C-1: expired pair_request waiting socket receives pair_expired and closes 
   t.after(() => bad.close());
   await bad.opened;
   for (let i = 0; i < 5; i++) {
-    bad.send({ type: "pair_request", device: {} });
+    bad.send({ type: "pair_request", proto: 5, device: {} });
     await sleep(10);
     if (bad.closed) break;
   }
@@ -412,7 +412,7 @@ test("H-2: async index job restart on file rotation/truncation uses relayout wit
  * H-3: Hex regexes reject non-hex characters [g-sF] and clean real hex .tmp
  * ========================================================================= */
 
-test("H-3: HMAC_HEX_RE / ACK_FP_RE reject non-hex letters; _cleanupOrphanTemps matches hex .tmp only", () => {
+test("H-3: HMAC_HEX_RE / ACK_FP_RE reject non-hex letters; startup matches hex .tmp only", async () => {
   const dir = tmpDir("pi-audit-h3-");
   const s = new RoomStore(dir, { persist: true, prewarm: false });
 
@@ -435,8 +435,9 @@ test("H-3: HMAC_HEX_RE / ACK_FP_RE reject non-hex letters; _cleanupOrphanTemps m
   fs.writeFileSync(bogusTmp, "{}");
   fs.utimesSync(validTmp, oldTime, oldTime);
   fs.utimesSync(bogusTmp, oldTime, oldTime);
-  const removed = s._cleanupOrphanTemps();
-  assert.equal(removed, 1);
+  const count = fs.readdirSync(dir).length;
+  await s.prewarmReady();
+  assert.equal(fs.readdirSync(dir).length, count - 1);
   assert.equal(fs.existsSync(validTmp), false);
   assert.equal(fs.existsSync(bogusTmp), true);
 });
@@ -457,7 +458,7 @@ test("H-5: Device B cannot hijack Device A's room; replaced socket switching roo
   const authDev = async (deviceId, deviceToken) => {
     const c = client(relay.localPort);
     await c.opened;
-    c.send({ type: "auth", role: "local", proto: 4, deviceId, deviceToken });
+    c.send({ type: "auth", role: "local", proto: 5, deviceId, deviceToken });
     const res = await c.type("auth_result");
     assert.equal(res.ok, true);
     return c;
@@ -514,52 +515,54 @@ test("H-6: adminSig rejected on viewerToken-only socket; adminTs/adminNonce repl
   t.after(() => tokV.close());
 
   const adminKeys = genViewerKeys();
-  tokV.send({
-    type: "viewer_register", id: "reg-h6", adminToken: ADMIN_TOKEN,
-    viewerId: "v-admin-h6", signPub: adminKeys.signPub, boxPub: adminKeys.boxPub, admin: true,
-  });
-  assert.equal((await tokV.type("ack", (f) => f.id === "reg-h6")).ok, true);
+  tokV.send({ type: "mutation", op: "viewers.register", id: "reg-h6", adminToken: ADMIN_TOKEN, idempotencyKey: crypto.randomUUID(),
+    params: { ifBoot: relay.rooms.boot, ifAccountId: "admin", viewerId: "v-admin-h6",
+      signPub: adminKeys.signPub, boxPub: adminKeys.boxPub, admin: true } });
+  assert.equal((await tokV.type("result", (f) => f.id === "reg-h6")).ok, true);
 
   // Token-only viewer trying to replay a valid adminSig with adminBy -> MUST fail!
-  const replayOnToken = { type: "pair_create", name: "stolen", adminBy: "v-admin-h6" };
+  const replayOnToken = { ...issuePairing(relay, undefined, undefined, { name: "wrong connection" }), adminBy: "v-admin-h6",
+    adminTs: Date.now(), adminNonce: "request-on-wrong-connection" };
   tokV.send({ ...replayOnToken, id: "tok-sig-1", adminSig: adminSign(replayOnToken, adminKeys) });
-  const tokAck = await tokV.type("ack", (f) => f.id === "tok-sig-1");
+  const tokAck = await tokV.type("result", (f) => f.id === "tok-sig-1");
   assert.equal(tokAck.ok, false);
-  assert.equal(tokAck.code, "admin_required");
+  assert.equal(tokAck.error.code, "admin_required");
 
   // Key-authenticated admin viewer
   const { v: keyV } = await keyAuthViewer(relay, "v-admin-h6", adminKeys);
   t.after(() => keyV.close());
 
-  // 1) Legacy signed frame without adminTs/adminNonce still works
-  const legacy = { type: "pair_create", name: "legacy-ok", adminBy: "v-admin-h6" };
+  // A signature without freshness fields and a mixed proof are both invalid.
+  const legacy = { ...issuePairing(relay, undefined, undefined, { name: "unversioned" }), adminBy: "v-admin-h6" };
   keyV.send({ ...legacy, id: "leg-1", adminSig: adminSign(legacy, adminKeys) });
-  assert.equal((await keyV.type("ack", (f) => f.id === "leg-1")).ok, true);
+  assert.equal((await keyV.type("result", (f) => f.id === "leg-1")).error.code, "bad_args");
+  keyV.send({ ...replayOnToken, id: "mixed", adminSig: adminSign(replayOnToken, adminKeys), adminToken: ADMIN_TOKEN });
+  assert.equal((await keyV.type("result", f => f.id === "mixed")).error.code, "bad_args");
 
   // 2) Signed frame with fresh adminTs + adminNonce succeeds once, replay rejected
-  const fresh = { type: "pair_create", name: "fresh-ok", adminBy: "v-admin-h6", adminTs: Date.now(), adminNonce: "nonce-12345678" };
+  const fresh = { ...issuePairing(relay, undefined, undefined, { name: "fresh-ok" }), adminBy: "v-admin-h6", adminTs: Date.now(), adminNonce: "nonce-12345678" };
   const freshSig = adminSign(fresh, adminKeys);
   keyV.send({ ...fresh, id: "fr-1", adminSig: freshSig });
-  assert.equal((await keyV.type("ack", (f) => f.id === "fr-1")).ok, true);
+  assert.equal((await keyV.type("result", (f) => f.id === "fr-1")).ok, true);
 
   keyV.send({ ...fresh, id: "fr-replay", adminSig: freshSig });
-  const replayAck = await keyV.type("ack", (f) => f.id === "fr-replay");
+  const replayAck = await keyV.type("result", (f) => f.id === "fr-replay");
   assert.equal(replayAck.ok, false);
-  assert.equal(replayAck.code, "admin_required");
+  assert.equal(replayAck.error.code, "admin_required");
 
   // 3) Stale adminTs (> 5 min old) rejected
-  const stale = { type: "pair_create", name: "stale", adminBy: "v-admin-h6", adminTs: Date.now() - 10 * 60 * 1000, adminNonce: "nonce-stale-9999" };
+  const stale = { ...issuePairing(relay, undefined, undefined, { name: "stale" }), adminBy: "v-admin-h6", adminTs: Date.now() - 10 * 60 * 1000, adminNonce: "nonce-stale-9999" };
   keyV.send({ ...stale, id: "st-1", adminSig: adminSign(stale, adminKeys) });
-  const staleAck = await keyV.type("ack", (f) => f.id === "st-1");
+  const staleAck = await keyV.type("result", (f) => f.id === "st-1");
   assert.equal(staleAck.ok, false);
-  assert.equal(staleAck.code, "admin_required");
+  assert.equal(staleAck.error.code, "admin_required");
 
   // 4) Too-short adminNonce rejected
-  const shortN = { type: "pair_create", name: "short", adminBy: "v-admin-h6", adminTs: Date.now(), adminNonce: "short" };
+  const shortN = { ...issuePairing(relay, undefined, undefined, { name: "short" }), adminBy: "v-admin-h6", adminTs: Date.now(), adminNonce: "short" };
   keyV.send({ ...shortN, id: "sn-1", adminSig: adminSign(shortN, adminKeys) });
-  const shortAck = await keyV.type("ack", (f) => f.id === "sn-1");
+  const shortAck = await keyV.type("result", (f) => f.id === "sn-1");
   assert.equal(shortAck.ok, false);
-  assert.equal(shortAck.code, "admin_required");
+  assert.equal(shortAck.error.code, "bad_args");
 });
 
 /* =========================================================================
@@ -586,11 +589,12 @@ test("H-8: enc room command/schedule/dialog/empty-snapshot/archive gates + plain
   assert.equal(cmdNoAck.ok, false);
   assert.equal(cmdNoAck.code, "crypto_required");
 
-  // 2) schedule_create on enc room -> rejected with crypto_required
-  capV.send({ type: "schedule_create", id: "sch-enc", roomId: "enc-h8", text: "plain", segment: "steer", kind: "once", at: Date.now() + 60000 });
-  const schAck = await capV.type("ack", (f) => f.id === "sch-enc");
+  // 2) schedules.create on enc room -> rejected with crypto_required
+  capV.send({ type: "mutation", op: "schedules.create", idempotencyKey: require("node:crypto").randomUUID(), id: "sch-enc",
+    params: { ifAccountId: "admin", deviceId: "d-h8", accessRevision: null, clearedAt: 0, roomId: "enc-h8", text: "plain", segment: "steer", kind: "once", at: Date.now() + 60000 } });
+  const schAck = await capV.type("result", (f) => f.id === "sch-enc");
   assert.equal(schAck.ok, false);
-  assert.equal(schAck.code, "crypto_required");
+  assert.equal(schAck.error.code, "crypto_required");
 
   // 3) Empty snapshot on enc room goes to crypto.content viewer WITH enc/keyInfo and never to incapable viewer
   capV.send({ type: "subscribe", room: "enc-h8" });
@@ -621,28 +625,38 @@ test("H-8: enc room command/schedule/dialog/empty-snapshot/archive gates + plain
   const daErr = await noCapV.type("error", (f) => f.id === "da-nocap");
   assert.equal(daErr.code, "crypto_required");
 
-  // 6) Sealed session_archive gated on crypto.content (both live broadcast and late-joiner replay)
+  // Only a viewer that selected this exact encrypted file may see the
+  // sealed body. A second capable viewer must also request it explicitly.
   const attachWin = await tokenLocal(relay, ["crypto.content"]);
   t.after(() => attachWin.close());
-  attachWin.send({ type: "device_register", device: { id: "dev-arch-h8", name: "Arch", platform: "linux", projects: [] } });
-  await attachWin.type("room_list");
-  attachWin.send({
-    type: "session_archive", deviceId: "dev-arch-h8",
-    session: { id: "sealed-arch-1", enc: 1, ct: "SEALED-BODY-CT", messages: [] },
-  });
-  const capArch = await capV.type("session_archive", (f) => f.session && f.session.id === "sealed-arch-1");
-  assert.equal(capArch.session.ct, "SEALED-BODY-CT");
-  await sleep(100);
-  assert.equal(noCapV.frames.some((f) => f.type === "session_archive" && f.session && f.session.id === "sealed-arch-1"), false, "incapable viewer must not get sealed archive broadcast");
-
+  const deviceId = "dev-arch-h8", sessionId = "sealed-arch-1";
+  attachWin.send({ type: "device_register", device: { sessionAccess: "all", id: deviceId,
+    name: "Arch", platform: "linux", projects: [], requiresSealedContent: true } });
+  const registration = await attachWin.type("room_list");
+  const accessRevision = registration.devices.find(d => d.id === deviceId).accessRevision;
+  const generation = attachWin.frames.find(m => m.type === "auth_result").manifestBatch.generation;
+  const { page } = require("./helpers/catalog.cjs");
+  attachWin.send(page(generation, 1, [sessionId], { deviceId }));
+  assert.ok((await attachWin.type("session_manifest_applied")).ok);
+  const select = async client => {
+    client.send({ type: "query", id: "archive", op: "sessions.preview", params: { deviceId, sessionId, accessRevision } });
+    return (await client.type("result", f => f.id === "archive")).data;
+  };
+  assert.equal((await select(noCapV)).code, "crypto_required");
+  assert.equal((await select(capV)).state, "loading");
+  const requested = await attachWin.type("session_preview");
+  attachWin.send({ type: "session_archive", deviceId, previewId: requested.previewId, fileRevision: requested.fileRevision,
+    session: { id: sessionId, enc: 1, ct: "SEALED-BODY-CT", messages: [] } });
+  const capArch = await capV.type("update", f => f.id === "archive");
+  assert.equal(capArch.data.session.ct, "SEALED-BODY-CT");
   const { v: lateNoCap } = await tokenViewer(relay, []);
   t.after(() => lateNoCap.close());
   const { v: lateCap } = await tokenViewer(relay, ["crypto.content"]);
   t.after(() => lateCap.close());
-  const lateArch = await lateCap.type("session_archive", (f) => f.session && f.session.id === "sealed-arch-1");
-  assert.equal(lateArch.session.ct, "SEALED-BODY-CT");
-  await sleep(100);
-  assert.equal(lateNoCap.frames.some((f) => f.type === "session_archive" && f.session && f.session.id === "sealed-arch-1"), false, "incapable viewer must not get sealed archive replay");
+  assert.ok(!JSON.stringify(lateCap.frames).includes("SEALED-BODY-CT"));
+  assert.equal((await select(lateCap)).session.ct, "SEALED-BODY-CT");
+  assert.equal((await select(lateNoCap)).code, "crypto_required");
+  for (const peer of [lateNoCap, noCapV]) assert.ok(!JSON.stringify(peer.frames).includes("SEALED-BODY-CT"));
 
   // Part B: cryptoPlaintextRooms = "deny"
   const denyRelay = await boot({ cryptoPlaintextRooms: "deny" });
@@ -654,12 +668,13 @@ test("H-8: enc room command/schedule/dialog/empty-snapshot/archive gates + plain
   const { v: dV } = await tokenViewer(denyRelay, ["room.schedule", "dialog.respond"]);
   t.after(() => dV.close());
 
-  dV.send({ type: "message", id: "dm1", room: "plain-deny", text: "hi" });
+  dV.send({ type: "command", command: "steer", id: "dm1", room: "plain-deny", args: { message: "hi", cid: "dm1" } });
   assert.equal((await dV.type("ack", (f) => f.id === "dm1")).code, "unsupported");
   dV.send({ type: "command", id: "dc1", room: "plain-deny", command: "get_state", args: {} });
   assert.equal((await dV.type("ack", (f) => f.id === "dc1")).code, "unsupported");
-  dV.send({ type: "schedule_create", id: "ds1", roomId: "plain-deny", text: "hi", segment: "steer", kind: "once", at: Date.now() + 60000 });
-  assert.equal((await dV.type("ack", (f) => f.id === "ds1")).code, "unsupported");
+  dV.send({ type: "mutation", op: "schedules.create", idempotencyKey: require("node:crypto").randomUUID(), id: "ds1",
+    params: { ifAccountId: "admin", deviceId: "dd", accessRevision: null, clearedAt: 0, roomId: "plain-deny", text: "hi", segment: "steer", kind: "once", at: Date.now() + 60000 } });
+  assert.equal((await dV.type("result", (f) => f.id === "ds1")).error.code, "unsupported");
   dV.send({ type: "dialog_answer", id: "dda1", room: "plain-deny", dialogId: "d1", action: "allow" });
   assert.equal((await dV.type("error", (f) => f.id === "dda1")).code, "unsupported");
 
@@ -673,12 +688,13 @@ test("H-8: enc room command/schedule/dialog/empty-snapshot/archive gates + plain
   const { v: rV } = await tokenViewer(roRelay, ["room.schedule", "dialog.respond"]);
   t.after(() => rV.close());
 
-  rV.send({ type: "message", id: "rm1", room: "plain-ro", text: "hi" });
+  rV.send({ type: "command", command: "steer", id: "rm1", room: "plain-ro", args: { message: "hi", cid: "rm1" } });
   assert.equal((await rV.type("ack", (f) => f.id === "rm1")).code, "unsupported");
-  rV.send({ type: "command", id: "rc-mut", room: "plain-ro", command: "prompt", args: { message: "x" } });
+  rV.send({ type: "command", id: "rc-mut", room: "plain-ro", command: "prompt", args: { message: "x", cid: "denied" } });
   assert.equal((await rV.type("ack", (f) => f.id === "rc-mut")).code, "unsupported");
-  rV.send({ type: "schedule_create", id: "rs1", roomId: "plain-ro", text: "hi", segment: "steer", kind: "once", at: Date.now() + 60000 });
-  assert.equal((await rV.type("ack", (f) => f.id === "rs1")).code, "unsupported");
+  rV.send({ type: "mutation", op: "schedules.create", idempotencyKey: require("node:crypto").randomUUID(), id: "rs1",
+    params: { ifAccountId: "admin", deviceId: "rd", accessRevision: null, clearedAt: 0, roomId: "plain-ro", text: "hi", segment: "steer", kind: "once", at: Date.now() + 60000 } });
+  assert.equal((await rV.type("result", (f) => f.id === "rs1")).error.code, "unsupported");
   rV.send({ type: "dialog_answer", id: "rda1", room: "plain-ro", dialogId: "d1", action: "allow" });
   assert.equal((await rV.type("error", (f) => f.id === "rda1")).code, "unsupported");
   // Read-only command still forwarded in readonly mode
@@ -689,16 +705,17 @@ test("H-8: enc room command/schedule/dialog/empty-snapshot/archive gates + plain
   assert.equal(readAck.ok, true);
 });
 
-test("H-8 & L-1: store.encInfo detects upgraded cold rooms and _readManifest returns encMeta; _transplantIndex preserves enc meta", async () => {
+test("H-8 & L-1: cold and async readers retain the exact installed wrap; only migration can replace plaintext", async () => {
   const dir = tmpDir("pi-audit-h8-store-");
   const s1 = new RoomStore(dir, { persist: true, prewarm: false, segmentMaxBytes: 1200 });
-  // Start as plaintext, write messages, then upgrade via setEncMeta (appends later meta line)
+  // Historical on-disk format with a later enc metadata line.
   for (let i = 0; i < 4; i++) {
     s1.record("r-up", { type: "message_end", message: { role: "user", content: [{ type: "text", text: `plain-${i}` }], timestamp: i + 1 } });
   }
   s1.flushAll();
-  assert.equal(s1.setEncMeta("r-up", ENC_META), true);
-  s1.flushAll();
+  assert.equal(s1.setEncMeta("r-up", ENC_META), false, "ordinary declarations cannot relabel plaintext");
+  const rev = s1.info("r-up").rev;
+  fs.appendFileSync(s1.rooms.get("r-up").file, JSON.stringify({ k: "meta", rev, seq: 0, ...ENC_META }) + "\n");
 
   // Cold reopen: encInfo() (without loading room via info()) must see the appended enc meta!
   const s2 = new RoomStore(dir, { persist: true, prewarm: false, segmentMaxBytes: 1200 });
@@ -716,21 +733,21 @@ test("H-8 & L-1: store.encInfo detects upgraded cold rooms and _readManifest ret
   assert.deepEqual(manifest.encMeta, ENC_META, "L-1: _readManifest must return encMeta");
   assert.deepEqual(s3.encInfo("r-up"), ENC_META);
 
-  // _transplantIndex preserves live.metaExtra declared while async indexing is in flight
+  // A placeholder never grants permission to install a different key.
   const dir2 = tmpDir("pi-audit-h8-async-");
   const sa1 = new RoomStore(dir2, { persist: true, prewarm: false });
+  assert.equal(sa1.setEncMeta("r-async", ENC_META), true);
   for (let i = 0; i < 10; i++) {
-    sa1.record("r-async", { type: "message_end", message: { role: "user", content: [{ type: "text", text: `p-${i}-` + "z".repeat(100) }], timestamp: i + 1 } });
+    sa1.record("r-async", { type: "message_end", message: makeEnvelope("user", "item-" + i) });
   }
   sa1.flushAll();
 
   const sa2 = new RoomStore(dir2, { persist: true, prewarm: false, syncScanMaxBytes: 1 });
   // Trigger async indexing
   assert.equal(sa2.info("r-async").indexing, true);
-  // Declare enc meta while async indexing is in flight
-  assert.equal(sa2.setEncMeta("r-async", ENC_META), true);
+  assert.equal(sa2.setEncMeta("r-async", { ...ENC_META, rckWrap: "replacement" }), false);
   await sa2.whenIndexed("r-async");
-  assert.deepEqual(sa2.encInfo("r-async"), ENC_META, "_transplantIndex must preserve live enc meta");
+  assert.deepEqual(sa2.encInfo("r-async"), ENC_META, "the installed on-disk wrap wins");
   sa2.flushAll();
   const sa3 = new RoomStore(dir2, { persist: true, prewarm: false });
   assert.deepEqual(sa3.encInfo("r-async"), ENC_META, "flushed enc meta must survive cold reopen");
@@ -851,7 +868,7 @@ test("M-3: normPath / underRoots / cwdAllowed / pathUnderRoot block .. traversal
   }, 1000);
   const res = idx.applyManifest("admin", "d-m3", {
     full: true, updatedAt: 2000, sessions: [],
-  }, 2000, { root: "/srv/sessions", platform: "linux" });
+  }, 2000, { root: "/srv/sessions", platform: "linux", coverage: "flat" });
   assert.equal(res.ok, true);
   assert.equal(idx.getSession("admin", "d-m3", "outside-dotdot").deleted, false, ".. escape path must not be treated as under root");
   assert.equal(idx.getSession("admin", "d-m3", "inside-norm").deleted, true, "normalized in-root path is reconciled under root");
@@ -908,8 +925,9 @@ test("M-4: closing one connection of a multi-connection device does not drop the
   await sleep(120);
 
   const viewKeys = genViewerKeys();
-  admin.send({ type: "viewer_register", id: "reg-m4", adminToken: ADMIN_TOKEN, viewerId: "v-m4", signPub: viewKeys.signPub, boxPub: viewKeys.boxPub });
-  assert.equal((await admin.type("ack", (f) => f.id === "reg-m4")).ok, true);
+  admin.send({ type: "mutation", op: "viewers.register", id: "reg-m4", adminToken: ADMIN_TOKEN, idempotencyKey: crypto.randomUUID(),
+    params: { ifAccountId: "admin", ifBoot: relay.rooms.boot, viewerId: "v-m4", signPub: viewKeys.signPub, boxPub: viewKeys.boxPub } });
+  assert.equal((await admin.type("result", (f) => f.id === "reg-m4")).ok, true);
   const { v: keyV, auth } = await keyAuthViewer(relay, "v-m4", viewKeys);
   t.after(() => keyV.close());
   assert.equal(auth.ackFp, FP_A, "remaining active connection's ackFp must survive sibling disconnect");
@@ -945,21 +963,22 @@ test("M-5: delta snapshot includes finalFrames; schedule done() calls _changed()
   const relay = await boot();
   t.after(() => relay.close());
 
-  const dev = await tokenLocal(relay, ["msg.cid"]);
+  const dev = await tokenLocal(relay, []);
   t.after(() => dev.close());
   dev.send({ type: "room_register", room: { id: "r-m5", deviceId: "d-m5", label: "m5", cwd: "/tmp" } });
   await dev.type("room_registered", (f) => f.room === "r-m5");
   dev.send({ type: "event", room: "r-m5", event: { type: "message_end", message: { role: "user", content: [{ type: "text", text: "first" }], timestamp: 1 } } });
   await sleep(60);
 
-  const { v } = await tokenViewer(relay, ["msg.cid", "room.schedule"]);
+  const { v } = await tokenViewer(relay, ["room.schedule"]);
   t.after(() => v.close());
   v.send({ type: "subscribe", room: "r-m5" });
   const snap1 = await v.type("snapshot", (f) => f.room === "r-m5");
 
   // Create a schedule, fire it (or simulate firedCount=1), then send top-level remote_message_failed
-  v.send({ type: "schedule_create", id: "sc-m5", roomId: "r-m5", text: "hi", segment: "steer", kind: "every", intervalMs: 60000 });
-  const scAck = await v.type("ack", (f) => f.id === "sc-m5");
+  v.send({ type: "mutation", op: "schedules.create", idempotencyKey: require("node:crypto").randomUUID(), id: "sc-m5",
+    params: { ifAccountId: "admin", deviceId: "d-m5", accessRevision: null, clearedAt: 0, roomId: "r-m5", text: "hi", segment: "steer", kind: "every", intervalMs: 60000 } });
+  const scAck = await v.type("result", (f) => f.id === "sc-m5");
   assert.equal(scAck.ok, true);
   const schEntry = relay.schedule.store.findById(scAck.data.id);
   schEntry.firedCount = 1;
@@ -990,15 +1009,15 @@ test("M-5: delta snapshot includes finalFrames; schedule done() calls _changed()
   await vEnc.type("snapshot", (f) => f.room === "r-m5-enc");
 
   const remH = H("enc-remote-fail");
-  devEnc.send({ type: "event", room: "r-m5-enc", event: { type: "remote_message", enc: 1, h: remH, ct: "REM-CT", at: 100 } });
+  devEnc.send({ type: "event", room: "r-m5-enc", event: { type: "remote_message", cid: "enc-remote", enc: 1, h: remH, ct: "REM-CT", at: 100 } });
   await vEnc.wait((f) => f.type === "room_event" && f.event && f.event.type === "remote_message", 3000);
   assert.equal(relay.store.snapshot("r-m5-enc", { limit: 10, maxBytes: 65536 }).items.length, 1);
 
-  devEnc.send({ type: "remote_message_failed", room: "r-m5-enc", enc: 1, h: remH, error: "fail", code: "session_switched" });
+  devEnc.send({ type: "remote_message_failed", room: "r-m5-enc", cid: "enc-remote", enc: 1, h: remH, error: "fail", code: "session_switched" });
   const failEv = await vEnc.wait((f) => f.type === "room_event" && f.event && f.event.type === "remote_message_failed", 3000);
   assert.equal(failEv.event.enc, 1);
   assert.equal(failEv.event.h, remH);
-  assert.equal(relay.store.snapshot("r-m5-enc", { limit: 10, maxBytes: 65536 }).items.length, 0, "pending encrypted remote dropped by h");
+  assert.equal(relay.store.snapshot("r-m5-enc", { limit: 10, maxBytes: 65536 }).items.length, 0, "pending encrypted remote dropped by cid");
 });
 
 /* =========================================================================
@@ -1048,13 +1067,13 @@ test("M-6: roomsViewFor & broadcastRoomList gate multiselect and titleEnc-less s
  * M-7: runCommand handles send(local, outboundFrame) failure without hang/lock
  * ========================================================================= */
 
-test("M-7: runCommand immediately replies offline and releases startInFlight when send(local) fails", async (t) => {
+test("M-7: a full host buffer rejects new work as busy and releases the launch reservation", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
 
   const win = await tokenLocal(relay, ["fs.browse"]);
   t.after(() => win.close());
-  win.send({ type: "device_register", device: { id: "dev-m7", name: "M7", platform: "linux", projects: ["/work/a"] } });
+  win.send({ type: "device_register", device: { sessionAccess: "all", id: "dev-m7", name: "M7", platform: "linux", projects: ["/work/a"] } });
   await win.type("room_list");
 
   const { v } = await tokenViewer(relay);
@@ -1068,11 +1087,19 @@ test("M-7: runCommand immediately replies offline and releases startInFlight whe
   v.send({ type: "command", id: "hs-fail", deviceId: "dev-m7", command: "harness_start", args: { cwd: "/work/a" }, dedupeKey: "dk-m7" });
   const ack = await v.type("ack", (f) => f.id === "hs-fail", 1500);
   assert.equal(ack.ok, false);
-  assert.equal(ack.code, "offline");
+  assert.equal(ack.code, "busy");
+  assert.equal(ack.retryable, true);
   assert.equal(v.frames.some((f) => f.type === "command_accepted" && f.id === "hs-fail"), false, "must not send command_accepted on send failure");
   assert.equal(devRec.startInFlight, false, "startInFlight must be released immediately");
   assert.equal(relay.rooms.commandWaiters.size, 0, "commandWaiters must not leak failed entry");
   assert.equal(relay.rooms.dedupe.size, 0, "dedupe must not cache failed send");
+
+  delete devRec.conn.bufferedAmount;
+  v.send({ type: "command", id: "hs-retry", deviceId: "dev-m7", command: "harness_start", args: { cwd: "/work/a" }, dedupeKey: "dk-m7" });
+  const job = await win.type("command", f => f.command === "harness_start");
+  win.send({ type: "command_result", id: job.id, ok: true, data: { status: "started" } });
+  assert.equal((await v.type("ack", f => f.id === "hs-retry")).ok, true);
+  assert.equal(devRec.startInFlight, false);
 });
 
 /* =========================================================================
@@ -1113,7 +1140,7 @@ test("M-8: encrypted user message with echoH supersedes pending encrypted remote
  * L-2, L-3, L-4: store.drop cache cleanup, index rewrite mode 0600, routeDeviceCommand account isolation
  * ========================================================================= */
 
-test("L-2: store.drop clears _roomDirs, _encProbeCache, and _capProbeCache", () => {
+test("L-2: store.drop clears cold directory, key and cap state", () => {
   const dir = tmpDir("pi-audit-l2-");
   const s = new RoomStore(dir, { persist: true, prewarm: false, maxRoomFileBytes: 1000 });
   s.setEncMeta("r-l2", ENC_META);
@@ -1129,7 +1156,7 @@ test("L-2: store.drop clears _roomDirs, _encProbeCache, and _capProbeCache", () 
   s2.drop("r-l2");
   assert.equal(s2._roomDirs.has("r-l2"), false);
   assert.equal(s2._encProbeCache.has("r-l2"), false);
-  assert.equal(s2._capProbeCache.has("r-l2"), false);
+  assert.equal(s2.capInfo("r-l2"), null);
 });
 
 test("L-3: AccountIndex rewriteFromMap writes mode 0600 and fsyncs tmp before rename", () => {

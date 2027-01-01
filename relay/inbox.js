@@ -6,10 +6,11 @@
 // Write failures (disk full / read-only) are logged and memory keeps serving without taking down the relay.
 "use strict";
 const fs = require("node:fs");
-const { readMetadata, writeMetadata, removedEntries } = require("./metadata");
+const { randomBytes } = require("node:crypto");
+const { readMetadata, hasEntries, writeMetadata, removedEntries } = require("./metadata");
 const path = require("node:path");
 const { safeKey } = require("./index");
-const { log } = require("./util");
+const { fileErrorCode, log } = require("./util");
 
 /** Pending cap per account: overflow evicts done first, then error; waiting is never evicted (section 1.2). */
 const INBOX_PENDING_MAX = 50;
@@ -21,25 +22,59 @@ const INBOX_TITLE_MAX = 120;
 const INBOX_TITLE_ENC_MAX = 1024;
 const INBOX_KEY_MAX = 240;
 
-const KINDS = new Set(["waiting", "error", "done"]);
-const SUBKINDS = new Set(["dialog", "prompt", "ask", "turn", "schedule"]);
-const GONE_REASONS = new Set(["answered", "resolved", "timeout", "dismissed", "stale"]);
+const KINDS = /** @type {const} */ (["waiting", "error", "done"]);
+const SUBKINDS = /** @type {const} */ (["dialog", "prompt", "ask", "turn", "schedule"]);
+const GONE_REASONS = /** @type {const} */ (["answered", "resolved", "timeout", "dismissed", "stale"]);
 
-function capStr(value, maxChars) {
-  if (typeof value !== "string" || !value) return null;
-  const chars = Array.from(value);
-  return chars.length > maxChars ? chars.slice(0, maxChars).join("") : value;
+/**
+ * @typedef {typeof GONE_REASONS[number]} GoneReason
+ * @typedef {{key: string, accountId: string, roomId: string, deviceId: string | null, at: number,
+ *   dialogKind?: string, title?: string, titleEnc?: string, answerable?: boolean}} Alert
+ * @typedef {Alert & {kind: typeof KINDS[number], subkind: typeof SUBKINDS[number], receiptId?: string}} WireEntry
+ * @typedef {WireEntry & {_restored?: boolean}} Entry
+ * @typedef {{entries: Map<string, Entry>, tombs: Map<string, {goneAt: number, goneReason: GoneReason}>,
+ *   changedTurns?: Set<string>}} Bucket
+ * @typedef {{entry: Entry, prev?: Entry, created: boolean, retained: boolean, evicted: Entry[]}} Upsert
+ * @typedef {{entry: WireEntry, at: number} & ({type: "created" | "updated"} |
+ *   {type: "removed", key: string, reason: GoneReason})} Transition
+ * @typedef {{key: string, roomId: string, deviceId: string | null, expectedAt: number, ifReceiptId: string}} Target
+ * @typedef {{upserts: WireEntry[], removed: string[]}} Changes
+ * @typedef {Record<string, unknown> & {receiptId?: string}} StoredRow
+ */
+
+/** @template {string} T @param {readonly T[]} allowed @param {unknown} value @returns {value is T} */
+function oneOf(allowed, value) {
+  return allowed.some(item => value === item);
 }
 
-/** Sanitize fields before persisting or emitting: malformed entries are dropped whole. */
+/** @param {unknown} value @returns {value is Record<string, unknown>} */
+function object(value) {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+/** @param {unknown} value @param {number} maxChars */
+function capStr(value, maxChars) {
+  if (typeof value !== "string" || !value) return null;
+  if (value.length <= maxChars) return value;
+  let characters = 0, offset = 0;
+  for (const codePoint of value) {
+    if (characters++ === maxChars) return value.slice(0, offset);
+    offset += codePoint.length;
+  }
+  return value;
+}
+
+/** Sanitize fields before persisting or emitting: malformed entries are dropped whole.
+ * @param {unknown} raw @returns {Entry | null} */
 function cleanEntry(raw) {
-  if (!raw || typeof raw !== "object") return null;
+  if (!object(raw)) return null;
   const key = capStr(raw.key, INBOX_KEY_MAX);
   const roomId = capStr(raw.roomId, 128);
   if (!key || !roomId) return null;
-  if (!KINDS.has(raw.kind) || !SUBKINDS.has(raw.subkind)) return null;
+  if (!oneOf(KINDS, raw.kind) || !oneOf(SUBKINDS, raw.subkind)) return null;
   const at = Number(raw.at);
   if (!Number.isFinite(at) || at <= 0) return null;
+  /** @type {Entry} */
   const entry = {
     key,
     accountId: capStr(raw.accountId, 128) || "default",
@@ -62,8 +97,10 @@ function cleanEntry(raw) {
   return entry;
 }
 
-/** Wire shape: whitelisted fields (section 1.5); internal flags (_restored) are never exposed. */
+/** Wire shape: whitelisted fields (section 1.5); internal flags (_restored) are never exposed.
+ * @param {Entry} entry @returns {WireEntry} */
 function wireOf(entry) {
+  /** @type {WireEntry} */
   const wire = {
     key: entry.key,
     accountId: entry.accountId,
@@ -73,6 +110,7 @@ function wireOf(entry) {
     subkind: entry.subkind,
     at: entry.at,
   };
+  if (entry.receiptId) wire.receiptId = entry.receiptId;
   if (entry.dialogKind) wire.dialogKind = entry.dialogKind;
   if (entry.title) wire.title = entry.title;
   if (entry.titleEnc) wire.titleEnc = entry.titleEnc;
@@ -82,6 +120,7 @@ function wireOf(entry) {
   return wire;
 }
 
+/** @param {Entry} left @param {Entry} right */
 function sameWire(left, right) {
   return left.roomId === right.roomId && left.deviceId === right.deviceId && left.kind === right.kind &&
     left.subkind === right.subkind && left.dialogKind === right.dialogKind && left.title === right.title &&
@@ -92,50 +131,69 @@ function sameWire(left, right) {
 // A valid JSON envelope may still contain an incomplete ledger. Reject
 // it as a whole so that the first new alert cannot silently overwrite
 // unknown entries. The live overlay is merged on the next successful read.
+/** @param {Record<string, unknown>} data @param {string} accountId
+ * @returns {data is {entries: StoredRow[], tombs?: Record<string, {goneAt: number, goneReason?: unknown}>}} */
 function validLedger(data, accountId) {
   if (!Array.isArray(data.entries)) return false;
+  /** @type {Set<string>} */
   const keys = new Set();
   for (const raw of data.entries) {
+    if (!object(raw)) return false;
     const entry = cleanEntry(raw);
     if (!entry || entry.accountId !== accountId || entry.key !== raw.key || entry.roomId !== raw.roomId ||
         keys.has(entry.key) || (raw.deviceId != null && entry.deviceId !== raw.deviceId)) return false;
+    if (raw.receiptId !== undefined && (typeof raw.receiptId !== "string" || !/^[a-f0-9]{32}$/.test(raw.receiptId))) return false;
     keys.add(entry.key);
   }
   if (data.tombs === undefined) return true;
   if (!data.tombs || typeof data.tombs !== "object" || Array.isArray(data.tombs)) return false;
-  return Object.values(data.tombs).every(tomb => tomb && Number.isFinite(tomb.goneAt));
+  // A key cannot be pending and retired in the same saved revision.
+  // Keep the overlay until the table can be read unambiguously.
+  return Object.entries(data.tombs).every(([key, tomb]) => !keys.has(key) && tomb && Number.isFinite(tomb.goneAt));
 }
 
 class InboxStore {
-  /** Same accountsDir root as AccountIndex/PrefsStore: data/accounts/<safeKey(accountId)>/inbox.json. */
+  /** Same accountsDir root as AccountIndex/PrefsStore: data/accounts/<safeKey(accountId)>/inbox.json.
+   * @param {string | null} accountsDir
+   * @param {{isDeleted?: (entry: StoredRow) => boolean | undefined, now?: () => number}} [opts] */
   constructor(accountsDir, opts = {}) {
     this.dir = accountsDir ? path.resolve(accountsDir) : null;
     this._isDeleted = opts.isDeleted;
     this._now = typeof opts.now === "function" ? opts.now : Date.now;
     /** accountId -> { entries: Map<key, entry>, tombs: Map<key, {goneAt, goneReason}> }, lazy-loaded */
+    /** @type {Map<string, Bucket>} */
     this._accounts = new Map();
     /** Pending deltas for broadcast (drained during rooms.flush): `${accountId}\0${key}` -> wire entry / { accountId, key } */
+    /** @type {Map<string, WireEntry>} */
     this._changeUpserts = new Map();
+    /** @type {Map<string, {accountId:string, key:string}>} */
     this._changeRemoved = new Map();
     this._scanPending = false;
     /** Section 1.6 push hook: notify subscribers receive transition events (created/updated/removed), deduped by entry key. */
+    /** @type {Set<string>} */
     this._pendingReads = new Set();
+    /** @type {Set<string>} */
     this._pendingWrites = new Set();
+    /** @type {Set<(event: Transition) => void>} */
     this._listeners = new Set();
   }
 
+  /** @param {string} accountId */
   saved(accountId) {
     return !this._pendingReads.has(accountId) && !this._pendingWrites.has(accountId);
   }
 
+  /** @param {string} accountId */
   unavailable(accountId) {
     return this._pendingReads.has(accountId);
   }
 
+  /** @param {string} accountId */
   _file(accountId) {
     return this.dir ? path.join(this.dir, safeKey(accountId), "inbox.json") : null;
   }
 
+  /** @param {string} accountId */
   _load(accountId) {
     let bucket = this._accounts.get(accountId);
     if (bucket) return bucket;
@@ -146,7 +204,8 @@ class InboxStore {
   }
 
   /** Merge restored entries into the live overlay. Live changes, explicit
-   * removals and rooms already marked read always take precedence. */
+   * removals and rooms already marked read always take precedence.
+   * @param {string} accountId @param {Bucket} bucket */
   _restore(accountId, bucket) {
     const retry = this._pendingReads.has(accountId);
     const raw = readMetadata(this._file(accountId), data => validLedger(data, accountId), retry);
@@ -175,6 +234,7 @@ class InboxStore {
         // Waiting entries restored after restart start unconfirmed until room replay reconciles them
         // (confirm or sweep to stale); turn entries restore as-is so unread state survives restarts (section 1.4).
         if (entry.kind === "waiting") entry._restored = true;
+        else entry.receiptId = item.receiptId ?? randomBytes(16).toString("hex");
         bucket.entries.set(entry.key, entry);
         if (retry) this._noteUpsert(entry);
       }
@@ -185,7 +245,9 @@ class InboxStore {
         const goneAt = Number(tomb.goneAt);
         if (!Number.isFinite(goneAt) || now - goneAt > INBOX_TOMB_RETENTION_MS) continue;
         if (bucket.entries.has(key) || bucket.tombs.has(key)) continue;
-        bucket.tombs.set(key, { goneAt, goneReason: GONE_REASONS.has(tomb.goneReason) ? tomb.goneReason : "resolved" });
+        const reason = tomb.goneReason;
+        const goneReason = oneOf(GONE_REASONS, reason) ? reason : "resolved";
+        bucket.tombs.set(key, { goneAt, goneReason });
       }
     }
     delete bucket.changedTurns;
@@ -198,6 +260,7 @@ class InboxStore {
     return true;
   }
 
+  /** @param {string} accountId */
   _persist(accountId, now = this._now()) {
     const file = this._file(accountId);
     if (!file) return true;
@@ -221,15 +284,19 @@ class InboxStore {
       this._pendingWrites.delete(accountId);
       return true;
     } catch (writeError) {
-      if (!this._pendingWrites.has(accountId)) log("failed to persist inbox ledger (will retry):", writeError.message);
+      if (!this._pendingWrites.has(accountId)) log("failed to persist inbox ledger (will retry):", fileErrorCode(writeError) ?? "io");
       this._pendingWrites.add(accountId);
       return false;
     }
   }
 
   // Retry the current bucket, never a stale serialized snapshot or its notifications.
+  get storageBacklog() {
+    return { reads: this._pendingReads.size + Number(this._scanPending === true), writes: this._pendingWrites.size };
+  }
+
   get writePending() { return this._pendingWrites.size > 0; }
-  get readPending() { return this._pendingReads.size > 0; }
+  get readPending() { return this._pendingReads.size > 0 || this._scanPending; }
 
   retryWrites() {
     let recovered = false;
@@ -239,34 +306,40 @@ class InboxStore {
       if (this._accounts.size > before) recovered = true;
     }
     for (const accountId of this._pendingReads) {
-      if (this._restore(accountId, this._accounts.get(accountId))) recovered = true;
+      const bucket = this._accounts.get(accountId);
+      if (bucket && this._restore(accountId, bucket)) recovered = true;
     }
     for (const accountId of this._pendingWrites) this._persist(accountId);
     return recovered;
   }
 
+  /** @param {Transition} transition */
   _emit(transition) {
     for (const listener of this._listeners) {
       try { listener(transition); } catch {}
     }
   }
 
-  /** Section 1.6: push (design C) subscription hook -- transitions {type, entry|key, reason?}, deduped by entry.key. */
+  /** Section 1.6: push (design C) subscription hook -- transitions {type, entry|key, reason?}, deduped by entry.key.
+   * @param {(transition: Transition) => void} listener */
   onTransition(listener) {
     if (typeof listener === "function") this._listeners.add(listener);
     return () => this._listeners.delete(listener);
   }
 
+  /** @param {string} accountId @param {string} key */
   _changeKey(accountId, key) {
     return `${accountId}\0${key}`;
   }
 
+  /** @param {Entry} entry */
   _noteUpsert(entry) {
     const ck = this._changeKey(entry.accountId, entry.key);
     this._changeRemoved.delete(ck);
     this._changeUpserts.set(ck, wireOf(entry));
   }
 
+  /** @param {string} accountId @param {string} key */
   _noteRemoved(accountId, key) {
     const ck = this._changeKey(accountId, key);
     this._changeUpserts.delete(ck);
@@ -276,7 +349,9 @@ class InboxStore {
   /** Drain accumulated changes grouped per account: Map<accountId, { upserts, removed }>, or null if empty. */
   drainChangesByAccount() {
     if (!this._changeUpserts.size && !this._changeRemoved.size) return null;
+    /** @type {Map<string, Changes>} */
     const byAccount = new Map();
+    /** @param {string} accountId */
     const bucket = (accountId) => {
       let out = byAccount.get(accountId);
       if (!out) {
@@ -308,14 +383,24 @@ class InboxStore {
    * Create or update a pending entry. Source events (live slots/settlements) always override tombstones:
    * tombstones only prevent restarts from resurrecting dismissed items as unconfirmed waiting entries (section 1.4).
    * Returns { entry, created }, or null when nothing changed (no persist or transition, keeping reconciliation idempotent).
-   */
+   * @param {unknown} raw */
   upsert(raw, now = this._now()) {
-    const entry = cleanEntry(raw);
+    const change = this._stageUpsert(cleanEntry(raw), now);
+    if (!change) return null;
+    this._persist(change.entry.accountId, now);
+    return this._publishUpsert(change, now);
+  }
+
+  /** @param {Entry | null} entry @param {number} now @returns {Upsert | null} */
+  _stageUpsert(entry, now) {
     if (!entry) return null;
     const bucket = this._load(entry.accountId);
     const prev = bucket.entries.get(entry.key);
     if (prev && !prev._restored && sameWire(prev, entry)) return null;
     const created = !prev;
+    // Keys and timestamps can recur. Only the relay may issue the identity
+    // of a displayed reminder, and unchanged reconciliations keep it.
+    if (entry.kind !== "waiting") entry.receiptId = randomBytes(16).toString("hex");
     bucket.entries.set(entry.key, entry);
     const evicted = this._evictOverflow(bucket);
     // A new done row can itself be the first eviction candidate. Publish only
@@ -326,25 +411,29 @@ class InboxStore {
       // Remember capacity eviction just like a manual dismissal.
       if (victim.subkind === "schedule") bucket.tombs.set(victim.key, { goneAt: now, goneReason: "stale" });
     }
-    if (!retained && created && evicted.length === 1) {
-      if (entry.subkind === "schedule") this._persist(entry.accountId, now);
-      return null;
-    }
+    if (!retained && created && evicted.length === 1 && entry.subkind !== "schedule") return null;
     if (retained) bucket.tombs.delete(entry.key);
-    this._persist(entry.accountId, now);
+    return { entry, created, prev, evicted, retained };
+  }
+
+  /** @param {Upsert} change @param {number} now */
+  _publishUpsert({ entry, created, prev, evicted, retained }, now) {
     for (const victim of evicted) {
       const removed = victim === entry ? prev : victim;
       if (!removed) continue;
       this._noteRemoved(removed.accountId, removed.key);
       this._emit({ type: "removed", key: removed.key, reason: "resolved", entry: wireOf(removed), at: now });
     }
-    if (!retained) return null;
+    // A removal listener can mark the room read or replace the pending
+    // notification before we publish it. Honor the newer state.
+    if (!retained || this._accounts.get(entry.accountId)?.entries.get(entry.key) !== entry) return null;
     this._noteUpsert(entry);
     this._emit({ type: created ? "created" : "updated", entry: wireOf(entry), at: now });
     return { entry, created };
   }
 
-  /** Evict oldest done first, then oldest error when over the pending cap; waiting is never evicted (section 1.2). */
+  /** Evict oldest done first, then oldest error when over the pending cap; waiting is never evicted (section 1.2).
+   * @param {Bucket} bucket */
   _evictOverflow(bucket) {
     const evicted = [];
     for (const kind of ["done", "error"]) {
@@ -361,11 +450,12 @@ class InboxStore {
     return evicted;
   }
 
-  /** Remove an entry and write a tombstone. Returns false when absent (idempotent). */
+  /** Remove an entry and write a tombstone. Returns false when absent (idempotent).
+   * @param {string} accountId @param {string} key @param {string} reason */
   remove(accountId, key, reason, now = this._now(), requireSave = false) {
     const bucket = this._load(accountId);
     const prev = bucket.entries.get(key);
-    const goneReason = GONE_REASONS.has(reason) ? reason : "resolved";
+    const goneReason = oneOf(GONE_REASONS, reason) ? reason : "resolved";
     if (!prev) {
       // Entry is already absent: write a tombstone only if none exists yet (guards against stale replay
       // after restart). Never overwrite an existing tombstone -- the first close time and reason win.
@@ -389,38 +479,24 @@ class InboxStore {
     return true;
   }
 
-  /** Guard a manual dismissal against a newer alert with the same key.
-   * In contrast to passive read receipts, acknowledge only a committed change. */
-  dismissChecked(accountId, key, expectedAt, seen = false, now = this._now()) {
-    const unsaved = { code: "server_error", error: "Could not save this change. The reminder is still here. Try again." };
+  /** Both visible reads and explicit dismissals must commit before any
+   * viewer observes a removal. Never look up an item outside its account.
+   * @param {string} accountId @param {Target} target */
+  dismissChecked(accountId, target, seen = false, now = this._now()) {
+    const { key, expectedAt, ifReceiptId, deviceId, roomId } = target;
     const entry = this._load(accountId).entries.get(key);
-    if (this.unavailable(accountId)) return unsaved;
+    if (this.unavailable(accountId)) return { code: "inbox_save_failed" };
     if (!entry) return { absent: true };
-    if (entry.kind === "waiting") return { code: "queue_locked", error: "This item still needs a response." };
-    if (entry.at !== expectedAt) return { code: "queue_conflict", error: "This reminder has changed. Review it before clearing it." };
-    if (seen && entry.subkind !== "turn") return { code: "bad_args", error: "Invalid request" };
-    if (!this.remove(accountId, key, seen ? "resolved" : "dismissed", now, true)) return unsaved;
+    if (entry.kind === "waiting") return { code: "inbox_pending" };
+    if (entry.at !== expectedAt || entry.deviceId !== deviceId || entry.roomId !== roomId ||
+        !entry.receiptId || entry.receiptId !== ifReceiptId) return { code: "inbox_changed" };
+    if (seen && entry.subkind !== "turn") return { code: "bad_args" };
+    if (!this.remove(accountId, key, seen ? "resolved" : "dismissed", now, true)) return { code: "inbox_save_failed" };
     return { entry };
   }
 
-  /**
-   * Manual dismiss (inbox_dismiss): allowed only for done/error; waiting items are genuinely pending and
-   * must not be dismissed (section 1.3). Searches loaded accounts by key (matching room_list visibility
-   * on single-account relays). Returns the removed entry or null.
-   */
-  dismiss(key, now = this._now()) {
-    for (const accountId of this._knownAccounts()) {
-      const bucket = this._load(accountId);
-      const entry = bucket.entries.get(key);
-      if (!entry) continue;
-      if (entry.kind === "waiting") return null;
-      this.remove(accountId, key, "dismissed", now);
-      return entry;
-    }
-    return null;
-  }
-
-  /** Preload an account's persisted ledger during startup so the first room_list carries restored items. */
+  /** Load saved items before the first roster.
+   * @param {string} accountId */
   prime(accountId) {
     if (accountId) this._load(accountId);
   }
@@ -431,15 +507,17 @@ class InboxStore {
     const loaded = new Set([...this._accounts.keys(), ...this._pendingReads].map(safeKey));
     let names;
     try { names = fs.readdirSync(this.dir, { withFileTypes: true }).filter(item => item.isDirectory()).map(item => item.name); }
-    catch (error) { this._scanPending = error.code !== "ENOENT"; return; }
+    catch (error) { this._scanPending = fileErrorCode(error) !== "ENOENT"; return; }
     let pending = false;
     for (const name of names) {
       if (loaded.has(name)) continue;
       const file = path.join(this.dir, name, "inbox.json");
-      const raw = readMetadata(file, data => Array.isArray(data.entries), this._scanPending);
+      const raw = readMetadata(file, hasEntries, this._scanPending);
       if (raw === undefined) { pending = true; continue; }
       if (!raw) continue;
-      const accountId = raw.entries.find(e => e && typeof e.accountId === "string" && e.accountId)?.accountId;
+      const accountId = raw.entries.find(
+        /** @returns {e is {accountId: string}} */
+        e => !!e && typeof e === "object" && "accountId" in e && typeof e.accountId === "string" && !!e.accountId)?.accountId;
       if (typeof accountId === "string" && accountId && name === safeKey(accountId)) this._load(accountId);
     }
     this._scanPending = pending;
@@ -454,9 +532,9 @@ class InboxStore {
   /**
    * Backfill tombstone reason: dialog_close's reason arrives after reconciliation removes the entry, so
    * rooms updates the tombstone with the exact reason (answered/timeout) in observeRoomTurnEvent.
-   */
+   * @param {string} accountId @param {string} key @param {string} reason */
   amendTombReason(accountId, key, reason) {
-    if (!GONE_REASONS.has(reason)) return false;
+    if (!oneOf(GONE_REASONS, reason)) return false;
     const bucket = this._load(accountId);
     const tomb = bucket.tombs.get(key);
     if (!tomb || bucket.entries.has(key) || tomb.goneReason === reason) return false;
@@ -466,51 +544,67 @@ class InboxStore {
     return true;
   }
 
-  /** Recovery sweep: move unconfirmed waiting entries for a room to gone(stale) (section 1.4). Returns count swept. */
+  /** Recovery sweep: move unconfirmed waiting entries for a room to gone(stale) (section 1.4). Returns count swept.
+   * @param {string} roomId */
   sweepRestored(roomId, now = this._now()) {
     let swept = 0;
     for (const accountId of this._knownAccounts()) {
-      for (const entry of this.roomEntries(accountId, roomId)) {
-        if (entry.kind === "waiting" && entry._restored) {
-          this.remove(accountId, entry.key, "stale", now);
-          swept += 1;
-        }
-      }
+      swept += this._changeRoom(accountId, roomId, entry => entry.kind === "waiting" && !!entry._restored, "stale", now).removed;
     }
     return swept;
   }
 
-  /** Current pending entries for a room (internal shape including _restored, used by rooms reconciliation). */
+  /** Current pending entries for a room (internal shape including _restored, used by rooms reconciliation).
+   * @param {string} accountId @param {string} roomId */
   roomEntries(accountId, roomId) {
     const bucket = this._load(accountId);
     return [...bucket.entries.values()].filter((entry) => entry.roomId === roomId);
   }
 
-  /** Set of restored waiting keys not yet reconfirmed by replay (stale sweep surface for rooms). */
+  /** Set of restored waiting keys not yet reconfirmed by replay (stale sweep surface for rooms).
+   * @param {string} accountId @param {string} roomId */
   restoredWaitingKeys(accountId, roomId) {
     return new Set(this.roomEntries(accountId, roomId)
       .filter((entry) => entry.kind === "waiting" && entry._restored)
       .map((entry) => entry.key));
   }
 
-  /**
-   * Replace a room's turn entry: retire any prior turn entry with reason=resolved (silent replacement,
-   * matching UI RoomTurnTracker's one-latest-entry-per-room rule), then upsert the new entry.
-   */
+  // Stage all changes before writing or notifying. An interrupted
+  // replacement must leave the previous reminder or the complete next
+  // state on disk. Never persist a gap between the two.
+  /** @param {string} accountId @param {string} roomId
+   * @param {(entry: Entry) => boolean} matches @param {GoneReason} reason @param {number} now @param {Entry | null} [replacement] */
+  _changeRoom(accountId, roomId, matches, reason, now, replacement = null) {
+    const bucket = this._load(accountId);
+    const retired = [];
+    for (const prior of bucket.entries.values()) {
+      if (prior.roomId !== roomId || !matches(prior)) continue;
+      bucket.entries.delete(prior.key);
+      bucket.tombs.set(prior.key, { goneAt: now, goneReason: reason });
+      retired.push(prior);
+    }
+    const change = replacement && this._stageUpsert(replacement, now);
+    if (retired.length || change) this._persist(accountId, now);
+    for (const prior of retired) {
+      if (bucket.entries.has(prior.key)) continue;
+      this._noteRemoved(accountId, prior.key);
+      this._emit({ type: "removed", key: prior.key, entry: wireOf(prior), reason, at: now });
+    }
+    return { removed: retired.length, updated: change ? this._publishUpsert(change, now) : null };
+  }
+
+  /** Keep only the latest settled turn for a room.
+   * @param {unknown} raw */
   replaceRoomTurn(raw, now = this._now()) {
     const entry = cleanEntry(raw);
     if (!entry || entry.subkind !== "turn") return null;
-    const bucket = this._load(entry.accountId);
-    bucket.changedTurns?.add(entry.roomId);
-    for (const prev of [...bucket.entries.values()]) {
-      if (prev.roomId === entry.roomId && prev.subkind === "turn" && prev.key !== entry.key) {
-        this.remove(entry.accountId, prev.key, "resolved", now);
-      }
-    }
-    return this.upsert(entry, now);
+    this._load(entry.accountId).changedTurns?.add(entry.roomId);
+    return this._changeRoom(entry.accountId, entry.roomId,
+      prior => prior.subkind === "turn" && prior.key !== entry.key, "resolved", now, entry).updated;
   }
 
-  /** Remove even unresolved prompts on explicit deletion, coalescing the disk write. */
+  /** Remove even unresolved prompts on explicit deletion, coalescing the disk write.
+   * @param {string} accountId @param {(entry: Entry) => boolean} matches */
   purgeSessions(accountId, matches, now = this._now()) {
     const bucket = this._load(accountId);
     const gone = [...bucket.entries.values()].filter(matches);
@@ -524,58 +618,128 @@ class InboxStore {
     return gone.length;
   }
 
-  /** Entering a room marks it read: remove all turn entries for that room. Returns count removed. */
+  /** Entering a room marks it read: remove all turn entries for that room. Returns count removed.
+   * @param {string} accountId @param {string} roomId */
   clearRoomTurns(accountId, roomId, now = this._now()) {
     this._load(accountId).changedTurns?.add(roomId);
-    let removed = 0;
-    for (const entry of this.roomEntries(accountId, roomId)) {
-      if (entry.subkind !== "turn") continue;
-      if (this.remove(accountId, entry.key, "resolved", now)) removed += 1;
-    }
-    return removed;
+    return this._changeRoom(accountId, roomId, entry => entry.subkind === "turn", "resolved", now).removed;
   }
 
   /**
    * Section 3 (schedule) reserved entry point: scheduling/queue failures enter the ledger as
    * subkind:"schedule" error entries (key format sched:<scheduleId>).
-   */
+   * @param {Alert} raw */
   upsertScheduleError(raw, now = this._now()) {
-    const entry = cleanEntry({ ...raw, kind: "error", subkind: "schedule" });
-    if (!entry) return null;
-    return this.upsert(entry, now);
+    return this.upsert({ ...raw, kind: "error", subkind: "schedule" }, now);
+  }
+
+  /** Timers expiring together share an account write. Preserve the
+   * original per-entry transitions when capacity or repeated keys could
+   * remove or replace an alert from this same group.
+   * @param {readonly Alert[]} rows */
+  upsertScheduleErrors(rows, now = this._now()) {
+    /** @type {Map<string, Entry[]>} */
+    const groups = new Map();
+    for (const raw of rows) {
+      const entry = cleanEntry({ ...raw, kind: "error", subkind: "schedule" });
+      if (!entry) continue;
+      const group = groups.get(entry.accountId);
+      if (group) group.push(entry);
+      else groups.set(entry.accountId, [entry]);
+    }
+    for (const [accountId, entries] of groups) {
+      if (entries.length === 1 || this._load(accountId).entries.size + entries.length > INBOX_PENDING_MAX ||
+          new Set(entries.map(entry => entry.key)).size !== entries.length) {
+        for (const entry of entries) this.upsert(entry, now);
+        continue;
+      }
+      const changes = entries.map(entry => this._stageUpsert(entry, now)).filter(change => change !== null);
+      if (!changes.length) continue;
+      this._persist(accountId, now);
+      for (const change of changes) this._publishUpsert(change, now);
+    }
+  }
+
+  /** A completed timer with no error can only remove an existing alert.
+   * A failed read must retry before we can rule out a stale notification.
+   * @param {string} accountId */
+  needsScheduleCleanup(accountId) {
+    const bucket = this._load(accountId);
+    if (this.unavailable(accountId)) return true;
+    for (const entry of bucket.entries.values()) if (entry.subkind === "schedule") return true;
+    return false;
   }
 
   /** A crash can leave the timer newer than its notification. Rebuild
    * only the corresponding schedule row, respecting prior dismissals.
-   * Do not replace a restored row with an unrelated target. */
+   * Do not replace a restored row with an unrelated target.
+   * @param {Alert} raw */
   reconcileSchedule(raw, now = this._now()) {
-    const bucket = this._load(raw.accountId);
-    if (this.unavailable(raw.accountId)) return false;
-    const current = bucket.entries.get(raw.key);
-    if (current && (current.subkind !== "schedule" || current.roomId !== raw.roomId ||
-        current.deviceId !== raw.deviceId)) return true;
-    if (!raw.title) {
-      if (current) this.remove(raw.accountId, raw.key, "resolved", now);
-    } else if (!bucket.tombs.has(raw.key)) {
-      this.upsertScheduleError(raw, now);
+    return this.reconcileSchedules([raw], now);
+  }
+
+  /** A restart can rebuild more alerts than fit in the pending list.
+   * Apply dismissals, replacements and evictions in their original order.
+   * Persist the final ledger once, then publish only visible changes.
+   * @param {readonly Alert[]} rows */
+  reconcileSchedules(rows, now = this._now()) {
+    if (!rows.length) return true;
+    const accountId = rows[0].accountId;
+    if (rows.some(row => row.accountId !== accountId)) return false;
+    const bucket = this._load(accountId);
+    if (this.unavailable(accountId)) return false;
+    const before = new Map(bucket.entries);
+    let changed = false;
+    for (const raw of rows) {
+      const current = bucket.entries.get(raw.key);
+      if (current && (current.subkind !== "schedule" || current.roomId !== raw.roomId ||
+          current.deviceId !== raw.deviceId)) continue;
+      if (!raw.title) {
+        if (!current) continue;
+        bucket.tombs.set(raw.key, { goneAt: now, goneReason: "resolved" });
+        bucket.entries.delete(raw.key);
+        changed = true;
+      } else if (!bucket.tombs.has(raw.key)) {
+        const entry = cleanEntry({ ...raw, kind: "error", subkind: "schedule" });
+        if (this._stageUpsert(entry, now)) changed = true;
+      }
+    }
+    if (!changed) return true;
+    this._persist(accountId, now);
+    // Listener callbacks may replace or dismiss another row. Snapshot
+    // first and check each identity again before publishing it.
+    const updated = [...bucket.entries.values()].filter(entry => before.get(entry.key) !== entry);
+    const removed = [...before.values()].filter(entry => !bucket.entries.has(entry.key));
+    for (const entry of removed) {
+      if (bucket.entries.has(entry.key)) continue;
+      this._noteRemoved(accountId, entry.key);
+      this._emit({ type: "removed", key: entry.key, reason: "resolved", entry: wireOf(entry), at: now });
+    }
+    for (const entry of updated) {
+      const prev = before.get(entry.key);
+      this._publishUpsert({ entry, prev, created: !prev, evicted: [], retained: true }, now);
     }
     return true;
   }
 
-  hasScheduleAlert(accountId, roomId) {
+  /** @param {string} accountId @param {string} roomId @param {string | null} [deviceId] */
+  hasScheduleAlert(accountId, roomId, deviceId) {
     for (const entry of this._accounts.get(accountId)?.entries.values() || []) {
-      if (entry.roomId === roomId && entry.subkind === "schedule") return true;
+      if (entry.roomId === roomId && entry.subkind === "schedule" &&
+          (!deviceId || !entry.deviceId || entry.deviceId === deviceId)) return true;
     }
     return false;
   }
 
-  /** Section B (ask) reserved entry point: structured questions enter the ledger with key ask:<askId>. */
+  /** Section B (ask) reserved entry point: structured questions enter the ledger with key ask:<askId>.
+   * @param {Alert} raw */
   upsertAsk(raw, now = this._now()) {
     const entry = cleanEntry({ ...raw, kind: "waiting", subkind: "ask" });
     if (!entry) return null;
     return this.upsert(entry, now);
   }
 
+  /** @param {string} accountId @param {string} askId @param {boolean} answered */
   removeAsk(accountId, askId, answered, now = this._now()) {
     return this.remove(accountId, `ask:${askId}`, answered ? "answered" : "resolved", now);
   }

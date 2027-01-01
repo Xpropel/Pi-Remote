@@ -106,7 +106,7 @@ test("legacy settings page kept as fallback, unused legacy container removed, ac
   }
 })
 
-test("this test is registered in root package.json npm test", () => {
-  const pkg = JSON.parse(read("package.json"))
-  assert.ok(pkg.scripts.test.split(/\s+/).includes("test/pi-settings-v2-integration.test.mjs"))
+test("the npm test manifest includes this file", () => {
+  const suite = JSON.parse(read("test/suite.json"))
+  assert.ok(suite.parallel.includes("test/pi-settings-v2-integration.test.mjs"))
 })

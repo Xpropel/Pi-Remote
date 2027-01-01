@@ -10,6 +10,7 @@
  *    with explicit notice if restore fails (see DRAFT_IMAGES_STORAGE_KEY helpers).
  */
 
+import { clearNewSessionState } from "./newSessionState.ts"
 import { newCid } from "./protocol.ts"
 import type { SessionTarget } from "./sessionTarget.ts"
 import { MAX_PENDING_IMAGES, SEND_IMAGE_TOTAL_MAX_CHARS } from "../chat/composerTools.ts"
@@ -41,6 +42,21 @@ export function sessionDraftKey(id: string, target: SessionTarget | null): strin
   if (!id || !target) return ""
   const key = [id, target.deviceId, target.accountId, target.relayId]
   return JSON.stringify(target.clearedAt ? [...key, target.clearedAt] : key)
+}
+
+/** Recover the editor's bound owner even when its room has already left
+ * the roster. A bare historical ID never establishes a device identity. */
+export function sessionDraftOwner(key: string, sessionId: string, relayId: string, accountId: string): SessionTarget | null {
+  if (!key.startsWith("[") || !sessionId || !accountId || !relayId) return null
+  try {
+    const parts = JSON.parse(key)
+    if (!Array.isArray(parts) || (parts.length !== 4 && parts.length !== 5)) return null
+    const [id, deviceId, account, relay, clearedAt] = parts
+    if (id !== sessionId || account !== accountId || relay !== relayId ||
+        typeof deviceId !== "string" || !deviceId || deviceId !== deviceId.trim()) return null
+    if (parts.length === 5 && (!Number.isSafeInteger(clearedAt) || clearedAt <= 0)) return null
+    return { deviceId, accountId, relayId, ...(clearedAt && { clearedAt }) }
+  } catch { return null }
 }
 
 function legacyRoomId(key: string): string {
@@ -421,7 +437,7 @@ export function purgeSessionDrafts(
   return purgeDrafts(removed) && tabSaved
 }
 
-/** One read and at most one write per storage area for a whole session_removed frame. */
+/** One read and at most one write per storage area for a whole sessions.check update. */
 export function purgeDrafts(ids: ReadonlySet<string>, s: DraftStore = store(), images: DraftStore = imageStore()): boolean {
   const saved = purgeDraftText(ids, s)
   const imageRaw = images.get(DRAFT_IMAGES_STORAGE_KEY)
@@ -480,9 +496,13 @@ const START_DRAFT_KEY = "pi_remote_start_draft_v1"
 let startOwner = ""
 let startSaved = false
 
-function updateNewDraft(value: string) {
-  if (newSessionDraft === value) return
+function updateNewDraft(value: string, ownerChanged = false) {
+  const changed = newSessionDraft !== value
   newSessionDraft = value
+  // Both stores must reflect the new login before either notifies a reader,
+  // even if both accounts happen to have identical (often empty) text.
+  if (ownerChanged) clearNewSessionState()
+  if (!changed) return
   for (const listener of [...newSessionDraftListeners]) listener()
 }
 
@@ -503,7 +523,7 @@ export function bindNewSessionDraft(relay: string, account: string, storage = br
   } else {
     storage.remove(START_DRAFT_KEY)
   }
-  updateNewDraft(text)
+  updateNewDraft(text, true)
 }
 
 export function keepStartingDraft(storage = browserStore("session")): void {

@@ -1,3 +1,5 @@
+import { tpl } from "../../i18n/index.ts"
+
 /**
  * Transcript render window and "new messages" count (PLAN 4.3; design D01, D21). Pure functions tested directly with Node (test/pi-p4-b.test.mjs).
  *
@@ -27,20 +29,30 @@ export function transcriptWindowOf<T>(items: readonly T[], limit: number, page: 
   return { visible: hidden > 0 ? items.slice(hidden) : items, hidden, nextPage: Math.min(hidden, Math.max(0, page)) }
 }
 
+// Keep adjacent pages overlapping so the reader's current turn remains
+// mounted during either direction of navigation. The live tail still uses
+// the normal initial window.
+export const TRANSCRIPT_OVERLAP = 36
+
+export function showNewerText(remaining: number): string {
+  const n = Math.min(remaining, PI_TRANSCRIPT_WINDOW)
+  return n === 1 ? tpl`Show ${n} newer message` : tpl`Show ${n} newer messages`
+}
+
 /** Label for the top row of the stream (D01) */
 export function showEarlierText(nextPage: number): string {
-  return `Show ${nextPage} earlier ${nextPage === 1 ? "message" : "messages"}`
+  return nextPage === 1 ? tpl`Show ${nextPage} earlier message` : tpl`Show ${nextPage} earlier messages`
 }
 
 /**
  * Counts items appended after `markKey` recorded on scroll-up (0 when markKey is null / at bottom). Scans from the tail for speed.
  * If markKey disappeared (O-R1: an optimistic local bubble replaced in place by pi's user message with a new key),
- * falls back to `markAt` (its recorded index) so subsequent items still count; returns 0 if markAt is absent.
+ * uses the absolute index and eviction count to retain the true unread count while paging.
  */
-export function newItemsAfter(items: readonly { key: string }[], markKey: string | null, markAt?: number): number {
+export function newItemsAfter(items: readonly { key: string }[], markKey: string | null, markAt?: number, evicted = 0): number {
   if (markKey == null) return 0
   for (let i = items.length - 1; i >= 0; i--) if (items[i].key === markKey) return items.length - 1 - i
-  return typeof markAt === "number" && markAt >= 0 ? Math.max(0, items.length - 1 - markAt) : 0
+  return typeof markAt === "number" && markAt >= 0 ? Math.max(0, evicted + items.length - 1 - markAt) : 0
 }
 
 /**

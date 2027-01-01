@@ -157,13 +157,14 @@ export default function ToolChips({
     return () => clearTimeout(t);
   }, [step, total]);
 
-  const toggleRow = (label: string) =>
-    setOpenRows((current) => {
-      const next = new Set(current);
-      next.has(label) ? next.delete(label) : next.add(label);
-      onToggleRow?.(label, next.has(label));
-      return next;
-    });
+  const toggleRow = (label: string) => {
+    const next = new Set(openRows);
+    const opening = !next.has(label);
+    if (opening) next.add(label);
+    else next.delete(label);
+    setOpenRows(next);
+    onToggleRow?.(label, opening);
+  };
 
   return (
     <div className={`min-h-[220px] w-full max-w-80 pb-1${className ? ` ${className}` : ""}`}>
@@ -171,12 +172,10 @@ export default function ToolChips({
       <button
         type="button"
         aria-expanded={open}
-        onClick={() =>
-          setOpen((current) => {
-            onOpenChange?.(!current);
-            return !current;
-          })
-        }
+        onClick={() => {
+          setOpen(!open);
+          onOpenChange?.(!open);
+        }}
         className="-mx-1.5 flex w-fit items-center gap-1.5 rounded-control px-1.5 py-1 text-[12.5px] text-ink-2 transition-colors duration-100 hover:bg-hover-2"
       >
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" className="transition-transform duration-200" style={{ transform: open ? "rotate(0deg)" : "rotate(-90deg)" }}>

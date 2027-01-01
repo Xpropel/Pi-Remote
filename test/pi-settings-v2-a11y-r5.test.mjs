@@ -206,10 +206,9 @@ test("A11Y-01 focuses first nav item / mobile back button; Esc returns to sessio
   assert.match(mobilePage, /onEscape:\s*back/, "mobile Esc does not use layered back")
   assert.match(mobilePage, /escapeBlocked:\s*\(\)\s*=>\s*piDialogOf\(p\)\s*!=\s*null/, "mobile Esc does not yield to sheet")
 
-  assert.match(focusHook, /focusableWithin\(root\)/, "missing focusable list")
-  assert.match(focusHook, /event\.shiftKey/, "missing Shift+Tab reverse wrap")
-  assert.match(focusHook, /focusables\[focusables\.length - 1\]\.focus/, "Shift+Tab does not wrap to last item")
-  assert.match(focusHook, /focusables\[0\]\.focus/, "Tab does not wrap to first item")
+  assert.match(focusHook, /trapSettingsTab\(root, event\)/, "settings must keep Tab navigation inside the dialog")
+  assert.match(focusHook, /focusBoundary\(root, !event\.shiftKey\)/, "check the outgoing edge before wrapping")
+  assert.match(focusHook, /focusBoundary\(root, event\.shiftKey\)/, "wrap to the opposite edge in either direction")
   assert.match(focusHook, /window\.addEventListener\("keydown", onKeyDownCapture, true\)/, "missing capture-phase Esc handling")
   assert.match(focusHook, /if \(claimed \|\| event\.defaultPrevented\) return/, "Esc ignores overlay preventDefault")
   assert.match(focusHook, /event\.stopPropagation\(\)/, "Esc does not stop propagation when settings is topmost")

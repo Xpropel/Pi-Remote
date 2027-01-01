@@ -12,6 +12,10 @@ import { commandErrorText } from "./cShared"
 export function useMessageRetry(relay: Relay) {
   const inFlight = useRef(new Set<string>())
   return useCallback((item: PiUserItem) => {
+    if (item.truncated) {
+      relay.notify(t("Only part of this message is shown. Open the original in Pi on your computer."), "warn")
+      return
+    }
     if (!relay.retryReady) {
       relay.notify(t("Message not sent. Review the draft and settings before sending."), "warn")
       return
@@ -23,7 +27,7 @@ export function useMessageRetry(relay: Relay) {
       return
     }
     if (!item.expectedSelection && !item.images.length) {
-      void relay.sendText(item.text, item.key)
+      void relay.sendText(item.text, item.key, item.intent ? { intent: item.intent } : undefined)
       return
     }
     const roomId = relay.roomId
@@ -40,11 +44,11 @@ export function useMessageRetry(relay: Relay) {
     void (async () => {
       try {
         const expected = relay.lazySession ? item.expectedSelection ?? {} : await prepareInitialPrompt({
-          ...item.expectedSelection, roomId, run: relay.runCommand, active: ticket.active,
+          ...item.expectedSelection, roomId, run: relay.runCommand, active: ticket.active, canSetTools: relay.adminAccess !== "required",
         })
         if (expected && ticket.active()) {
           if (item.cid) relay.retractNoticeScope(`first-send:${item.cid}`)
-          await relay.sendText(item.text, item.key, { roomId, deviceId, expected, unchanged: ticket.active, retryImages: plan.images })
+          await relay.sendText(item.text, item.key, { roomId, deviceId, expected, intent: item.intent === "follow" ? "follow" : undefined, unchanged: ticket.active, retryImages: plan.images })
         }
       } catch (error) {
         if (ticket.active()) relay.notify(commandErrorText(error, t("Send failed")), "bad")

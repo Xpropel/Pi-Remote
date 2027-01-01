@@ -1,32 +1,36 @@
 import { settingsEditorKey } from "../settings/pages/settingsWrite.ts"
 import { lazy, Suspense } from "react"
-import { PiSpinner } from "@/components/pi/shared"
+import { LoadFailure } from "@/components/pi/shared/LoadFailure"
+import { PiButton, PiSpinner } from "@/components/pi/shared"
 import { settingsThemeOf, type SettingsTheme } from "@/pi/settings/types"
 import type { PiContainerProps } from "./types"
 import { HostDiagContainer } from "./HostDiagContainer"
 import { PairingContainer } from "./PairingContainer"
 import { t } from "../../i18n/index.ts"
+import { loadDesktopSettings, loadMobileSettings } from "../settings/load"
 
-const loadDesktopSettings = () => import("@/pi/settings/SettingsPage")
-const loadMobileSettings = () => import("@/pi/settings/mobile/MobileSettingsPage")
-
-const SettingsPage = lazy(() => loadDesktopSettings().then((m) => ({ default: m.SettingsPage })))
-const MobileSettingsPage = lazy(() => loadMobileSettings().then((m) => ({ default: m.MobileSettingsPage })))
-
-/** Preload the lazy settings chunk ahead of navigation (e.g. from Device Hub) to eliminate cold-start blank frames. */
-export function preloadSettingsPage(variant: "desktop" | "phone") {
-  // A suspended tab may lose the speculative fetch. Actual navigation
-  // still uses Suspense and the normal error boundary.
-  void (variant === "phone" ? loadMobileSettings() : loadDesktopSettings()).catch(() => {})
-}
-
-function SettingsLoadingFallback() {
+// A failed chunk fetch must not take the current session or the local
+// identity recovery screen down with it. Render failures still propagate.
+function SettingsFallback({ p, failed }: { p: PiContainerProps; failed?: boolean }) {
+  const leave = p.act.closeSettings ?? p.act.openSession
   return (
-    <div className="fixed inset-0 z-(--cw-pi-z-sheet) flex items-center justify-center bg-(--cw-bg)">
-      <PiSpinner size={20} label={t("Loading…")} className="text-(--cw-text-3)" />
-    </div>
+    <section
+      aria-label={t("Settings")}
+      className="fixed inset-0 z-(--cw-pi-z-sheet) grid place-items-center overflow-auto bg-(--cw-bg)"
+    >
+      {failed ? <LoadFailure onLeave={leave} /> : (
+        <div className="flex flex-col items-center gap-4">
+          <PiSpinner live size={20} label={t("Loading…")} className="text-(--cw-text-3)" />
+          <PiButton kind="outline" variant={p.variant} onClick={leave}>{t("Back")}</PiButton>
+        </div>
+      )}
+    </section>
   )
 }
+
+const unavailable = () => ({ default: ({ p }: { p: PiContainerProps }) => <SettingsFallback p={p} failed /> })
+const SettingsPage = lazy(() => loadDesktopSettings().then(m => ({ default: m.SettingsPage }), unavailable))
+const MobileSettingsPage = lazy(() => loadMobileSettings().then(m => ({ default: m.MobileSettingsPage }), unavailable))
 
 /**
  * Unified settings v2 route for Cursor host (shared by desktop / phone).
@@ -38,21 +42,24 @@ function SettingsLoadingFallback() {
  *
  * Settings internals are unchanged; this file handles host wiring only.
  */
-export function SettingsRoute({ p, theme }: { p: PiContainerProps; theme?: SettingsTheme }) {
+export function SettingsRoute({ p, theme, identityOnly = false }: { p: PiContainerProps; theme?: SettingsTheme; identityOnly?: boolean }) {
+  // A denied viewer may manage the local key. No cached workspace pages,
+  // remote actions or pair/diagnostic overlays are reachable in that mode.
+  const recovery = identityOnly ? { identityOnly, page: "devices" as const } : {}
   if (p.variant === "phone") {
     return (
       <>
-        <Suspense fallback={<SettingsLoadingFallback />}>
-          <MobileSettingsPage key={settingsEditorKey(p.relay)} p={p} />
+        <Suspense fallback={<SettingsFallback p={p} />}>
+          <MobileSettingsPage key={settingsEditorKey(p.relay)} p={p} {...recovery} />
         </Suspense>
-        <PairingContainer {...p} />
-        <HostDiagContainer {...p} />
+        {!identityOnly && <PairingContainer {...p} />}
+        {!identityOnly && <HostDiagContainer {...p} />}
       </>
     )
   }
   return (
-    <Suspense fallback={<SettingsLoadingFallback />}>
-      <SettingsPage key={settingsEditorKey(p.relay)} p={p} theme={theme ?? themeFromDocument()} />
+    <Suspense fallback={<SettingsFallback p={p} />}>
+      <SettingsPage key={settingsEditorKey(p.relay)} p={p} theme={theme ?? themeFromDocument()} {...recovery} />
     </Suspense>
   )
 }

@@ -42,9 +42,9 @@ function savedLanguage(stored: unknown): Language | null {
     : null
 }
 
-/** Use a supported saved language; otherwise detect from system language preferences or fall back to English. */
+/** A new installation and an explicit reset both start in English. */
 export function resolveLanguage(stored: unknown): Language {
-  return savedLanguage(stored) ?? detectSystemLanguage()
+  return savedLanguage(stored) ?? DEFAULT_LANGUAGE
 }
 
 function storedLanguage(): Language | null | undefined {
@@ -58,7 +58,10 @@ function storedLanguage(): Language | null | undefined {
   } catch { return undefined }
 }
 
-export function readLanguage(): Language { return storedLanguage() ?? detectSystemLanguage() }
+export function readLanguage(): Language { return resolveLanguage(storedLanguage()) }
+
+/** A recognition fallback can follow the device independently of first paint. */
+export function readSpeechLanguage(): Language { return storedLanguage() ?? detectSystemLanguage() }
 
 // Module-level option lists are localized once. Keep all surfaces in the same
 // language until a saved language change reloads the app (drafts stay persisted).
@@ -71,7 +74,7 @@ export function installLanguageSync(): () => void {
   const update = () => {
     const saved = storedLanguage()
     if (saved === undefined) return
-    if ((saved ?? detectSystemLanguage()) !== activeLanguage) window.location.reload()
+    if (resolveLanguage(saved) !== activeLanguage) window.location.reload()
   }
   const storage = (event: StorageEvent) => {
     if (event.key === LANGUAGE_STORAGE_KEY || event.key === null) update()

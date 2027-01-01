@@ -1,13 +1,6 @@
 import { useId, type CSSProperties } from "react"
 import { cn } from "@/lib/utils"
-import {
-  compactThinkingLabel,
-  resolveProviderBrand,
-  SUPPORTED_PROVIDER_BRANDS,
-  type ProviderBrand,
-} from "./providerBrand"
-
-export { compactThinkingLabel, resolveProviderBrand, SUPPORTED_PROVIDER_BRANDS, type ProviderBrand }
+import { resolveProviderBrand } from "./providerBrand"
 
 export interface ProviderIconProps {
   provider?: string | null

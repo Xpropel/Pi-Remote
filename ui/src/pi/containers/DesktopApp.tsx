@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react"
 import type { PiTheme } from "@/components/pi/shared/viewport"
 import { PiDesktopShell, usePiFrame, usePiLayer, usePiLayerState } from "@/components/pi/shared"
 import { composerBlockOf } from "@/pi/model/composerButton"
@@ -10,6 +10,7 @@ import {
   setSidebarDrawerActive,
   setSidebarDrawerOpen,
   toggleSidebarOrDrawer,
+  useDualPaneDrawer,
   useSidebarDrawer,
   type SidebarDrawerControl,
 } from "@/pi/hooks/useSidebarDrawer"
@@ -17,14 +18,14 @@ import { useWidthValue } from "@/shell/breakpoints"
 import { useFormFactor } from "@/pi/tablet/useFormFactor"
 import { isIosNative } from "@/relay/relayEndpoint"
 import { bootInputOf, bootViewOf } from "@/pi/model/boot"
-import { sidebarSessionsOf } from "@/pi/model/sidebarSource"
 import { BootContainer } from "./BootContainer"
 import { CommandPaletteContainer } from "./CommandPaletteContainer"
 import { ComposerContainer } from "./ComposerContainer"
 import { useDeviceOfflineExtras } from "./DeviceOfflineContainer"
 import { DialogsContainer } from "./DialogsContainer"
 import { LinkStatusContainer } from "./LinkStatusContainer"
-import { NewSessionContainer, resetNewSessionSelection } from "./NewSessionContainer"
+import { NewSessionContainer } from "./NewSessionContainer"
+import { resetNewSessionSelection } from "@/relay/newSessionState"
 import { InboxContainer } from "./InboxContainer"
 import { NoticeContainer } from "./NoticeContainer"
 import { PairingContainer } from "./PairingContainer"
@@ -33,7 +34,7 @@ import { SessionInfoContainer } from "./SessionInfoContainer"
 import { SessionMenuContainer } from "./SessionMenuContainer"
 import { SettingsRoute } from "./SettingsRoute"
 import { SidebarContainer } from "./SidebarContainer"
-import { TranscriptContainer } from "./TranscriptContainer"
+import { ConversationView } from "./ConversationView"
 import type { PiAppProps, PiContainerProps } from "./types"
 
 /**
@@ -84,17 +85,17 @@ export function DesktopApp(props: PiAppProps & { theme?: PiTheme }) {
     iosPad && snapshot.width >= 1024 && snapshot.width < 1320 && snapshot.width >= snapshot.height
   const sidebarAsDrawer = tablet || iosCompactLandscape
   const dualPane = formFactor === "dual-pane"
-  const [dualDrawerOpen, setDualDrawerOpen] = useState(false)
+  const sessionCount = relay.sessionDirectory.sessions.length
+  const boot = bootViewOf(bootInputOf(relay, sessionCount)).kind
+  const session = ui.view === "session"
+  const ready = boot === "ready"
+  const dualPaneMode = dualPane && session && ready
+  const dualDrawer = useDualPaneDrawer(dualPaneMode, relay.roomId, relay.settingsSession?.id)
   useLayoutEffect(() => {
     setSidebarDrawerActive(sidebarAsDrawer)
     return () => setSidebarDrawerActive(false)
   }, [sidebarAsDrawer])
   const drawerOpen = useSidebarDrawer().open && sidebarAsDrawer
-  const closeDualDrawer = useCallback(() => setDualDrawerOpen(false), [])
-  const toggleDualDrawer = useCallback(() => setDualDrawerOpen((open) => !open), [])
-  useEffect(() => {
-    if (!dualPane) setDualDrawerOpen(false)
-  }, [dualPane, relay.roomId, ui.view])
   const closeDrawer = useCallback(() => {
     const focused = document.activeElement
     const focusInside = focused instanceof HTMLElement && focused.closest("[data-pi-sidebar-float]") != null
@@ -103,7 +104,7 @@ export function DesktopApp(props: PiAppProps & { theme?: PiTheme }) {
     if (focusInside) requestAnimationFrame(() => document.querySelector<HTMLElement>("[data-pi-sidebar-float] [data-sb-collapse]")?.focus())
   }, [])
   usePiLayer(drawerOpen, "overlay", closeDrawer)
-  usePiLayer(dualPane && dualDrawerOpen, "overlay", closeDualDrawer)
+  usePiLayer(dualDrawer.open, "overlay", dualDrawer.close)
   // Dismiss overlay after switching session / view (command palette, shortcut, sidebar click) to reveal body
   useEffect(() => {
     setSidebarDrawerOpen(false)
@@ -127,20 +128,8 @@ export function DesktopApp(props: PiAppProps & { theme?: PiTheme }) {
     () => (sidebarAsDrawer ? { open: drawerOpen, toggle: act.toggleSidebar, close: closeDrawer } : undefined),
     [sidebarAsDrawer, drawerOpen, act, closeDrawer],
   )
-  const dualDrawer = useMemo<SidebarDrawerControl | undefined>(
-    () => (dualPane ? { open: dualDrawerOpen, toggle: toggleDualDrawer, close: closeDualDrawer } : undefined),
-    [dualPane, dualDrawerOpen, toggleDualDrawer, closeDualDrawer],
-  )
   const p: PiContainerProps = { relay, ui, act, variant: "desktop", keyboardOpen: false }
   const extras = useDeviceOfflineExtras(p) ?? undefined
-  const sessionCount = useMemo(
-    () => sidebarSessionsOf(relay.devices, relay.rooms, relay.sessionsByDevice).length,
-    [relay.devices, relay.rooms, relay.sessionsByDevice],
-  )
-  const boot = bootViewOf(bootInputOf(relay, sessionCount)).kind
-  const session = ui.view === "session"
-  const ready = boot === "ready"
-  const dualPaneMode = dualPane && session && ready
   // Landscape iPad opens the right inspector pane (Changes / Terminal / Shell / Files) by default
   // unless the user explicitly closed it, giving a Web-IDE side-by-side workspace out of the box.
   const iosLandscapePane =
@@ -206,7 +195,7 @@ export function DesktopApp(props: PiAppProps & { theme?: PiTheme }) {
     ) : boot === "connecting" || (session && !ready) ? (
       <BootContainer {...p} />
     ) : session ? (
-      <TranscriptContainer {...p} extras={extras} />
+      <ConversationView key={p.relay.historyEpoch} {...p} extras={extras} />
     ) : ui.view === "new" ? (
       <NewSessionContainer {...p} />
     ) : (
@@ -221,13 +210,13 @@ export function DesktopApp(props: PiAppProps & { theme?: PiTheme }) {
       onPaneDismiss={closePane}
       dualPane={dualPaneMode}
       dualSidebar={dualPaneMode ? <SidebarContainer {...p} theme={theme} drawer={dualDrawer} /> : undefined}
-      dualSidebarOverlay={dualDrawerOpen}
-      onDualSidebarOverlayClose={closeDualDrawer}
+      dualSidebarOverlay={dualDrawer.open}
+      onDualSidebarOverlayClose={dualDrawer.close}
       sidebar={<SidebarContainer {...p} theme={theme} drawer={drawer} />}
       topBar={session || boot === "connecting" ? <SessionInfoContainer {...p} /> : undefined}
       statusLine={<LinkStatusContainer {...p} />}
       notice={relay.notices.length > 0 ? <NoticeContainer {...p} /> : undefined}
-      dock={session && ready ? <ComposerContainer {...p} extras={extras} /> : undefined}
+      dock={session && ready ? <ComposerContainer key={p.relay.historyEpoch} {...p} extras={extras} /> : undefined}
       pane={session && ready && (ui.pane || dualPaneMode) ? <PaneContainer {...p} /> : undefined}
       paneRail={frame.mode === "product" && session && ready && !ui.pane && !dualPaneMode ? <PaneRailContainer {...p} /> : undefined}
       overlay={

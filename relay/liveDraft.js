@@ -21,23 +21,30 @@ function textBytes(text) {
   return Buffer.byteLength(JSON.stringify(text)) - 2;
 }
 
-/** Longest UTF-8 prefix fitting the serialized string field, with no
- * partial code point. The bounded buffer avoids retaining huge inputs. */
+// JSON uses short escapes for \b, \t, \n, \f, \r, quotes and backslashes.
+// Other control characters and unpaired surrogates use six-byte escapes.
+function jsonPointBytes(code) {
+  if (code < 32) return code === 8 || code === 9 || code === 10 || code === 12 || code === 13 ? 2 : 6;
+  if (code === 34 || code === 92) return 2;
+  if (code < 0x80) return 1;
+  if (code < 0x800) return 2;
+  if (code >= 0xd800 && code <= 0xdfff) return 6;
+  return code <= 0xffff ? 3 : 4;
+}
+
+/** Charge each whole code point once. Stop at the first one that
+ * cannot fit, then copy just the prefix to release the large input. */
 function prefix(text, size) {
-  if (size <= 0) return "";
-  let lo = 0;
-  let hi = Math.min(text.length, size);
-  while (lo < hi) {
-    let mid = Math.ceil((lo + hi) / 2);
-    // JSON escapes a lone surrogate. Count a pair together so the
-    // prefix cost is monotonic even when exactly one emoji fits.
-    const split = /[\uD800-\uDBFF]/.test(text[mid - 1]) && /[\uDC00-\uDFFF]/.test(text[mid]);
-    if (split) mid++;
-    if (textBytes(text.slice(0, mid)) <= size) lo = mid;
-    else hi = mid - (split ? 2 : 1);
+  let end = 0;
+  while (end < text.length && size > 0) {
+    const code = text.codePointAt(end);
+    const bytes = jsonPointBytes(code);
+    if (bytes > size) break;
+    size -= bytes;
+    end += code > 0xffff ? 2 : 1;
   }
-  if (lo && /[\uD800-\uDBFF]/.test(text[lo - 1])) lo--;
-  return Buffer.from(text.slice(0, lo), "utf8").toString("utf8");
+  if (end && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+  return end ? Buffer.from(text.slice(0, end), "utf8").toString("utf8") : "";
 }
 
 function append(draft, block, field, delta, remaining) {

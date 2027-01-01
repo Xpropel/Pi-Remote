@@ -2,23 +2,20 @@
  * Connection control, query settlement, room-switch verification, and viewer
  * identity action callbacks extracted from `useRelay.ts`.
  */
-import { useCallback, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from "react"
-import { watchRelaySocket } from "./heartbeat.ts"
-import { payloadLimitMessage, type CommandChannel } from "./commands.ts"
+import { useCallback, useState, type Dispatch, type MutableRefObject } from "react"
+import { ConnectionCycle } from "./connectionCycle.ts"
+import type { ConnectionEvent } from "./connectionState.ts"
+import type { RelayActions, SendRelayAction } from "./relayActions.ts"
+import type { CommandChannel } from "./commands.ts"
 import {
-  COPY,
-  GET_SESSIONS_TIMEOUT_MS,
-  RelayError,
   devicePlatformOf,
   roomDeviceId,
   samePath,
   type Device,
   type RoomInfo,
 } from "./devices.ts"
-import { parsePairLookup, type PairLookupInfo } from "./pairLink.ts"
-import { pairLookupFrame } from "./protocol.ts"
-import type { Notice, RelayQueryWaiter } from "./relayTypes.ts"
-import { viewerIdentity as viewerIdentityFacade, type ViewerIdentityCore } from "./viewerIdentity.ts"
+import type { Notice } from "./relayTypes.ts"
+import { viewerIdentity as viewerIdentityFacade, type ViewerEnrollment, type ViewerIdentityCore } from "./viewerIdentity.ts"
 import { t } from "../i18n/index.ts"
 
 export interface UseRelayConnectionOpsArgs {
@@ -27,25 +24,19 @@ export interface UseRelayConnectionOpsArgs {
   tokenRef: MutableRefObject<string>
   stopRef: MutableRefObject<boolean>
   genRef: MutableRefObject<number>
-  setTrying: Dispatch<SetStateAction<boolean>>
-  setStatus: Dispatch<SetStateAction<string>>
-  setRetryAt: Dispatch<SetStateAction<number | null>>
-  setRetryCount: Dispatch<SetStateAction<number>>
-  backoffRef: MutableRefObject<number>
+  updateLink: Dispatch<ConnectionEvent>
   roomRef: MutableRefObject<string>
   roomsRef: MutableRefObject<RoomInfo[]>
   devicesRef: MutableRefObject<Device[]>
   expectedSessionFileRef: MutableRefObject<string | null>
   switchTicketRef: MutableRefObject<number>
-  queriesRef: MutableRefObject<Map<string, RelayQueryWaiter>>
+  actionsRef: MutableRefObject<RelayActions>
   identityCoreRef: MutableRefObject<ViewerIdentityCore | null>
   keyAuthBlockedFpRef: MutableRefObject<string | null>
-  pairLookupStashRef: MutableRefObject<{ code: string; info: PairLookupInfo } | null>
   channel: CommandChannel
   connectRef: MutableRefObject<() => void>
   ensureIdentityReady: () => Promise<ViewerIdentityCore | null>
   syncIdentityState: () => void
-  setAuthed: Dispatch<SetStateAction<boolean>>
   setNotice: (next: Notice | ((prev: Notice) => Notice)) => void
 }
 
@@ -55,95 +46,48 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
     authedRef,
     tokenRef,
     stopRef,
-    genRef, setTrying, setStatus, setRetryAt, setRetryCount,
-    backoffRef,
+    genRef, updateLink,
     roomsRef,
     devicesRef,
     roomRef,
     expectedSessionFileRef,
     switchTicketRef,
-    queriesRef,
+    actionsRef,
     identityCoreRef,
     keyAuthBlockedFpRef,
-    pairLookupStashRef,
     channel,
     connectRef,
     ensureIdentityReady,
     syncIdentityState,
-    setAuthed,
     setNotice,
   } = args
 
-  const querySeq = useRef(0)
-
-  const settleQuery = useCallback(
-    (id: string, msg: Record<string, unknown> | null, error: Error | null) => {
-      const pending = queriesRef.current.get(id)
-      if (!pending) return
-      queriesRef.current.delete(id)
-      window.clearTimeout(pending.timer)
-      if (error) pending.reject(error)
-      else pending.resolve(msg || {})
-    },
-    [queriesRef],
+  const settleAction = useCallback(
+    (id: string, msg: Record<string, unknown> | null, error: Error | null) => actionsRef.current.settle(id, msg, error),
+    [actionsRef],
+  )
+  const rejectActions = useCallback(
+    () => actionsRef.current.reject(),
+    [actionsRef],
+  )
+  const sendAction: SendRelayAction = useCallback(
+    (frame, signal) => actionsRef.current.send(authedRef.current ? wsRef.current : null, channel, frame, signal),
+    [authedRef, channel, actionsRef, wsRef],
   )
 
-  const rejectQueries = useCallback(
-    (error: Error, onlyId = "") => {
-      if (onlyId) {
-        settleQuery(onlyId, null, error)
-        return
-      }
-      for (const id of [...queriesRef.current.keys()]) settleQuery(id, null, error)
-    },
-    [queriesRef, settleQuery],
-  )
-
-  const sendQuery = useCallback(
-    (frame: Record<string, unknown>) => {
-      const ws = wsRef.current
-      if (!ws || ws.readyState !== WebSocket.OPEN) return Promise.reject(new RelayError("offline", t("Connection unavailable")))
-      const id = "q" + (++querySeq.current) + "_" + Math.random().toString(36).slice(2, 8)
-      const data = JSON.stringify({ ...frame, id })
-      if (!channel.acceptsFrame(data)) return Promise.reject(new RelayError("payload_too_large", payloadLimitMessage()))
-      return new Promise<Record<string, unknown>>((resolve, reject) => {
-        const timer = window.setTimeout(() => {
-          queriesRef.current.delete(id)
-          reject(new RelayError("timeout", COPY.requestTimeout))
-        }, GET_SESSIONS_TIMEOUT_MS)
-        queriesRef.current.set(id, { resolve, reject, timer })
-        try {
-          ws.send(data)
-        } catch {
-          window.clearTimeout(timer)
-          queriesRef.current.delete(id)
-          reject(new RelayError("offline", t("Send failed")))
-        }
-      })
-    },
-    [channel, queriesRef, wsRef],
-  )
-
-  const socketWatchRef = useRef<ReturnType<typeof watchRelaySocket> | null>(null)
-  const reconnectRef = useRef<number | null>(null)
-  const clearConnectionHandlers = useCallback(() => {
-    if (reconnectRef.current !== null) window.clearTimeout(reconnectRef.current)
-    reconnectRef.current = null
-    socketWatchRef.current?.dispose()
-    socketWatchRef.current = null
-  }, [])
+  const [connection] = useState(() => new ConnectionCycle())
   const suspendConnection = useCallback(() => {
-    socketWatchRef.current?.suspend()
-    clearConnectionHandlers()
-    setRetryAt(null)
-  }, [clearConnectionHandlers, setRetryAt])
+    connection.suspend()
+    updateLink("offline")
+  }, [connection, updateLink])
 
   /** A network outage waits for recovery. A server disconnect or a
    * handshake timeout uses normal backoff while the network is up. */
-  const bindDisconnect = useCallback((ws: WebSocket, gen: number, clearLiveState: () => void) => {
+  const bindDisconnect = useCallback((
+    ws: WebSocket, gen: number, release: () => void, clearLiveState: () => void,
+  ) => {
     const disconnected = (suspended: boolean) => {
       if (gen !== genRef.current || wsRef.current !== ws) return
-      socketWatchRef.current = null
       // Reject late frames immediately, including during the backoff window.
       ++genRef.current
       if (stopRef.current) {
@@ -153,55 +97,38 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
       wsRef.current = null
       channel.attach(null)
       authedRef.current = false
-      setAuthed(false)
-      setTrying(false)
       clearLiveState()
       // Suspend in-flight commands: same relay process returns result via dedupeKey after reconnect without re-executing
       channel.disconnected()
-      // Fail pending queries (get_sessions, etc.) immediately instead of waiting 10s to time out
-      // and misclassifying an empty device list as a legacy relay
-      rejectQueries(new RelayError("offline", t("Connection disconnected")))
-      if (!tokenRef.current) {
-        setStatus(t("Not connected"))
-        setRetryAt(null)
+      // An interrupted write has an unknown outcome.
+      rejectActions()
+      if (!tokenRef.current || keyAuthBlockedFpRef.current) {
+        updateLink("blocked")
         channel.dispose(t("Connection closed"))
         return
       }
-      setStatus(t("Disconnected"))
-      if (suspended) {
-        setRetryAt(null)
-        return
-      }
-      // Real retry counter: +1 per unexpected disconnect, reset on auth success. Never fabricate attempt 1.
-      setRetryCount((count) => count + 1)
-      const wait = backoffRef.current
-      backoffRef.current = Math.min(wait * 2, 20000)
-      setRetryAt(Date.now() + wait)
-      reconnectRef.current = window.setTimeout(() => connectRef.current(), wait)
+      if (suspended) return updateLink("offline")
+      const retry = connection.schedule(() => {
+        if (!stopRef.current && tokenRef.current && !keyAuthBlockedFpRef.current) connectRef.current()
+      })
+      if (retry) updateLink({ type: "retry", ...retry })
     }
-    socketWatchRef.current = watchRelaySocket(ws, () => authedRef.current, disconnected)
-  }, [authedRef, backoffRef, channel, connectRef, genRef, rejectQueries, setAuthed,
-    setRetryAt, setRetryCount, setStatus, setTrying, stopRef, tokenRef, wsRef])
+    connection.bind(ws, () => authedRef.current, release, disconnected)
+  }, [authedRef, connection, channel, connectRef, genRef, keyAuthBlockedFpRef, rejectActions,
+    updateLink, stopRef, tokenRef, wsRef])
 
   const reconnect = useCallback(
-    (force: boolean) => {
-      if (!tokenRef.current || stopRef.current) return
-      const state = wsRef.current ? wsRef.current.readyState : WebSocket.CLOSED
-      if (state === WebSocket.CONNECTING) return
-      if (state === WebSocket.OPEN && !force) return
-      if (state !== WebSocket.CLOSED) {
-        authedRef.current = false
-        setAuthed(false)
-        channel.disconnected()
-        rejectQueries(new RelayError("offline", t("Connection disconnected")))
-      }
-      backoffRef.current = 1000
+    (force: boolean, manual = false) => {
+      if (!tokenRef.current || stopRef.current || !connection.mayReconnect(force, manual)) return
+      // A CLOSED socket can still have a queued onclose event. Retire
+      // it through the same path as an interruption before replacing it.
+      if (wsRef.current) suspendConnection()
       connectRef.current()
     },
-    [authedRef, backoffRef, channel, connectRef, rejectQueries, setAuthed, stopRef, tokenRef, wsRef],
+    [connection, connectRef, stopRef, suspendConnection, tokenRef, wsRef],
   )
 
-  const reconnectNow = useCallback(() => reconnect(false), [reconnect])
+  const reconnectNow = useCallback(() => reconnect(false, true), [reconnect])
 
   const checkSwitchedRoom = useCallback(
     async (roomId: string, sessionFile: string) => {
@@ -225,25 +152,17 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
     [channel, devicesRef, expectedSessionFileRef, roomRef, roomsRef, setNotice, switchTicketRef],
   )
 
-  const lookupPairLink = useCallback(
-    async (code: string): Promise<PairLookupInfo> => {
-      // The relay returns pair_lookup_result (or an id-bearing error), not
-      // a generic ack. Keep the same query cancellation path as sessions.
-      pairLookupStashRef.current = null
-      const data = await sendQuery(pairLookupFrame(code))
-      const info = parsePairLookup(data)
-      pairLookupStashRef.current = { code, info }
-      return info
-    },
-    [sendQuery, pairLookupStashRef],
-  )
-
-  const enableViewerIdentity = useCallback(async (registrationToken?: string) => {
-    const state = await viewerIdentityFacade.enable(registrationToken)
-    keyAuthBlockedFpRef.current = null
-    syncIdentityState()
-    reconnect(true)
-    return state
+  const enableViewerIdentity = useCallback(async (registrationToken?: string, options?: ViewerEnrollment) => {
+    try {
+      const state = await viewerIdentityFacade.enable(registrationToken, options)
+      keyAuthBlockedFpRef.current = null
+      reconnect(true)
+      return state
+    } finally {
+      // Rejected registrations still leave a local key pair that the
+      // owner can retry or discard from this same settings screen.
+      syncIdentityState()
+    }
   }, [keyAuthBlockedFpRef, reconnect, syncIdentityState])
 
   const disableViewerIdentity = useCallback(async () => {
@@ -268,13 +187,12 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
   )
 
   return {
-    settleQuery,
-    rejectQueries,
-    sendQuery,
-    reconnect, bindDisconnect, clearConnectionHandlers, suspendConnection,
+    settleAction,
+    rejectActions,
+    sendAction,
+    connection, reconnect, bindDisconnect, suspendConnection,
     reconnectNow,
     checkSwitchedRoom,
-    lookupPairLink,
     enableViewerIdentity,
     disableViewerIdentity,
     retryViewerIdentityAuth,

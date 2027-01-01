@@ -62,6 +62,16 @@ test("PiMiddleTruncate pure utilities preserve critical filename/domain tails an
   assert.ok(splitPath.head.length > 0);
   assert.ok(splitPath.tail.endsWith("PiApprovalCard.tsx"));
 
+  const mixed = "sample-123456🌱.tsx";
+  for (let limit = 1; limit <= 30; limit++) {
+    const compact = middleTruncateText(mixed, limit);
+    assert.equal(Array.from(compact).length, Math.min(limit, Array.from(mixed).length));
+    assert.ok(compact.isWellFormed());
+    const parts = splitMiddleTruncate(mixed, limit);
+    assert.equal(parts.head + parts.tail, mixed);
+    assert.ok(parts.head.isWellFormed() && parts.tail.isWellFormed(), "split surrogate pair at tail " + limit);
+  }
+  assert.equal(middleTruncateText("编".repeat(80_000) + "🧭.ts", 9, 4), "编编编编…🧭.ts");
   const shortSplit = splitMiddleTruncate("index.ts");
   assert.deepEqual(shortSplit, { head: "index.ts", tail: "" });
 });
@@ -418,4 +428,32 @@ test("a delayed model catalog must preserve both manual limits and never adverti
   }
   assert.equal(formatTokenPresetLabel(393216), "384K");
   assert.equal(tokenPresetField(output, "8192", true).value, CUSTOM_TOKEN_SENTINEL);
+});
+
+test("device settings and pairing use the same status, including mobile line breaks", async () => {
+  const { piDeviceStatusText, PI_ROW_MARKER_LABEL } = await import("../ui/src/components/pi/shared/format.ts");
+  const { aDeviceRosterText, aDeviceRosterParts } = await import("../ui/src/components/pi/shell/pairing.ts");
+  const now = Date.UTC(2026, 10, 1);
+  for (const online of [true, false]) for (const auth of ["key", "token", "shared", null]) {
+    const device = { online, auth, projects: ["/sample", "/demo"], paired: auth === "key", lastAttachAt: now - 60_000 };
+    const parts = aDeviceRosterParts(device, now);
+    assert.equal(parts[0], piDeviceStatusText(device, now));
+    assert.equal(parts.join(" · "), aDeviceRosterText(device, now));
+    assert.equal(parts.at(-1), "2 allowed directories");
+  }
+  assert.equal(PI_ROW_MARKER_LABEL.idle, null);
+  assert.equal(PI_ROW_MARKER_LABEL.waiting, "Waiting for your response");
+});
+
+test("task counts respect host totals and diff language inference is shared", async () => {
+  const { taskProgress, trayItemsOf } = await import("../ui/src/pi/model/tray.ts");
+  const { langOf } = await import("../ui/src/components/pi/conversation/patch.ts");
+  const taskList = [{ status: "completed" }, { status: "in_progress" }, { status: "pending" }];
+  const remote = { total: 100, completed: 35 };
+  assert.deepEqual(taskProgress(taskList), { done: 1, total: 3 });
+  assert.deepEqual(taskProgress(taskList, remote), { done: 35, total: 100 });
+  assert.equal(trayItemsOf({ taskList, taskProgress: remote }).find(row => row.kind === "tasks").label, "Tasks 35/100");
+  for (const [file, lang] of [["App.tsx", "tsx"], ["index.MTS", "ts"], ["bridge.CJS", "js"], ["test.mjs", "js"], ["README", "text"]]) {
+    assert.equal(langOf(file), lang);
+  }
 });

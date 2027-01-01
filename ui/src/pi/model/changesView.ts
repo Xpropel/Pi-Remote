@@ -10,8 +10,8 @@
  *   so overwrite vs create cannot be distinguished; a write after read is not treated as new.
  * - truncated: some edit patch exceeded 200k chars and was truncated (G5), so counts are lower bounds and UI must state so.
  */
-import type { Block, Item } from "../../relay/transcript.ts"
-import { changesOfSession } from "./changes.ts"
+import type { Item } from "../../relay/transcript.ts"
+import { visitSessionEdits, type EditTool, type VisitEdit } from "./changes.ts"
 import { diffRowsFromEdit, type PiDiffLine } from "./diffRows.ts"
 import { tpl } from "../../i18n/index.ts"
 
@@ -31,16 +31,6 @@ export type PiChangedFileView = {
 
 export type PiChangesView = { files: PiChangedFileView[]; added: number; removed: number; truncated: boolean }
 
-type ToolBlock = Extract<Block, { kind: "tool" }>
-
-const EDIT_TOOLS = new Set(["edit", "write", "multi_edit"])
-const READ_TOOLS = new Set(["read", "read_file"])
-
-function pathOf(input: Record<string, unknown> | undefined): string | null {
-  const p = input?.path ?? input?.file_path
-  return typeof p === "string" && p ? p : null
-}
-
 export function unmodifiedLabel(count: number): string {
   return tpl`${count} unchanged lines`
 }
@@ -48,10 +38,15 @@ export function unmodifiedLabel(count: number): string {
 /** Rows for a single edit -> inserts "N unmodified lines" fold bars from new-file line-number gaps (passes through rows without line numbers) */
 export function foldRowsOf(rows: readonly PiDiffLine[]): PiPaneDiffRow[] {
   const out: PiPaneDiffRow[] = []
+  appendEdit(out, rows)
+  return out
+}
+
+function appendEdit(out: PiPaneDiffRow[], rows: readonly PiDiffLine[]) {
   /** Line number of previous context / add row; null if none seen yet */
   let last: number | null = null
   /** Insertion index after previous context / add row: gap fold bar goes here (immediately following del lines belong to the next hunk) */
-  let insertAt = 0
+  let insertAt = out.length
   for (const row of rows) {
     if (row.kind === "del" || row.n == null) {
       out.push(row)
@@ -63,58 +58,61 @@ export function foldRowsOf(rows: readonly PiDiffLine[]): PiPaneDiffRow[] {
     last = row.n
     insertAt = out.length
   }
-  return out
 }
 
 /** Session items -> changes view; returns null when no files were edited (container shows "No files edited in this session") */
 export function changesViewOf(items: readonly Item[] | null | undefined): PiChangesView | null {
-  const summary = changesOfSession(items)
-  if (!summary || !items) return null
-  /** Per file: whether first touch was write, whether previously read; rows per edit; sequence index of latest successful edit */
-  const firstTouch = new Map<string, "write" | "edit" | "read">()
-  const edits = new Map<string, PiDiffLine[][]>()
-  const lastEdit = new Map<string, number>()
-  let seq = 0
-  for (const item of items) {
-    if (item.kind !== "assistant") continue
-    for (const block of item.blocks) {
-      if (block.kind !== "tool") continue
-      const name = block.name.trim().toLowerCase()
-      const path = pathOf(block.input)
-      if (!path) continue
-      if (READ_TOOLS.has(name)) {
-        if (!firstTouch.has(path)) firstTouch.set(path, "read")
-        continue
-      }
-      if (!EDIT_TOOLS.has(name)) continue
-      if (!firstTouch.has(path)) firstTouch.set(path, name === "write" ? "write" : "edit")
-      // Same as changesOfSession: only successful tool calls with a derivable diff
-      if ((block as ToolBlock).state !== "output-available") continue
-      const diff = diffRowsFromEdit(block.input, block)
-      if (!diff) continue
-      const list = edits.get(path) ?? []
-      list.push(diff.rows)
-      edits.set(path, list)
-      lastEdit.set(path, seq++)
+  if (!items?.length) return null
+  const firstWrite = new Map<string, boolean>()
+  const byPath = new Map<string, PiChangedFileView>()
+  let added = 0, removed = 0, truncated = false
+  const append: VisitEdit = (path, block) => {
+    const diff = diffRowsFromEdit(block.input, block)
+    if (!diff) return
+    const file: PiChangedFileView = byPath.get(path) ?? {
+      path, added: 0, removed: 0, isNew: !!firstWrite.get(path), edits: 0, rows: [],
     }
+    if (++file.edits > 1) {
+      file.rows.push({ kind: "fold", count: 0, label: tpl`Edit #${file.edits}`, variant: "plain" })
+      // Reinsert at the end so the final reverse gives latest edit first.
+      byPath.delete(path)
+    }
+    appendEdit(file.rows, diff.rows)
+    added += diff.added
+    removed += diff.removed
+    file.added += diff.added
+    file.removed += diff.removed
+    if (diff.truncated) {
+      truncated = true
+      file.truncated = true
+    }
+    byPath.set(path, file)
   }
-  const ordered = [...summary.files].sort((a, b) => (lastEdit.get(b.path) ?? -1) - (lastEdit.get(a.path) ?? -1))
-  const files = ordered.map((f): PiChangedFileView => {
-    const parts = edits.get(f.path) ?? [f.rows]
-    const rows: PiPaneDiffRow[] = []
-    parts.forEach((part, k) => {
-      if (k > 0) rows.push({ kind: "fold", count: 0, label: tpl`Edit #${k + 1}`, variant: "plain" })
-      rows.push(...foldRowsOf(part))
-    })
-    return {
-      path: f.path,
-      added: f.added,
-      removed: f.removed,
-      isNew: firstTouch.get(f.path) === "write",
-      edits: f.edits,
-      rows,
-      ...(f.truncated ? { truncated: true as const } : {}),
+  for (const item of items) visitSessionEdits(item, append, firstWrite)
+  return byPath.size ? { files: [...byPath.values()].reverse(), added, removed, truncated } : null
+}
+
+/** Keep one visible view across plain text deltas. Transcript tool
+ * records are immutable, so a changed patch or a newly loaded earlier
+ * read replaces the source even if the totals happen to be identical.
+ * Passing null releases the file contents when the pane is hidden. */
+export function createChangesReader() {
+  let previous: EditTool[] = []
+  let view: PiChangesView | null = null
+  return (items: readonly Item[] | null) => {
+    const next: EditTool[] = []
+    if (items) {
+      for (const item of items) {
+        if (item.kind !== "assistant") continue
+        for (const block of item.blocks) {
+          if (block.kind === "tool" && (block.input?.path || block.input?.file_path)) next.push(block)
+        }
+      }
     }
-  })
-  return { files, added: summary.added, removed: summary.removed, truncated: files.some((f) => f.truncated) }
+    if (next.length !== previous.length || next.some((block, i) => block !== previous[i])) {
+      view = next.length ? changesViewOf(items) : null
+      previous = next
+    }
+    return view
+  }
 }

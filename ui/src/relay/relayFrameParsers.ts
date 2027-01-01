@@ -6,11 +6,9 @@ import {
   UNDECRYPTABLE_LABEL,
   UNDECRYPTABLE_TEXT,
   decryptCtText,
-  envelopeFromTextField,
   isContentEnvelope,
 } from "./contentDecrypt.ts"
 import {
-  PAIR_CODE_TTL_MS,
   devicePlatformOf,
   firstMessageEncOf,
   parseRooms,
@@ -20,25 +18,25 @@ import {
   type RoomInfo,
   type SessionEntry,
 } from "./devices.ts"
+import { grantOptions, isFingerprint } from "./ackGrant.ts"
 import { dialogEventHasSealedFields } from "./dialogCrypto.ts"
 import type { InboxEntry } from "./inbox.ts"
-import { isRecord, resultText, sessionFileRow } from "./relayHelpers.ts"
+import { isRecord, resultText } from "./relayHelpers.ts"
 import { DEFERRED_EVENT_CAP, type RoomCryptoEntry } from "./relayTypes.ts"
 import type { ArchiveMessage, ArchiveSession } from "./sessionArchive.ts"
 import { imagesOf } from "./transcript.ts"
-import { isEncryptedShellOutputEvent } from "./shellCrypto.ts"
 
 /** Does this streaming event carry a sealed CONTENT envelope (message body material)?
  *  Only these prove the room body itself is encrypted. */
 export function eventHasContentEnvelope(event: Record<string, unknown>): boolean {
+  if (event.enc === 1 && (event.type === "remote_message" || event.type === "remote_queue_state" || event.type === "bash_execution_update")) return true
   if (isContentEnvelope(event.message) || isContentEnvelope(event.text)) return true
   if (isContentEnvelope(event.args) || isContentEnvelope(event.result) || isContentEnvelope(event.partialResult)) return true
-  if (isEncryptedShellOutputEvent(event)) return true
+  // Detection must also catch malformed envelopes. Only the ordered
+  // decrypt path validates the shell ID and sequence and can drop them.
+  if (event.type === "shell_output" && (event.enc !== undefined || event.ct !== undefined)) return true
   const inner = event.assistantMessageEvent
-  if (isRecord(inner)) {
-    if (typeof inner.ct === "string") return true
-    if (envelopeFromTextField(inner.delta) || envelopeFromTextField(inner.content)) return true
-  }
+  if (isRecord(inner) && inner.enc === 1) return true
   return false
 }
 
@@ -112,32 +110,23 @@ export async function decryptArchiveSessionPayload(
   return { ...session, messages, firstMessage, enc: undefined, ct: undefined }
 }
 
-/** Normalize an incoming `content_key_grant` wire frame for `ViewerIdentityCore.acceptAckGrant`. */
-export function parseContentKeyGrantMsg(msg: Record<string, unknown>) {
-  const blob =
-    msg.blob && typeof msg.blob === "object" && !Array.isArray(msg.blob)
-      ? (msg.blob as { nonce?: unknown; ct?: unknown })
-      : { nonce: msg.nonce, ct: msg.ct }
-  return {
-    to: typeof msg.to === "string" ? msg.to : undefined,
-    from: typeof msg.from === "string" ? msg.from : "",
-    fromBoxPub:
-      typeof msg.fromBoxPub === "string"
-        ? msg.fromBoxPub
-        : typeof msg.boxPub === "string"
-          ? msg.boxPub
-          : "",
-    accountId: typeof msg.accountId === "string" ? msg.accountId : undefined,
-    blob,
-  }
+/** A v5 sender and account must both be attested by the server. A
+ * missing binding, nested envelope or partial rotation is never accepted. */
+export function parseContentKeyRequestMsg(msg: Record<string, unknown>) {
+  if (!isFingerprint(msg.from) || typeof msg.fromBoxPub !== "string" || !msg.fromBoxPub ||
+      msg.fromBoxPub.length > 512 || typeof msg.accountId !== "string" || !msg.accountId) return null
+  return { fromFp: msg.from, fromBoxPub: msg.fromBoxPub, account: msg.accountId }
 }
 
-/** Normalize an incoming `content_key_request` wire frame. */
-export function parseContentKeyRequestMsg(msg: Record<string, unknown>, fallbackAccountId: string) {
+export function parseContentKeyGrantMsg(msg: Record<string, unknown>) {
+  const sender = parseContentKeyRequestMsg(msg)
+  const purpose = grantOptions(msg)
+  if (!sender || !purpose || !isFingerprint(msg.to) || msg.blob !== undefined ||
+      typeof msg.nonce !== "string" || msg.nonce.length !== 16 ||
+      typeof msg.ct !== "string" || msg.ct.length !== 64) return null
   return {
-    fromFp: typeof msg.from === "string" ? msg.from : "",
-    fromBoxPub: typeof msg.fromBoxPub === "string" ? msg.fromBoxPub : "",
-    account: typeof msg.accountId === "string" && msg.accountId ? msg.accountId : fallbackAccountId,
+    to: msg.to, from: sender.fromFp, fromBoxPub: sender.fromBoxPub, accountId: sender.account,
+    blob: { nonce: msg.nonce, ct: msg.ct }, ...purpose,
   }
 }
 
@@ -268,7 +257,7 @@ export function deferEventInEntry(entry: RoomCryptoEntry, msg: Record<string, un
 
 export type AutoSwitchDecision =
   | { kind: "wait-offline" }
-  | { kind: "ambiguous" }
+  | { kind: "ambiguous" | "existing" }
   | { kind: "switch"; room: RoomInfo }
   | { kind: "none" }
 
@@ -285,28 +274,35 @@ export function pickAutoSwitchRoom(input: {
   cwd: string | null | undefined
   pendingSwitch: boolean
   expectedRoomId: string | null
-  expectedSessionFile: string | null
-  knownRoomIds: ReadonlySet<string>
+  previous: readonly RoomInfo[]
 }): AutoSwitchDecision {
-  const { list, devices, currentRoomId, cwd, pendingSwitch, expectedRoomId, expectedSessionFile, knownRoomIds } = input
-  if (pendingSwitch && expectedRoomId) return { kind: "wait-offline" }
-  const candidates = list.filter(
-    (room) =>
-      room.online &&
-      !!cwd &&
-      (!input.deviceId || roomDeviceId(room) === input.deviceId) &&
-      samePath(room.cwd, cwd, devicePlatformOf(devices, roomDeviceId(room))) &&
-      room.id !== currentRoomId,
-  )
-  const allowKnownSole = !pendingSwitch || !!expectedSessionFile
-  const expected = expectedRoomId ? candidates.find((room) => room.id === expectedRoomId) : undefined
-  const sole = allowKnownSole && candidates.length === 1 ? candidates[0] : undefined
-  const fresh = candidates.find((room) => !knownRoomIds.has(room.id))
-  if (pendingSwitch && !expected && !fresh && !sole) return { kind: "wait-offline" }
-  const switched = expected || sole || fresh || (expectedSessionFile ? candidates.find((room) => room.id !== currentRoomId) : undefined)
-  if (!switched) return { kind: "none" }
-  if (candidates.length > 1 && !expected && !fresh && !sole) return { kind: "ambiguous" }
-  return { kind: "switch", room: switched }
+  const { list, devices, currentRoomId, cwd, pendingSwitch, expectedRoomId } = input
+  // A command response identifies the real target. Roster order cannot
+  // resolve it while the host is still switching sessions.
+  if (expectedRoomId) {
+    const target = list.find(room => room.online && room.id === expectedRoomId && room.id !== currentRoomId &&
+      (!input.deviceId || roomDeviceId(room) === input.deviceId))
+    return target ? { kind: "switch", room: target } : { kind: "wait-offline" }
+  }
+  if (pendingSwitch) return { kind: "wait-offline" }
+  if (!cwd || !currentRoomId) return { kind: "none" }
+  let match: RoomInfo | undefined
+  for (const room of list) {
+    if (!room.online || room.id === currentRoomId) continue
+    const device = roomDeviceId(room)
+    if (input.deviceId && input.deviceId !== device) continue
+    if (!samePath(room.cwd, cwd, devicePlatformOf(devices, device))) continue
+    if (match) return { kind: "ambiguous" }
+    match = room
+  }
+  if (!match) return { kind: "none" }
+  // An already running Pi in the same folder is a separate conversation.
+  // Compare with the preceding roster, so switching back to a previously
+  // offline session still follows a real transition.
+  const candidate = match
+  if (input.previous.some(room => room.online && room.id === candidate.id &&
+      roomDeviceId(room) === roomDeviceId(candidate))) return { kind: "existing" }
+  return { kind: "switch", room: candidate }
 }
 
 /** Extract normalized session switch metadata from `new_session` / `switch_session` / `fork` / `clone` replies. */
@@ -320,27 +316,6 @@ export function parseSwitchCommandReply(data: unknown): {
   const nextFile = typeof data.sessionFile === "string" && data.sessionFile ? data.sessionFile.replace(/\\/g, "/") : ""
   const nextRoomId = typeof data.sessionId === "string" && data.sessionId ? data.sessionId.trim() : ""
   return { cancelled: false, nextFile, nextRoomId }
-}
-
-/** Extract normalized metadata from `rename_session_file` replies. */
-export function parseRenameFileReply(data: unknown, fallbackName: string) {
-  const rec = isRecord(data) ? data : {}
-  return {
-    actual: typeof rec.name === "string" && rec.name ? rec.name : fallbackName,
-    changedId: typeof rec.id === "string" ? rec.id : "",
-    row: sessionFileRow(rec.session),
-  }
-}
-
-/** Extract normalized metadata from `pair_create` replies. */
-export function parsePairCreateReply(data: unknown, now = Date.now()): { code: string; expiresAt: number; pairRef?: string } | null {
-  const rec = isRecord(data) ? data : {}
-  if (typeof rec.code !== "string" || !rec.code) return null
-  return {
-    ...(typeof rec.pairRef === "string" && /^[0-9a-f-]{36}$/.test(rec.pairRef) ? { pairRef: rec.pairRef } : {}),
-    code: rec.code,
-    expiresAt: typeof rec.expiresAt === "number" ? rec.expiresAt : now + PAIR_CODE_TTL_MS,
-  }
 }
 
 /** Extract readable error detail from an assistant `message_update` error payload. */
@@ -360,6 +335,7 @@ export function normalizeExtNotifyLevel(level: unknown): "warning" | "error" | "
 /** Build the transcript patch for a `tool_execution_end` event. */
 export function toolExecutionEndPatch(event: Record<string, unknown>) {
   return {
+    ...(isRecord(event.result) && event.result.truncated === true && { truncated: true as const }),
     name: String(event.toolName || ""),
     outputText: resultText(event.result),
     state: (event.isError ? "output-error" : "output-available") as "output-error" | "output-available",

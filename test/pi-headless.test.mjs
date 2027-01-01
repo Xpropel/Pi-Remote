@@ -15,13 +15,13 @@ const stripComments = (s) => s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"
 const read = (relPath) => fs.readFileSync(path.join(ROOT, relPath), "utf8")
 
 describe("headless: root / viewport / frame", () => {
-  const headlessFiles = ["frame.ts", "geometry.ts", "root.tsx", "index.ts"]
+  const headlessFiles = ["frame.ts", "geometry.ts", "usePiRootGeometry.ts", "root.tsx", "index.ts"]
   const headlessSource = (name) => stripComments(fs.readFileSync(path.join(HEADLESS, name), "utf8"))
 
   test("headless module files exist and index.ts exports frame / geometry / root", () => {
     for (const name of headlessFiles) assert.ok(fs.existsSync(path.join(HEADLESS, name)), `Missing ui/src/pi/headless/${name}`)
     const index = headlessSource("index.ts")
-    for (const part of ["./frame", "./geometry", "./root"]) assert.ok(index.includes(part), `index.ts missing ${part} export`)
+    for (const part of ["./frame", "./geometry", "./usePiRootGeometry", "./root"]) assert.ok(index.includes(part), `index.ts missing ${part} export`)
   })
 
   test("headless is visual-less: does not import CSS / cursor components / kit or declare --cw-* tokens", () => {

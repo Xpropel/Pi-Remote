@@ -68,7 +68,8 @@ test("auto-expand pending: toggle flips rendered collapsed state; mobile wiring 
   const hook = await read("sidebar/useSidebarLocal.ts")
   assert.equal(hook.includes("collapsedNow === undefined ? !(cur.folders[groupId] ?? true) : !collapsedNow"), true)
   const mobile = await read("mobile/useMobileSidebarData.ts")
-  assert.equal(mobile.includes("folders: scopeState.folders"), true)
+  assert.match(mobile, /useSessionSidebar/)
+  assert.match(await read("hooks/useSessionSidebar.ts"), /folders: scopeState\.folders/)
   assert.equal(mobile.includes("toggleFolder(groupId, shown?.collapsed)"), true)
 })
 
@@ -105,4 +106,19 @@ test("more N: revealed pending row enters group so untouched group auto-expands 
   const [shown] = model.sidebarGroupsWithOverlay({ folders: {}, groups: [workspace("d:/w/p", sessions)] })
   assert.equal(shown.collapsed, false)
   assert.equal(shown.sessions.some((s) => s.key === "d::s7"), true)
+})
+
+test("pin and archive overlays reuse unaffected rows and never change the input sessions", () => {
+  const source = ["normal", "pin", "archive"].map(id => Object.freeze(row("desk::" + id)))
+  const groups = [workspace("cwd:/test", Object.freeze(source))]
+  const input = { groups, pins: [source[1].key], archives: [source[2].key] }
+  const [pinned, visible] = model.sidebarGroupsWithOverlay(input)
+  assert.equal(visible.sessions[0], source[0])
+  assert.equal(visible.count, 1)
+  assert.equal(pinned.sessions[0].pinned, true)
+  assert.equal(source[1].pinned, false)
+  const [hidden] = model.sidebarGroupsWithOverlay({ ...input, archiveView: true })
+  assert.equal(hidden.sessions[0].key, source[2].key)
+  assert.equal(hidden.sessions[0].archived, true)
+  assert.equal(source[2].archived, false)
 })

@@ -4,12 +4,25 @@ const crypto = require("node:crypto");
 const { performance } = require("node:perf_hooks");
 const { log } = require("./util");
 const { errorFrame, send } = require("./wire");
+const { refuse } = require("./api/replies");
 
 /** EMA smoothing factor for heartbeat RTT: 0.3 for the new sample, 0.7 for the prior value.
  *  Latency moves slowly; a small factor prevents single-round spikes from swinging the reading
  *  while still converging over a few 30s rounds. */
 const HEARTBEAT_MS = 30000;
 const LATENCY_EMA_ALPHA = 0.3;
+
+// These are diagnostic categories only. Unknown metadata can contain
+// free-form private text or a structured value with no string coercion.
+// Correlate it by the relay-issued connection id, never by raw input.
+const FRAME_LABELS = new Set([
+  "auth", "query", "mutation", "command", "device_command", "subscribe", "unsubscribe",
+  "event", "sync", "snapshot", "room_register", "session_manifest", "ping", "pong",
+]);
+function frameLabel(frame) {
+  if (!frame || typeof frame !== "object") return "bad_json";
+  return FRAME_LABELS.has(frame.type) ? frame.type : "other";
+}
 
 /* ---------------- Shared connection helpers ---------------- */
 function attachCommon(ws, config, handlers) {
@@ -81,10 +94,18 @@ function attachCommon(ws, config, handlers) {
       state.lastRefill = now;
       const cost = 1 + Math.floor(data.length / 65536);
       if (state.tokens < cost) {
-        send(ws, errorFrame("rate_limited", "Too many requests", { id: parsedMessage && typeof parsedMessage.id === "string" ? parsedMessage.id : undefined }), config);
+        const type = parsedMessage?.type;
+        if (state.authed && (type === "query" || type === "mutation")) {
+          const retry = cost <= config.rateBurst ? Math.ceil((cost - state.tokens) * 1000 / config.ratePerSec) : undefined;
+          refuse(ws, parsedMessage, config, "rate_limited", retry);
+        } else {
+          const id = typeof parsedMessage?.id === "string" ? parsedMessage.id.slice(0, 128) : undefined;
+          send(ws, errorFrame("rate_limited", "Too many requests", { id }), config);
+        }
         if (!state.rateLogged || now - state.rateLogged > 5000) {
           state.rateLogged = now;
-          log("rate limit dropped:", ws._room ? ws._room.id : "(unauthenticated)", "type=" + (parsedMessage ? parsedMessage.type : "bad_json"), "cmd=" + (parsedMessage && parsedMessage.command ? String(parsedMessage.command) : "-"), "left=" + state.tokens.toFixed(1), "cost=" + cost, "len=" + data.length);
+          log("rate limit dropped:", "conn=" + state.connId, "type=" + frameLabel(parsedMessage),
+            "authed=" + state.authed, "left=" + state.tokens.toFixed(1), "cost=" + cost, "len=" + data.length);
         }
         return;
       }
@@ -95,10 +116,11 @@ function attachCommon(ws, config, handlers) {
       return;
     }
     try {
-      handlers.onMessage(parsedMessage, data.length);
+      handlers.onMessage(parsedMessage, data.length, data);
     } catch (handlerError) {
       // Log internal error details (with stack) server-side; return only a stable code and generic message to clients.
-      log("message handler error:", parsedMessage && parsedMessage.type, "conn=" + (ws._state && ws._state.connId), handlerError && handlerError.stack ? String(handlerError.stack) : handlerError);
+      log("message handler error:", "conn=" + state.connId, "type=" + frameLabel(parsedMessage),
+        handlerError && handlerError.stack ? String(handlerError.stack) : handlerError);
       send(ws, errorFrame("server_error", "Server error while processing message", { id: typeof parsedMessage.id === "string" ? parsedMessage.id : undefined }), config);
     }
   });

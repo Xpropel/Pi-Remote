@@ -1,4 +1,6 @@
-import { useEffect, useMemo, useState, type CSSProperties } from "react"
+import { useControllerShare } from "@/relay/useControllerShare"
+import { ControllerTokenOption } from "@/components/pi/shell/ControllerTokenOption"
+import { useMemo, useState, type CSSProperties } from "react"
 import { cn } from "@/lib/utils"
 import { Check, Copy, Download, Globe, QrCode, RefreshCw, Smartphone, Tablet, X } from "@/components/kit/icons"
 import { PiActionButton, PiMiddleTruncate, PiNumberTicker, PiSegmentedControl, PiSplitButton } from "@/components/pi/shared"
@@ -6,16 +8,15 @@ import { qrToSvgDataUrl, renderQrToPngBlob } from "@/lib/qrEncode"
 import { LocalAccessSteps } from "./LocalAccessSteps"
 import { useNow } from "@/pi/hooks/useNow"
 import { lastOnlineTextOf } from "@/pi/settings/pages/devicesLogic"
-import { isAndroidNative, nativeCopyText, nativeSaveFile } from "@/platform/android"
+import { nativeCopyText } from "@/platform/android"
+import { savePng } from "@/platform/download"
 import { hapticImpact, hapticSelection, hapticSuccess } from "@/platform/haptics"
 import {
   buildControllerAccessOptions,
-  buildControllerJoinPayload,
-  buildLocalFallbackControllersState,
+  EMPTY_CONTROLLERS_STATE,
   isLoopbackOrigin,
   normalizeOriginUrl,
   type ControllerAccessOption,
-  type ControllerQrMode,
   type RemoteControllerAppKind,
   type RemoteControllerCategory,
   type RemoteControllersState,
@@ -65,19 +66,6 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
-function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => {
-      const result = typeof reader.result === "string" ? reader.result : ""
-      const idx = result.indexOf(",")
-      resolve(idx >= 0 ? result.slice(idx + 1) : result)
-    }
-    reader.onerror = () => reject(reader.error || new Error("read failed"))
-    reader.readAsDataURL(blob)
-  })
-}
-
 export interface PiDeviceHubRemoteProps {
   variant: "desktop" | "phone"
   remoteControllers?: RemoteControllersState
@@ -106,35 +94,19 @@ export function PiDeviceHubRemote({
   const phone = variant === "phone"
   const now = useNow(60_000)
   const [qrOpen, setQrOpen] = useState(false)
-  const [refreshing, setRefreshing] = useState(false)
-
-  const state = useMemo(() => {
-    if (remoteControllers && remoteControllers.loaded) return remoteControllers
-    return buildLocalFallbackControllersState()
-  }, [remoteControllers])
+  const state = remoteControllers ?? EMPTY_CONTROLLERS_STATE
+  const refreshing = state.refreshing
 
   const accessOptions = useMemo<ControllerAccessOption[]>(
     () => buildControllerAccessOptions(state.access, { relayUrl }),
     [state.access, relayUrl],
   )
 
-  const [selectedUrl, setSelectedUrl] = useState<string>(() => accessOptions[0]?.url ?? "")
+  const [selectedUrl, setSelectedUrl] = useState("")
   const [customMode, setCustomMode] = useState(false)
   const [customInput, setCustomInput] = useState("")
-  const [mode, setMode] = useState<ControllerQrMode>(() => (viewerToken ? "join" : "url"))
   const [copiedKey, setCopiedKey] = useState<"main" | "url" | null>(null)
   const [savingPng, setSavingPng] = useState(false)
-
-  useEffect(() => {
-    if (customMode) return
-    if (!selectedUrl || !accessOptions.some((o) => o.url === selectedUrl)) {
-      setSelectedUrl(accessOptions[0]?.url ?? "")
-    }
-  }, [accessOptions, selectedUrl, customMode])
-
-  useEffect(() => {
-    if (!viewerToken && mode !== "url") setMode("url")
-  }, [viewerToken, mode])
 
   const activeOrigin = useMemo(() => {
     if (customMode) return normalizeOriginUrl(customInput)
@@ -142,20 +114,10 @@ export function PiDeviceHubRemote({
   }, [customMode, customInput, selectedUrl, accessOptions])
 
   const effectiveServerName = state.access.serverName || serverName
-  const qrPayload = useMemo(
-    () => buildControllerJoinPayload(activeOrigin, { mode, viewerToken, serverName: effectiveServerName }),
-    [activeOrigin, mode, viewerToken, effectiveServerName],
-  )
+  const { mode, setMode, hasToken, includeToken, setIncludeToken, qrPayload } =
+    useControllerShare(qrOpen, activeOrigin, state.controllers[0]?.id, viewerToken, effectiveServerName)
   const qrDataUrl = useMemo(() => (qrPayload ? qrToSvgDataUrl(qrPayload) : ""), [qrPayload])
   const loopbackOnly = Boolean(activeOrigin) && isLoopbackOrigin(activeOrigin)
-
-  const handleRefresh = () => {
-    if (refreshing) return
-    const sent = onRefresh?.()
-    if (sent === false) return
-    setRefreshing(true)
-    window.setTimeout(() => setRefreshing(false), 600)
-  }
 
   const handleCopy = async (kind: "main" | "url") => {
     const text = kind === "url" ? activeOrigin : qrPayload
@@ -187,27 +149,9 @@ export function PiDeviceHubRemote({
         onNotify?.(t("Failed to generate QR code image"))
         return
       }
-      if (isAndroidNative()) {
-        const base64 = await blobToBase64(blob)
-        const res = await nativeSaveFile({
-          name: `pi-remote-join-${mode}.png`,
-          mimeType: "image/png",
-          encoding: "base64",
-          data: base64,
-        })
-        if (res?.saved) onNotify?.(t("Saved QR code image — ready to share and scan on mobile"))
-        else onNotify?.(t("Failed to generate QR code image"))
-        return
-      }
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement("a")
-      a.href = url
-      a.download = `pi-remote-join-${mode}.png`
-      document.body.appendChild(a)
-      a.click()
-      document.body.removeChild(a)
-      window.setTimeout(() => URL.revokeObjectURL(url), 4000)
-      onNotify?.(t("Saved QR code image — ready to share and scan on mobile"))
+      const saved = await savePng(blob, `pi-remote-join-${mode}.png`)
+      if (!saved.ok) onNotify?.(t("Failed to export file, please retry"))
+      else if (!saved.shared) onNotify?.(t("Saved QR code image — ready to share and scan on mobile"))
     } finally {
       setSavingPng(false)
     }
@@ -257,7 +201,7 @@ export function PiDeviceHubRemote({
               disabled={refreshing}
               onClick={() => {
                 hapticSelection()
-                handleRefresh()
+                onRefresh()
               }}
               className={cn(
                 "inline-flex items-center justify-center gap-1.5 rounded-full border border-(--cw-border) bg-(--cw-surface) text-(length:--cw-text-md) font-medium text-(--cw-text-2) shadow-(--cw-shadow-card) transition hover:border-(--cw-border-strong) hover:bg-(--cw-row-hover) hover:text-(--cw-text) disabled:opacity-60",
@@ -355,15 +299,19 @@ export function PiDeviceHubRemote({
                 onChange={setMode}
                 fullWidth={phone}
                 options={
-                  viewerToken
+                  hasToken
                     ? [
                         { value: "join", label: t("One-scan join") },
                         { value: "app", label: t("App deep link") },
                         { value: "url", label: t("URL only") },
                       ]
-                    : [{ value: "url", label: t("URL only") }]
+                    : [{ value: "app", label: t("App deep link") }, { value: "url", label: t("URL only") }]
                 }
               />}
+
+              {qrPayload && mode === "app" && hasToken && (
+                <ControllerTokenOption checked={includeToken} onChange={setIncludeToken} />
+              )}
 
               {/* Access URL selector */}
               <div className="flex flex-wrap gap-1.5">
@@ -491,13 +439,11 @@ export function PiDeviceHubRemote({
       )}
 
       {/* Legacy relay compatibility notice */}
-      {!state.supported && (
-        <p className="mt-3 mb-0 rounded-[14px] border border-(--cw-divider-soft) bg-(--pi-nested-bg) px-3.5 py-2.5 text-(length:--cw-text-xs) leading-relaxed text-(--cw-pi-text-secondary)">{t("This relay server has not been upgraded to v2.2.2 yet, so only this device is shown. Upgrade the deployed relay to see all online Web, phone, and tablet controllers in real time.")}</p>
-      )}
+      {state.error && <p role="alert" className="mt-3 text-(length:--cw-text-xs) text-(--cw-pi-error)">{state.error}</p>}
 
       {/* Online remote controller card grid */}
       <div className="mt-4">
-        {state.controllers.length === 0 ? (
+        {state.loaded && state.controllers.length === 0 ? (
           <div className="rounded-[20px] border border-(--cw-border) bg-(--cw-surface) px-5 py-6 text-center text-(length:--cw-text-sm) text-(--cw-pi-text-secondary)">{t("No online remote control devices")}</div>
         ) : (
           <div className={cn("grid grid-cols-1 gap-3", !phone && "sm:grid-cols-2")}>

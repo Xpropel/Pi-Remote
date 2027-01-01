@@ -9,9 +9,11 @@ const { entryJson, fileStamp, sameVersion, recoverable, isUnsupportedDirSyncErro
  */
 const { rememberBytes, prepareAppend, openForAppend, stageFirstBatch, scheduleRetry, replacementTarget, verifyTarget } = require("./active-file");
 const removal = require("./removal");
+const { sourceProblem } = require("./migration");
 const { visitReverse, snapshotReadLimit } = require("./reverse");
-const { noteHash } = require("./recovery");
+const { canSaveState, noteHash } = require("./recovery");
 const fs = require("node:fs");
+const { defineMethods } = require("./methods");
 const path = require("node:path");
 const {
   FLUSH_BUF_MAX_BYTES,
@@ -39,6 +41,7 @@ const {
   remoteEnvelopeJson,
   remoteEnvelopeOf,
   cleanEncMeta,
+  sameEncMeta,
   encMetaOf,
   anchorOf,
   newRev,
@@ -50,7 +53,60 @@ const {
 // Do not wait for 200 records when a batch contains large messages.
 const FLUSH_BATCH_BYTES = 8 * 1024 * 1024;
 
-const writeMethods = {
+// Checkpoints retain the wire JSON, but not the live entry's optional h.
+// Recover the same anchor for a saved envelope as for a live one.
+function cachedAnchors(room, limit) {
+  const newest = [];
+  for (let i = room.recent.length - 1; i >= 0 && newest.length < limit; i--) {
+    const entry = room.recent[i];
+    if (entry.k !== "msg") continue;
+    newest.push(entry.h ?? anchorOf(JSON.parse(entryJson(entry))));
+  }
+  return newest;
+}
+
+// Older files can contain system rows. As in _ingestLine, their seq
+// still counts toward coverage but they never participate in a transcript.
+function systemMessage(record) {
+  return (record.enc === 1 ? record.role : record.m?.role) === "system";
+}
+
+// Only the sending computer knows which copy entered Pi. A terminal
+// user message may be local or expanded from a template. New events
+// without a cid can only settle an old, unidentified echo. Earlier disk
+// records lacked an explicit decision, so recover their original FIFO
+// behavior when rebuilding the index.
+function echoIndex(room, message, cid, historic = false) {
+  if (!room.pendingRemotes.length || message.role !== "user") return -1;
+  const pending = room.pendingRemotes;
+  if (cid !== undefined) {
+    const id = cleanCid(cid);
+    return id ? pending.findIndex(row => row.cid === id) : -1;
+  }
+  const eligible = row => (historic || !row.cid) && !room.superseded.has(row.seq);
+  if (message.enc === 1) {
+    const h = cleanEchoH(message.echoH) || cleanEchoH(message.h);
+    return h ? pending.findIndex(row => eligible(row) && row.enc === 1 && row.h === h) : -1;
+  }
+  const body = contentText(message);
+  return pending.findIndex(row => eligible(row) && typeof row.text === "string" && remoteEchoMatches(row.text, body));
+}
+
+// A private sequence reference survives a lost trailing drop record.
+// Zero is an explicit non-match. Keep it separate from the Pi message,
+// encrypted payload, snapshot projection and history anchors.
+function echoField(room, message, index) {
+  if (message.role !== "user" || !room.pendingRemotes.length) return "";
+  return `"echoRef":${index < 0 ? 0 : room.pendingRemotes[index].seq},`;
+}
+
+/**
+ * @typedef {{
+ *   id: string, _writeFailures: number, _writeConflict?: boolean, _retryCharge: number,
+ *   _syncPending: boolean, timer: NodeJS.Timeout | null, buf: string[], bufBytes: number
+ * }} RetryRoom
+ */
+const writeMethods = defineMethods({
   // ---------- Tool-end metadata ----------
 
   /** Merge one ended-tool metadata entry: keep one record per toolCallId.
@@ -143,26 +199,12 @@ const writeMethods = {
     room.superseded = new Set(sequenceNumbers.slice(sequenceNumbers.length - max));
   },
 
-  /** One user message supersedes only the earliest unsuperseded matching remote echo (index path; no drop line). */
-  _supersedePending(room, text) {
-    const pendingIndex = room.pendingRemotes.findIndex((pendingRemote) => !room.superseded.has(pendingRemote.seq) && typeof pendingRemote.text === "string" && remoteEchoMatches(pendingRemote.text, text));
-    if (pendingIndex < 0) return false;
-    room.superseded.add(room.pendingRemotes[pendingIndex].seq);
-    room.pendingRemotes.splice(pendingIndex, 1);
-    this._trimSuperseded(room);
-    return true;
-  },
-
-  /** Enc rooms (index path): a user envelope supersedes the earliest pending
-   *  remote envelope with the same keyed h (design section 4.1 — the HMAC
-   *  equality check replaces the text comparison; same FIFO order). */
-  _supersedePendingByH(room, contentHash) {
-    const pendingIndex = room.pendingRemotes.findIndex((pendingRemote) => !room.superseded.has(pendingRemote.seq) && pendingRemote.enc === 1 && pendingRemote.h === contentHash);
-    if (pendingIndex < 0) return false;
-    room.superseded.add(room.pendingRemotes[pendingIndex].seq);
-    room.pendingRemotes.splice(pendingIndex, 1);
-    this._trimSuperseded(room);
-    return true;
+  _indexEcho(room, record, message) {
+    if (message.role !== "user" || !room.pendingRemotes.length) return;
+    const index = Object.hasOwn(record, "echoRef")
+      ? (record.echoRef > 0 ? room.pendingRemotes.findIndex(row => row.seq === record.echoRef) : -1)
+      : echoIndex(room, message, undefined, true);
+    if (index >= 0) this._dropRemote(room, index, false);
   },
 
   // ---------- Buffering, flush, fsync, sealing, and cap enforcement ----------
@@ -178,8 +220,7 @@ const writeMethods = {
     }
     if (!room.metaWritten) {
       room.metaWritten = true;
-      // When metaExtra is empty, output matches the legacy format byte-for-byte; extra fields (such as enc metadata) follow standard fields.
-      // reset() preserves metaExtra so subsequent generations keep carrying them (design section 5: reset must not strip enc).
+      // Preserve the original metadata layout across generations.
       const metadataRecord = { k: "meta", seq: 0, rev: room.rev, headTruncated: room.headTruncated || undefined };
       if (room.metaExtra) Object.assign(metadataRecord, room.metaExtra);
       const metaLine = JSON.stringify(metadataRecord);
@@ -199,19 +240,24 @@ const writeMethods = {
 
   /** Store one encrypted message record (design section 4.1): the envelope is
    *  written verbatim — nonce/ct are never re-generated relay-side — the room
-   *  anchors track its keyed h, and a user envelope supersedes the earliest
-   *  pending remote with the same h. */
-  _pushEnvelope(room, envelope) {
+   *  anchors track its keyed h. The delivery tag belongs only to the live event. */
+  _pushEnvelope(room, envelope, cid) {
+    const match = echoIndex(room, envelope, cid);
     room.seq += 1;
-    const entry = { k: "msg", seq: room.seq, h: envelope.h, json: envelopeFrameJson(envelope) };
+    const json = envelopeFrameJson(envelope);
+    const entry = { k: "msg", seq: room.seq, h: envelope.h, json };
     this._cachePush(room, entry);
     noteHash(room, envelope.h);
     room.msgCount += 1;
     const echoH = cleanEchoH(envelope.echoH);
-    const record = { k: "msg", seq: room.seq, enc: 1, role: envelope.role, h: envelope.h, ct: envelope.ct };
-    if (echoH) record.echoH = echoH;
-    this._writeLine(room, JSON.stringify(record));
-    if (envelope.role === "user") this._supersedeRemoteByH(room, echoH || envelope.h);
+    // The public cached JSON already contains the correctly escaped wire
+    // fields in disk order. Serialize the ciphertext only once. echoH is
+    // private supersession metadata and must never enter the viewer copy.
+    if (this.persist) {
+      const fields = echoH ? json.slice(1, -1) + ',"echoH":' + JSON.stringify(echoH) + "}" : json.slice(1);
+      this._writeLine(room, `{"k":"msg","seq":${room.seq},` + echoField(room, envelope, match) + fields);
+    }
+    if (match >= 0) this._dropRemote(room, match);
     return entry;
   },
 
@@ -221,16 +267,16 @@ const writeMethods = {
     return isEnvelope(item) ? this._pushEnvelope(room, item) : this._pushMsg(room, item);
   },
 
-  _pushMsg(room, message, json) {
+  _pushMsg(room, message, cid) {
+    const match = echoIndex(room, message, cid);
     room.seq += 1;
-    const serializedJson = json || JSON.stringify(message);
+    const serializedJson = JSON.stringify(message);
     const entry = { k: "msg", seq: room.seq, json: serializedJson };
     this._cachePush(room, entry);
     noteHash(room, hashOf(message));
     room.msgCount += 1;
-    this._writeLine(room, `{"k":"msg","seq":${room.seq},"m":${serializedJson}}`);
-    // User messages appended from snapshots must also supersede remote echoes when message_end was lost
-    if (message && message.role === "user") this._supersedeRemote(room, contentText(message));
+    this._writeLine(room, `{"k":"msg","seq":${room.seq},${echoField(room, message, match)}"m":${serializedJson}}`);
+    if (match >= 0) this._dropRemote(room, match);
     return entry;
   },
 
@@ -266,8 +312,12 @@ const writeMethods = {
 
   /** fsync the data directory for entry durability: file fsync covers data blocks only, not new/renamed/deleted entries.
    *  Best effort: Windows and some filesystems disallow directory fsync, so warn once and degrade without blocking writes
-   *  (checkpoint pointers have sha1/rev checks and fall back to full scan if lost). */
-  _fsyncDir(dir = this.dir, { strict = false, room = null } = {}) {
+   *  (checkpoint pointers have sha1/rev checks and fall back to full scan if lost).
+   *  @param {string} [dir]
+   *  @param {{strict?: boolean, room?: {_dirSyncUnsupported?: boolean} | null}} [options]
+   */
+  _fsyncDir(dir, { strict = false, room = null } = {}) {
+    if (dir === undefined) dir = this.dir;
     let fd;
     try {
       fd = fs.openSync(dir, "r");
@@ -342,9 +392,10 @@ const writeMethods = {
   /** Snapshot in-memory state after a clean flush so it matches disk exactly when sealing the segment
    *  (letting cold opens skip sealed segments). After partial writes, _diskStateStale triggers _rebuildSegState. */
   _captureDiskState(room) {
-    // Never capture state from partially indexed rooms (missing tail would masquerade as complete disk state on seal).
-    if (!this.persist || this.segmentMaxBytes <= 0 || room.fileCapped || room._indexFailed || room.indexPartial) return;
-    room._diskState = this._statePayload(room, true);
+    if (!this.persist || !canSaveState(room)) return;
+    // A successful retry also clears the eviction barrier for single-file
+    // rooms, which have no need for a segment snapshot.
+    room._diskState = this.segmentMaxBytes > 0 ? this._statePayload(room, true) : null;
     room._diskStateStale = false;
   },
 
@@ -358,6 +409,7 @@ const writeMethods = {
     let indexContext = this._newIndexCtx();
     indexContext = this._scanVirtual(scratch, 0, indexContext);
     this._finishIndex(scratch, indexContext);
+    if (!canSaveState(scratch)) return null;
     if (!scratch.rev) scratch.rev = room.rev;
     return this._statePayload(scratch);
   },
@@ -380,37 +432,52 @@ const writeMethods = {
     return newlineCount;
   },
 
-  /** Seal the active segment: rename to <room>.<NNNN>.jsonl, append manifest entry, and persist atomically.
-   *  Order: fsync active -> rename -> fsync dir -> write manifest (tmp+rename). A crash before the manifest update
-   *  simply leaves that segment without cached state so cold open rescans it without losing data. */
+  // The first rotation can leave a single numbered file after a crash.
+  // Publish its index before the rename. An early index with no matching
+  // segment is harmless. A failed index write leaves the active log usable.
   _sealSegment(room) {
     let size = 0;
     try { size = fs.statSync(room.file).size; } catch { return false; }
     if (size <= 0 || !this._fsyncFile(room.file, room._fileStamp)) return false;
-    if (!this._moveSegment(room, size)) return false;
+    const plan = this._planSegment(room, size);
+    if (!plan || (plan.first && !this._writeManifest(plan.first, { strict: true }))) return false;
+    if (!this._moveSegment(room, plan)) return false;
     this._fsyncDir(room.dir, { room });
-    this._writeManifest(room);
+    if (!plan.first) this._writeManifest(room);
     return true;
   },
 
-  // Both paths sync the original before renaming and the directory
-  // afterwards. Keep the rename and all in-memory changes in one turn.
-  _moveSegment(room, size) {
+  _planSegment(room, size) {
     const prevSeg = room.segs[room.segs.length - 1];
     const prevNum = prevSeg ? (typeof prevSeg.segmentNumber === "number" ? prevSeg.segmentNumber : prevSeg.n) : 0;
     const nextSegmentNumber = (Number.isInteger(prevNum) && prevNum >= 0 ? prevNum : room.segs.length) + 1;
     const name = `${room.id}.${String(nextSegmentNumber).padStart(4, "0")}.jsonl`;
     const dest = path.join(room.dir, name);
-    const state = !room._diskStateStale && room._diskState ? room._diskState : this._rebuildSegState(room);
+    // A known gap cannot be fixed by rescanning every earlier segment.
+    // The manifest can preserve the segment's location without a state.
+    let state = null;
+    if (canSaveState(room)) state = !room._diskStateStale && room._diskState ? room._diskState : this._rebuildSegState(room);
     const entry = {
       file: name,
       bytes: size,
       events: room._segLines >= 0 ? room._segLines : this._countLines(room.file),
       firstSeq: room._segFirstSeq || 0,
-      lastSeq: room._segLastSeq || state.maxSeq || 0,
+      lastSeq: room._segLastSeq || state?.maxSeq || 0,
       state,
     };
-    if (fs.existsSync(dest) || !sameVersion(room._fileStamp, fileStamp(room.file))) return false;
+    if (fs.existsSync(dest) || !sameVersion(room._fileStamp, fileStamp(room.file))) return null;
+    const first = room.segs.length ? null : {
+      id: room.id, dir: room.dir, rev: room.rev, metaExtra: room.metaExtra,
+      segs: [{ name, bytes: size }], _manifestEntries: [entry],
+    };
+    return { entry, dest, first, nextSegmentNumber };
+  },
+
+  // Both paths sync the original before renaming and the directory
+  // afterwards. Keep the rename and all in-memory changes in one turn.
+  _moveSegment(room, { entry, dest, first, nextSegmentNumber }) {
+    const { file: name, bytes: size } = entry;
+    if (first && (fs.existsSync(dest) || !sameVersion(room._fileStamp, fileStamp(room.file)))) return false;
     fs.renameSync(room.file, dest);
     room.segs.push({ segmentNumber: nextSegmentNumber, n: nextSegmentNumber, name, file: dest, bytes: size, stamp: fileStamp(dest) });
     room._observed = null;
@@ -561,6 +628,7 @@ const writeMethods = {
     const previous = room.dropped || 0;
     room.dropped = previous + removed;
     if (!previous) {
+      room._diskState = null;
       console.error("[store] retry buffer full, oldest records no longer persisted:", room.id);
       this._notifyCapState(room);
     }
@@ -582,12 +650,17 @@ const writeMethods = {
     this._retryBytes += room._retryCharge;
   },
 
-  // One timer per room. Neither a tool completion nor a snapshot read
-  // may restart the full write loop while a failed batch is waiting.
+  /**
+   * One timer per room. Neither a tool completion nor a snapshot read
+   * may restart the full write loop while a failed batch is waiting.
+   * @param {RetryRoom} room
+   * @returns {void}
+   */
   _retryLater(room, conflict = false) {
     if (this._budgetRetry(room) === false) return;
     const changed = !!room._writeConflict !== conflict;
     room._writeConflict = conflict;
+    this._retrying.add(room.id);
     room._writeFailures++;
     if (room._writeFailures === 1 || changed) this._notifyCapState(room);
     if (this._closing) return;
@@ -595,13 +668,15 @@ const writeMethods = {
     scheduleRetry(this, room, delay);
   },
 
+  /** @param {RetryRoom} room */
   _clearRetry(room) {
     this._retryBytes -= room._retryCharge;
     room._retryCharge = 0;
     room._syncPending = false;
-    clearTimeout(room.timer);
+    if (room.timer) clearTimeout(room.timer);
     room.timer = null;
     if (room._writeFailures) {
+      this._retrying.delete(room.id);
       room._writeFailures = 0;
       room._writeConflict = false;
       this._notifyCapState(room);
@@ -675,6 +750,9 @@ const writeMethods = {
     }
     // Retrying fsync must never append a second copy of page-cached data.
     if (room._syncPending || (sync && room._unsynced)) {
+      // A replay can leave an empty buffer awaiting its first fsync.
+      // Keep that obligation visible if a file check or fsync fails.
+      room._syncPending = true;
       try { prepareAppend(room, false); }
       catch (error) { return this._retryLater(room, error.code === "TRANSCRIPT_CHANGED"); }
       if (!this._fsyncFile(room.file, room._fileStamp)) return this._retryLater(room);
@@ -801,11 +879,14 @@ const writeMethods = {
   /** Reset room storage (called on session switch / branch jump): clear memory and disk, mint new rev, await seed.
    *  Returns false without mutating memory if truncating the old file fails so callers refuse to mix two generations. */
   reset(roomId) {
+    this.migrations.cancel(roomId);
+    this.sources.cancel(roomId);
     if (this._closed) return false;
     const room = this.rooms.get(roomId);
     if (room?._indexFailed) return this._isolateHistory(room);
     const dir = this._roomDir(roomId);
     const layout = this._layoutIn(roomId, dir);
+    if (layout.unclaimed) return false;
     const file = layout.active.file;
     try {
       // Clearing a generation also has one commit point. Until then all
@@ -911,9 +992,9 @@ const writeMethods = {
         // declaration, so the version gates engage instead of leaking ciphertext
         // to incapable viewers as if it were a message.
         if (!encMetaOf(room.metaExtra)) this._markEncUnknown(room);
-        this._pushEnvelope(room, event.message);
+        this._pushEnvelope(room, event.message, event.cid);
       } else {
-        this._pushMsg(room, event.message);
+        this._pushMsg(room, event.message, event.cid);
       }
       return room.seq;
     }
@@ -947,40 +1028,29 @@ const writeMethods = {
       }
       return room.seq;
     }
-    if (event.type === "remote_message_failed") {
-      this.markRemoteFailed(roomId, typeof event.text === "string" ? event.text : null, event.cid, event.enc === 1 ? event.h : null);
+    // A terminal receipt can be the only event that survives a reconnect.
+    // Settle only that identified echo, even when no message_end reached us.
+    if (event.type === "remote_message_failed" || event.type === "remote_message_canceled" ||
+        event.type === "remote_message_delivered") {
+      const id = cleanCid(event.cid);
+      if (id) this.settleRemote(roomId, id);
     }
     return 0;
   },
 
-  /** Declare (or replace) a room's enc meta (design section 5: the meta record
-   *  gains enc/ackFp/rckWrap). Takes effect in memory immediately; on disk it
-   *  rides the generation's next meta line — appended right away when the
-   *  current generation already has one (the scanner honors the latest meta
-   *  line), otherwise the first write of the generation carries it. rckWrap is
-   *  stored verbatim and never parsed or logged (opaque to the relay).
-   *  Phase 4 gate B (ACK-rotation design section 1.2): an ackFp TRANSITION
-   *  through this declaration path is refused — the stored wrap is the
-   *  room's only key pointer, and re-pointing it at another ACK orphans
-   *  the room's whole encrypted history. Legitimate transitions never come
-   *  through here: migration assigns metaExtra itself inside migrateRoom,
-   *  and the future room_key_rewrap channel must land its own store entry
-   *  point rather than weaken this guard. A stored meta without an ackFp
-   *  (the _markEncUnknown safety net) may still be completed by a
-   *  declaration, and same-ackFp re-declarations keep working as before. */
+  /** Install the first key pointer of an empty generation. A repeat
+   *  must be identical, including the opaque wrap. Only a verified
+   *  migration may replace existing records and their key together. */
   setEncMeta(roomId, declaration) {
     const cleaned = cleanEncMeta(declaration);
     if (!cleaned) return false;
     const room = this._room(roomId, { create: true });
-    if (!room) return false;
+    if (!room || room._indexing || room._indexFailed || room.indexPartial) return false;
     const stored = encMetaOf(room.metaExtra);
-    if (stored && stored.ackFp && stored.ackFp !== cleaned.ackFp) {
-      console.warn(`[store] refused enc meta ackFp transition (gate B): room=${roomId} ${stored.ackFp} -> ${cleaned.ackFp}`);
-      return false;
-    }
+    if (stored) return sameEncMeta(stored, cleaned);
+    if (room.msgCount || room.seq) return false;
     room.metaExtra = { ...(room.metaExtra || {}), ...cleaned };
     this._encProbeCache.delete(roomId);
-    if (stored && stored.ackFp === cleaned.ackFp && stored.rckWrap === cleaned.rckWrap) return true;
     if (room.metaWritten && this.persist && !room._indexing) {
       const metadataRecord = { k: "meta", seq: 0, rev: room.rev, headTruncated: room.headTruncated || undefined };
       Object.assign(metadataRecord, room.metaExtra);
@@ -1003,12 +1073,12 @@ const writeMethods = {
   /** Encrypted-generation migration (design section 5). The candidate history
    *  is verified against the trailer before staging. Keep the live room
    *  (including any buffered writes) intact until the replacement commits. */
-  migrateRoom(roomId, messages, trailer, meta, { hasLiveWriter = false } = {}) {
+  migrateRoom(roomId, messages, trailer, meta, { hasLiveWriter = false, snapshotBytes = Infinity, allowRotation = false } = {}) {
     const fail = (reason, extra) => ({ ok: false, reason, ...(extra || {}) });
     const room = this._room(roomId, { create: true });
     if (!room) return fail("bad_room");
-    if (room._indexFailed) return fail("history_incomplete");
-    if (room._indexing) return fail("indexing");
+    const problem = sourceProblem(room);
+    if (problem) return fail(problem);
     if (hasLiveWriter) return fail("live_writer");
     const cleaned = cleanEncMeta(meta);
     if (!cleaned) return fail("bad_enc_meta");
@@ -1016,20 +1086,30 @@ const writeMethods = {
         typeof trailer.lastHash !== "string" || !trailer.lastHash) {
       return fail("bad_trailer");
     }
-    const raw = Array.isArray(messages) ? messages : [];
-    const candidates = raw.filter((message) => message && typeof message.role === "string" && message.role !== "system");
-    if (!candidates.length || candidates.some((message) => !isEnvelope(message))) return fail("not_envelopes");
+    const candidates = Array.isArray(messages) ? messages : [];
+    if (!candidates.length || candidates.some((message) => !isEnvelope(message) || message.role === "system")) {
+      return fail("not_envelopes");
+    }
+    const current = encMetaOf(room.metaExtra);
+    if (current && (!allowRotation || current.ackFp === cleaned.ackFp)) return fail("already_encrypted");
+    if (this.migrations.jobs.has(roomId)) return fail("live_writer");
     const lastHash = candidates[candidates.length - 1].h;
     if (candidates.length !== trailer.msgCount || lastHash !== trailer.lastHash) {
       return fail("trailer_mismatch", { landed: { msgCount: candidates.length, lastHash } });
     }
+    // The trailer authenticates only the proposed set. A self-consistent
+    // suffix cannot authorize replacing the complete local mirror.
+    if (candidates.length < room.msgCount) return fail("history_incomplete");
     const next = this._newRoom(roomId, room.file);
     next.dir = room.dir;
     next.rev = newRev();
     next.metaExtra = cleaned;
     next._staging = true;
     try {
-      for (const message of candidates) this._pushEnvelope(next, message);
+      for (const message of candidates) {
+        if (entryBytes(this._pushEnvelope(next, message)) > snapshotBytes) return fail("snapshot_cap");
+      }
+      if (!this.persist && next.recent.length !== next.msgCount) return fail("file_cap");
       if (this.persist) {
         const data = Buffer.from(next.buf.join("\n") + "\n", "utf8");
         if (this.maxRoomFileBytes > 0 && data.length > this.maxRoomFileBytes) return fail("file_cap");
@@ -1045,6 +1125,11 @@ const writeMethods = {
       console.warn("[store] migration failed:", roomId, error.message);
       return fail("write_failed");
     }
+    return this._activateMigration(room, next);
+  },
+
+  _activateMigration(room, next) {
+    const roomId = room.id;
     next._staging = false;
     next.buf = [];
     next.bufBytes = 0;
@@ -1052,9 +1137,8 @@ const writeMethods = {
     this._clearRetry(room);
     this.rooms.set(roomId, next);
     this._encProbeCache.delete(roomId);
-    this._capProbeCache.delete(roomId);
     this._noteCapWarn(next);
-    return { ok: true, msgCount: candidates.length, lastHash };
+    return { ok: true, msgCount: next.msgCount, lastHash: next.lastMsgHash };
   },
 
   // ---------- Anchor queries, seed/append, pending remote ----------
@@ -1090,41 +1174,21 @@ const writeMethods = {
   /** Hashes of the latest max messages (oldest -> newest) for extension alignment.
    *  Falls back to reverse disk scan when checkpoint hot cache holds fewer than max items. */
   _tailHashes(room, max = 8) {
-    const wanted = Math.max(0, max);
-    if (!wanted || !room.msgCount) return [];
-    if (room._hashTail.length >= Math.min(wanted, room.msgCount)) return room._hashTail.slice(-wanted);
-    const newestFirst = [];
-    for (let entryIndex = room.recent.length - 1; entryIndex >= 0 && newestFirst.length < wanted; entryIndex--) {
-      const cacheEntry = room.recent[entryIndex];
-      if (!cacheEntry || cacheEntry.k !== "msg") continue;
-      if (typeof cacheEntry.h === "string") {
-        newestFirst.push(cacheEntry.h);
-        continue;
-      }
-      try {
-        newestFirst.push(hashOf(JSON.parse(entryJson(cacheEntry))));
-      } catch {
-        return [];
-      }
-    }
+    const wanted = Math.min(room.msgCount, Math.max(0, max));
+    if (!wanted) return [];
+    if (room._hashTail.length >= wanted) return room._hashTail.slice(-wanted);
+    let newestFirst;
+    try { newestFirst = cachedAnchors(room, wanted); }
+    catch { return []; }
     if (newestFirst.length < wanted && this.persist && !room._isolated) {
-      let before = room.recent.length ? room.recent[0].seq : Number.MAX_SAFE_INTEGER;
-      let budget = 8 * 1024 * 1024; // Cap fallback reverse reads at 8MB even if appendMessages asks for a large tail
-      while (newestFirst.length < wanted && budget > 0) {
-        const want = Math.max((wanted - newestFirst.length) * 8, 64);
-        const disk = this._scanBackSegs(room, before, want, budget, 0);
-        if (!disk.records.length) break;
-        for (const record of disk.records) {
-          if (record.k !== "msg") continue;
-          newestFirst.push(record.enc === 1 && typeof record.h === "string" ? record.h : hashOf(record.m));
-          if (newestFirst.length >= wanted) break;
-        }
-        budget -= disk.scanned || 0;
-        if (budget <= 0) break; // 8MB budget exhausted
-        const oldest = disk.records[disk.records.length - 1].seq;
-        if (oldest >= before) break;
-        before = oldest;
-      }
+      // Count only message anchors. Restarting at EOF for each batch of
+      // remote echoes would spend the 8 MiB budget on the same suffix.
+      const before = room.recent.length ? room.recent[0].seq : Number.MAX_SAFE_INTEGER;
+      visitReverse(this._segRanges(room), before, 0, 8 * 1024 * 1024, record => {
+        if (systemMessage(record)) return true;
+        newestFirst.push(record.enc === 1 && typeof record.h === "string" ? record.h : hashOf(record.m));
+        return newestFirst.length < wanted;
+      }, { messagesOnly: true });
     }
     newestFirst.reverse();
     return newestFirst;
@@ -1148,16 +1212,21 @@ const writeMethods = {
    *   - Continuation (head/tail anchors match) -> append only new messages after index N
    *   - Head-truncated snapshot -> locate hot-cache tail window in snapshot and append following items;
    *     if full tail misses, accept memory-suffix == snapshot-prefix (subject to minimum overlap + timestamp anchor)
-   *   - Otherwise (branch jump / switched session) -> reset and reseed (never merge!)
+   *   - Refuse incomplete snapshots that cannot prove continuity. Only
+   *     a complete snapshot can replace the branch after a session switch.
    *  Returns {seeded, merged, reset, baseSeq, items} where items are appended JSON strings for incremental broadcast. */
   seedOrMerge(roomId, messages, { truncated = false, keepLive = false } = {}) {
     const none = { seeded: 0, merged: 0, reset: false, baseSeq: 0, items: [] };
-    if (!Array.isArray(messages) || !messages.length) return none;
+    const conflict = { ...none, reason: "history_conflict" };
+    if (!Array.isArray(messages) || !messages.length) return truncated ? conflict : none;
     const room = this._room(roomId, { create: true });
     if (!room) return none;
     // Indexing in flight: anchors do not exist yet, so queue the full seed for replay once indexing completes.
     if (this._journalIfIndexing(room, { op: "seed", messages, truncated, keepLive })) return none;
     const incoming = messages.filter((message) => message && typeof message.role === "string" && message.role !== "system");
+    if (truncated && (incoming.length !== messages.length || room._indexFailed || room.indexPartial || room.resetFailed)) {
+      return conflict;
+    }
     if (!incoming.length) return none;
 
     if (room._indexFailed && !room._isolated) this._isolateHistory(room);
@@ -1177,13 +1246,12 @@ const writeMethods = {
     if (truncated) {
       // Align only messages. The saved tail survives large records that could not fit in the checkpoint.
       // Never match on the last hash alone because custom/summary hashes omit timestamps and collide easily.
-      const tail = [];
-      for (const cacheEntry of room.recent) {
-        if (cacheEntry.k !== "msg") continue;
-        if (typeof cacheEntry.h === "string") { tail.push(cacheEntry.h); continue; }
-        try { tail.push(anchorOf(JSON.parse(entryJson(cacheEntry)))); } catch { tail.length = 0; break; }
-      }
-      if (room._hashTail.length > tail.length) tail.splice(0, tail.length, ...room._hashTail);
+      // At most M messages can overlap. Keep one extra to distinguish a
+      // suffix from the entire tail so the minimum-overlap rule still applies.
+      let tail;
+      try { tail = cachedAnchors(room, M + 1).reverse(); }
+      catch { tail = []; }
+      if (room._hashTail.length > tail.length) tail = room._hashTail;
       if (tail.length) {
         const incomingHash = incoming.map((message) => anchorOf(message));
         const tailLength = tail.length;
@@ -1208,11 +1276,6 @@ const writeMethods = {
             for (let messageIndex = 0; messageIndex < overlap; messageIndex++) if (hashPinsTimestamp(incoming[messageIndex])) { pinned = true; break; }
             if (overlap >= TRUNC_FALLBACK_MIN_OVERLAP && pinned) {
               appendFrom = overlap;
-            } else {
-              console.warn(
-                `[store] room ${roomId} truncated snapshot fallback overlap insufficient (${overlap} item(s), ` +
-                  `timestampAnchor=${pinned ? "yes" : "no"}): resetting and reseeding`,
-              );
             }
             break;
           }
@@ -1227,7 +1290,7 @@ const writeMethods = {
     }
 
     if (appendFrom < 0) {
-      if (truncated) console.warn(`[store] room ${roomId} truncated snapshot could not align tail anchor: resetting and reseeding`);
+      if (truncated) return conflict;
       if (this.persist && !room._indexFailed) return this._replaceBranch(room, incoming, truncated, keepLive);
       if (!this.reset(roomId)) {
         // Old file truncation failed: never append a new generation onto the old file.
@@ -1272,7 +1335,6 @@ const writeMethods = {
     next._isolated = !saved;
     this.rooms.set(room.id, next);
     this._encProbeCache.delete(room.id);
-    this._capProbeCache.delete(room.id);
     if (tooLarge) this._markFileCapped(next);
     else if (!saved) {
       next._pendingPublish = true;
@@ -1317,25 +1379,29 @@ const writeMethods = {
     if (room._indexFailed && !room._isolated) return { ok: false, reason: "history_incomplete" };
     // Refuse appends after a failed reset so the extension switches to a full seed (which retries reset first).
     if (room.resetFailed) return { ok: false, reason: "reset_failed" };
-    // Indexing in flight: queue for replay against real anchors without triggering a spurious full snapshot.
+    // Revision checks must run against the real indexed record, including
+    // when this operation is replayed out of the indexing journal.
     if (this._journalIfIndexing(room, { op: "append", base, messages })) {
       return { ok: true, seeded: 0, merged: 0, reset: false, baseSeq: 0, items: [] };
     }
-    const count = Number(base && base.count);
-    const hash = base && base.hash ? String(base.hash) : null;
+    if (!base?.rev || base.rev !== room.rev) return { ok: false, reason: "history_conflict" };
+    const count = base.count;
+    const hash = typeof base.hash === "string" ? base.hash : null;
     const incoming = (Array.isArray(messages) ? messages : []).filter((message) => message && typeof message.role === "string" && message.role !== "system");
-    const fail = () => ({ ok: false, reason: `anchor mismatch (relay ${room.msgCount}/${room.lastMsgHash}, extension ${count}/${hash})` });
-    if (!Number.isInteger(count) || count < 0 || count > room.msgCount) return fail();
+    const fail = () => ({ ok: false, reason: "anchor_mismatch" });
+    if (!Number.isSafeInteger(count) || count <= 0 || count > room.msgCount ||
+        !hash || !Array.isArray(messages) || incoming.length !== messages.length) return fail();
     if (count === room.msgCount) {
-      if (count > 0 && hash !== room.lastMsgHash) return fail();
+      if (hash !== room.lastMsgHash) return fail();
       return { ok: true, ...this._appendFrom(room, incoming, 0) };
     }
     const landedSinceAsk = room.msgCount - count;
     if (incoming.length < landedSinceAsk) return fail();
-    // Verify the entire k-message overlap, not just the last hash (avoids colliding custom entries).
-    const tail = this._tailHashes(room, landedSinceAsk);
-    if (tail.length !== landedSinceAsk) return fail();
-    for (let tailIndex = 0; tailIndex < landedSinceAsk; tailIndex++) if (anchorOf(incoming[tailIndex]) !== tail[tailIndex]) return fail();
+    // Live events may have advanced the tail after the query. Check the
+    // original boundary as well as every event that landed after it.
+    const tail = this._tailHashes(room, landedSinceAsk + 1);
+    if (tail.length !== landedSinceAsk + 1 || tail[0] !== hash) return fail();
+    for (let i = 0; i < landedSinceAsk; i++) if (anchorOf(incoming[i]) !== tail[i + 1]) return fail();
     return { ok: true, ...this._appendFrom(room, incoming, landedSinceAsk) };
   },
 
@@ -1356,32 +1422,37 @@ const writeMethods = {
   },
 
   /** Drop the i-th pending remote echo from replay and persist a drop line (survives restarts). */
-  _dropRemote(room, pendingIndex) {
+  _dropRemote(room, pendingIndex, persist = true) {
     const sequenceNumber = room.pendingRemotes[pendingIndex].seq;
     room.pendingRemotes.splice(pendingIndex, 1);
     if (room.superseded.has(sequenceNumber)) return true;
     room.superseded.add(sequenceNumber);
     this._trimSuperseded(room);
-    this._writeLine(room, JSON.stringify({ k: "drop", seq: 0, ref: sequenceNumber }));
+    if (persist) this._writeLine(room, JSON.stringify({ k: "drop", seq: 0, ref: sequenceNumber }));
     return true;
   },
 
-  /** Supersede a remote echo with pi's user message (FIFO on duplicate text so queued copies remain). */
-  _supersedeRemote(room, text) {
-    const pendingIndex = room.pendingRemotes.findIndex((pendingRemote) => typeof pendingRemote.text === "string" && remoteEchoMatches(pendingRemote.text, text));
-    return pendingIndex >= 0 ? this._dropRemote(room, pendingIndex) : false;
+  // A receipt can survive a crash that loses its buffered drop line.
+  // Restore the batch in one pass, in order with writes arriving during
+  // indexing. Do not mutate a different owner or a partial index.
+  settleRestored(roomId, ids, current) {
+    if (!ids.size || !current()) return;
+    const room = this._room(roomId);
+    if (!room || room._indexFailed || room.indexPartial) return;
+    if (this._journalIfIndexing(room, { op: "settleRestored", ids, current })) return;
+    for (let i = room.pendingRemotes.length - 1; i >= 0; i--) {
+      const candidate = room.pendingRemotes[i];
+      if (candidate.cid && ids.has(candidate.cid)) this._dropRemote(room, i);
+    }
   },
 
-  /** Enc rooms (live path): same FIFO supersede as _supersedeRemote, keyed on h. */
-  _supersedeRemoteByH(room, contentHash) {
-    const pendingIndex = room.pendingRemotes.findIndex((pendingRemote) => pendingRemote.enc === 1 && pendingRemote.h === contentHash);
-    return pendingIndex >= 0 ? this._dropRemote(room, pendingIndex) : false;
+  settleRemote(roomId, cid) {
+    const id = cleanCid(cid);
+    return id ? this.markRemoteFailed(roomId, null, id) : false;
   },
 
-  /**
-   * Remote injection failed: remove its echo from replay so resubscribing does not make it look delivered.
-   * When cid is provided, match strictly by cid; legacy extensions without cid fall back to latest matching text.
-   */
+  // The unkeyed forms remain available for old local store records only.
+  // Network handlers must use settleRemote with a validated cid.
   markRemoteFailed(roomId, text, cid, h) {
     const room = this.rooms.get(roomId);
     if (!room) return false;
@@ -1404,30 +1475,40 @@ const writeMethods = {
 
   // ---------- Cleanup / eviction / shutdown flush ----------
 
+  /** @param {string} roomId @param {import("./removal").Scope} [options] */
   drop(roomId, options) {
     return this.dropMany([roomId], options).has(roomId);
   },
 
+  /** @param {Iterable<string>} roomIds @param {import("./removal").Scope} [options] */
   dropMany(roomIds, options) {
     return removal.dropMany(this, roomIds, options);
   },
 
-  /** Any data, checkpoint, manifest or unfinished replacement in scope. */
+  /** Any data, checkpoint, manifest or unfinished replacement in scope.
+   * @param {string} roomId @param {import("./removal").Scope} [options] */
   roomFileExists(roomId, { deviceId } = {}) {
     if (!safeRoomId(roomId)) return false;
     return removal.discover(this, new Set([roomId]), deviceId).has(roomId);
   },
 
+  /** @param {string} roomId */
   hasPendingWrites(roomId) {
     const room = this.rooms.get(roomId);
-    return !!(room && (room.buf.length || room._syncPending || room._indexing || room._journal?.length || room._writeFailures));
+    return !!(room && (room.buf.length || room._syncPending || room._unsynced || room._pendingPublish ||
+      room._indexing || room._journal?.length || room._writeFailures));
   },
 
   flushAll({ sync = true } = {}) {
     for (const room of this.rooms.values()) this._flush(room, { sync, force: true });
   },
 
-  /** Memory eviction: flush and drop rooms idle beyond maxIdleMs when keep(id) is false (files remain on disk). */
+  /**
+   * Flush and drop idle rooms from memory. Their files remain on disk.
+   * @param {number} maxIdleMs
+   * @param {(id: string) => boolean} [keep]
+   * @returns {number}
+   */
   evictIdle(maxIdleMs, keep = () => false) {
     const cutoff = Date.now() - maxIdleMs;
     let evicted = 0;
@@ -1440,7 +1521,6 @@ const writeMethods = {
       if (room.timer) { clearTimeout(room.timer); room.timer = null; }
       this.rooms.delete(roomId);
       this._roomDirs.delete(roomId);
-      this._capProbeCache.delete(roomId);
       this._encProbeCache.delete(roomId);
       evicted++;
     }
@@ -1497,12 +1577,15 @@ const writeMethods = {
     const indexing = !!room._indexing;
     const encFields = this._snapEncFields(room);
     const capFields = this._snapCapFields(room);
+    let full;
     if (!indexPartial && !indexing && since && since.rev === room.rev && Number.isInteger(since.seq) && since.seq >= 0 && since.seq <= room.seq) {
       const delta = this._collect(room, { after: since.seq, limit, maxBytes });
       if (!delta.truncated) return { rev: room.rev, seq: room.seq, truncated: false, delta: true, baseSeq: since.seq, items: delta.items, ...(encFields || {}), ...(capFields || {}) };
-      // Delta exceeded safety caps (offline too long): fall back to full snapshot.
+      // Both scans start at the newest record. A limit stops them at the
+      // same item, but a gap can still have readable history before since.
+      if (delta.limited) full = delta;
     }
-    const full = this._collect(room, { after: 0, limit, maxBytes });
+    full ??= this._collect(room, { after: 0, limit, maxBytes });
     const truncated = full.truncated || room.headTruncated || indexPartial || indexing;
     if (full.truncated) {
       console.warn(`[store] room ${room.id} snapshot truncated: delivered ${full.items.length} items (hit ${limit} items / ${Math.round(maxBytes / 1048576)}MB cap)`);
@@ -1539,19 +1622,33 @@ const writeMethods = {
       bytes = total;
       return true;
     };
-    let truncated = false;
-    // Track distinct seq numbers for gap detection so duplicate records never mask a missing seq.
-    const covered = new Set();
+    let limited = false;
+    // A normal snapshot is one descending range. After the first gap,
+    // count distinct IDs outside that range so duplicates cannot mask it.
+    let contiguous = 0;
+    let sparse;
+    const cover = seq => {
+      if (!sparse && seq === room.seq - contiguous) {
+        contiguous++;
+        return true;
+      }
+      if (seq <= room.seq && seq > room.seq - contiguous) return false;
+      sparse ??= new Set();
+      if (sparse.has(seq)) return false;
+      sparse.add(seq);
+      return true;
+    };
+    const incomplete = () => contiguous + (sparse?.size || 0) < room.seq - after;
     const cache = room.recent;
     let cacheIndex = cache.length - 1;
     for (; cacheIndex >= 0; cacheIndex--) {
       const cacheEntry = cache[cacheIndex];
       if (cacheEntry.seq <= after) break;
-      covered.add(cacheEntry.seq);
+      cover(cacheEntry.seq);
       if (!this._deliverable(room, cacheEntry)) continue;
-      if (!pick(cacheEntry)) { truncated = true; break; }
+      if (!pick(cacheEntry)) { limited = true; break; }
     }
-    const needDisk = this.persist && !room._isolated && !truncated && cacheIndex < 0 && (cache.length ? cache[0].seq : room.seq + 1) > after + 1;
+    const needDisk = this.persist && !room._isolated && !limited && cacheIndex < 0 && (cache.length ? cache[0].seq : room.seq + 1) > after + 1;
     if (needDisk) {
       const before = cache.length ? cache[0].seq : Number.MAX_SAFE_INTEGER;
       // Only deliverable messages consume the item and byte budgets.
@@ -1560,25 +1657,22 @@ const writeMethods = {
       const budget = snapshotReadLimit(maxBytes, room.recentBytes);
       try {
         visitReverse(this._segRanges(room), before, after, budget, record => {
-          if (covered.has(record.seq)) return true;
-          covered.add(record.seq);
-          const ignored = record.k === "remote" ? room.superseded.has(record.seq) : record.m?.role === "system";
+          if (!cover(record.seq)) return true;
+          const ignored = record.k === "remote" ? room.superseded.has(record.seq) : systemMessage(record);
           if (!ignored && !pick(this._entryFromRecord(record, record._line))) {
-            truncated = true;
+            limited = true;
             return false;
           }
-          return covered.size < room.seq - after;
+          return incomplete();
         });
       } catch (error) {
-        truncated = true;
         picked.length = cached;
         console.warn("[store] could not read earlier history, preserving recent messages:", room.id, error.message);
+        return { items: picked.reverse(), truncated: true, limited: false };
       }
     }
     // Fallback: fewer distinct seqs than the span length indicates a gap; report truncated so the UI knows.
-    if (!truncated && covered.size < room.seq - after) truncated = true;
-    picked.reverse();
-    return { items: picked, truncated };
+    return { items: picked.reverse(), truncated: limited || incomplete(), limited };
   },
 
   /** Legacy helper: returns parsed messages (for tests/debug; relay hot path uses snapshot()). */
@@ -1587,6 +1681,6 @@ const writeMethods = {
     if (!snapshot) return { messages: [], truncated: false };
     return { messages: JSON.parse("[" + snapshot.items.join(",") + "]"), truncated: snapshot.truncated };
   },
-};
+});
 
 module.exports = writeMethods;

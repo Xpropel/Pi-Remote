@@ -3,9 +3,6 @@ import { cn } from "@/lib/utils"
 import { resolveMarks, SYNTAX_COLOR, tokenize, type SyntaxLang, type SyntaxLine, type TokenizeOptions } from "./syntax"
 import type { DiffMark } from "./types"
 
-export { resolveMarks, SYNTAX_COLOR, tokenize, tokenizeLines } from "./syntax"
-export type { SyntaxKind, SyntaxLang, SyntaxLine, SyntaxToken, TokenizeOptions } from "./syntax"
-
 export interface SyntaxTokensProps {
   /** Tokens for one line (an item from tokenize / tokenizeLines) */
   tokens: SyntaxLine

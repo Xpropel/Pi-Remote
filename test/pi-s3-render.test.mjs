@@ -211,6 +211,22 @@ describe("PiProse streaming char-by-char render (react-dom/server)", () => {
     assert.equal(findAll(tree, isCodeBlock).length, 1)
   })
 
+  test("streaming rich lists match the single final Markdown list including separators and file references", () => {
+    for (const start of [undefined, 0, 1, 17]) {
+      const marker = i => start === undefined ? "-" : (i + start) + "."
+      const rows = Array.from({ length: 65 }, (_, i) =>
+        marker(i) + " **更新 " + i + "** · Review _pending_ changes in `src/report.ts:19` and [notes](docs/release.md#L7).")
+      const markdown = rows.join("\r\n")
+      const final = proseHtml({ markdown })
+      const live = text => proseHtml({ markdown: text, streaming: true })
+      assert.equal(live(markdown), final)
+      assert.equal(live(markdown + "\r\n" + marker(rows.length) + " "), final)
+      assert.equal((final.match(/<(?:ul|ol)[ >]/g) ?? []).length, 1)
+      assert.equal((final.match(/<li>/g) ?? []).length, rows.length)
+      if (start !== undefined && start !== 1) assert(final.includes('<ol start="' + start + '">'))
+    }
+  })
+
   test("links: incomplete URL renders link text only without href; becomes a real link once complete without shifting text", () => {
     const at = (s) => parse(proseHtml({ markdown: s, streaming: true }))
     for (const s of ["See [do", "See [docs]", "See [docs](", "See [docs](https:/"]) {
@@ -241,6 +257,34 @@ describe("PiProse streaming char-by-char render (react-dom/server)", () => {
     assert.equal(textOf(find(open, part("code-head"))), "Python")
     const closed = find(at("Intro\n\n```python\nprint(1)\n```\n\nAfter"), isCodeBlock)
     assert.equal(textOf(find(closed, part("code-head"))), "Python")
+  })
+
+  test("a collapsed code fence keeps only the visible lines and peek in the DOM", () => {
+    const rows = Array.from({ length: 2400 }, (_, i) => "const 结果" + i + ' = "✅";')
+    const render = (count, streaming) => {
+      const code = rows.slice(0, count).join("\n")
+      const markdown = "```js\n" + code + (streaming ? "" : "\n```")
+      return find(parse(proseHtml({ markdown, streaming })), isCodeBlock)
+    }
+    for (const streaming of [true, false]) {
+      const short = render(12, streaming)
+      assert.equal(find(short, part("card-foot")), null)
+      assert.equal(textOf(find(short, n => n.tag === "code")), rows.slice(0, 12).join("\n"))
+      const peek = render(13, streaming)
+      const long = render(rows.length, streaming)
+      assert.equal(textOf(find(long, n => n.tag === "code")), rows.slice(0, 13).join("\n"))
+      assert.equal(find(long, part("card-foot")).attrs["aria-expanded"], "false")
+      assert.equal(serialize(long), serialize(peek))
+    }
+  })
+
+  test("a very long line stays complete and selectable without per-token DOM", () => {
+    const code = 'const 内容 = "文字💬", '.repeat(3000)
+    const fence = find(parse(proseHtml({ markdown: "```js\n" + code + "\n```" })), isCodeBlock)
+    const line = find(fence, n => n.tag === "code")
+    assert.equal(textOf(line), code)
+    assert.equal(findAll(line, n => n.tag === "span").length, 0)
+    assert.equal(find(fence, part("card-foot")), null)
   })
 
   test("cut replies close unclosed formatting; completed replies stay verbatim", () => {

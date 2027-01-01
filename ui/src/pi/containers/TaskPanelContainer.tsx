@@ -1,4 +1,5 @@
-import { PiTaskPanel, PiTaskRows, taskProgress } from "@/components/pi/conversation/PiTaskPanel"
+import { PiTaskPanel, PiTaskRows } from "@/components/pi/conversation/PiTaskPanel"
+import { taskProgress } from "@/pi/model/tray"
 import { PiSheet } from "@/components/pi/shared"
 import { PI_UI_IDS, type PiContainerProps } from "./types"
 import { t, tpl } from "../../i18n/index.ts"

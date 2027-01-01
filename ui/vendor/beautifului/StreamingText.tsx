@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 /* ─────────────────────────────────────────────────────────
  * STREAMING TEXT
@@ -118,20 +118,24 @@ export default function StreamingText({
   const l = { ...DEFAULT_LABELS, ...labels };
   const [count, setCount] = useState(0);
   const [sourcesOpen, setSourcesOpen] = useState(false);
-  const done = count >= content.length;
+  const length = content.length;
+  const done = count >= length;
+  const completed = useRef(false);
+  const notifyDone = useEffectEvent(() => onDone?.());
 
   useEffect(() => {
     if (done && !loop) {
-      onDone?.();
+      if (!completed.current) {
+        completed.current = true;
+        notifyDone();
+      }
       return;
     }
-    const t = setTimeout(
-      () => setCount((c) => (c >= content.length ? 0 : c + 1)),
-      done ? HOLD_MS : WORD_MS,
-    );
-    return () => clearTimeout(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [count, done, loop]);
+    completed.current = false;
+    if (!length) return;
+    const timer = setTimeout(() => setCount(done ? 0 : count + 1), done ? HOLD_MS : WORD_MS);
+    return () => clearTimeout(timer);
+  }, [count, done, length, loop]);
 
   return (
     <div className={fill ? "w-full" : "min-h-[15.5rem] w-full max-w-95"}>
@@ -156,6 +160,8 @@ export default function StreamingText({
       {/* action icons row */}
       <div
         className="mt-2 flex items-center gap-0.5 transition-opacity duration-400"
+        inert={!done}
+        aria-hidden={!done}
         style={{ opacity: done ? 1 : 0, pointerEvents: done ? "auto" : "none" }}
       >
         {ACTION_ICONS.map((icon, i) => (
@@ -192,6 +198,8 @@ export default function StreamingText({
       </div>
 
       <div
+        inert={!done || !sourcesOpen}
+        aria-hidden={!done || !sourcesOpen}
         className="grid transition-[grid-template-rows,opacity] duration-300"
         style={{
           gridTemplateRows: done && sourcesOpen ? "1fr" : "0fr",
@@ -221,6 +229,8 @@ export default function StreamingText({
       {/* follow-ups */}
       <div
         className="mt-2.5 transition-opacity duration-400"
+        inert={!done}
+        aria-hidden={!done}
         style={{ opacity: done ? 1 : 0, pointerEvents: done ? "auto" : "none" }}
       >
         <p className="text-[12px] font-medium text-ink-2">{l.followUps}</p>

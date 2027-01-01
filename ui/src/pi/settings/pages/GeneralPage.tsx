@@ -2,9 +2,9 @@
  * Settings > General (design book section 3, v3 final).
  *
  * Status breakdown:
- *   ○ Local prefs (start view / persistent search / language / send key / auto-scroll / auto-archive / two voice options)
+ *   ○ Local prefs (start view / persistent search / language / send key / auto-scroll / auto-archive / voice options)
  *     write immediately to local storage and update UI;
- *   ● Interjection delivery / follow-up delivery / auto-resize images: device-side pi settings written to global settings.json via settings_set;
+ *   ● Interjection delivery / follow-up delivery / auto-resize images: device-side pi settings written to global settings.json via profile.update;
  *     requires restarting pi to apply, success toast includes reloadHint;
  *   ● Connection status / server URL / diagnostics / re-pair: backed by live relay.
  *   ◌ No reserved items on this page.
@@ -20,10 +20,11 @@ import { serverDisplayName } from "@/pi/model/serverName"
 import { relayDisplayHostFromUrl, relayHttpBaseFromUrl } from "@/relay/relayEndpoint"
 import { switchDisplayStateOf } from "@/pi/model/switchSync"
 import type { PiApprovalGateTier } from "@/pi/model/prefs"
-import { useSettings } from "../SettingsContext"
+import { useSettings } from "../useSettings"
 import {
   SETTINGS_AUTO_ARCHIVE,
   SETTINGS_LANGUAGES,
+  DICTATION_OPTIONS,
   type SettingsDeliveryMode,
   type SettingsLanguage,
   type SettingsSendKey,
@@ -42,8 +43,9 @@ import { readOnlyHintOf, useSettingsDocument, useSettingsWriter } from "./settin
 import { SettingsWriteNote } from "./settingsWriteFeedback.tsx"
 import { settingsPiRestartBannerOf } from "./settingsPiRestart.ts"
 import { settingsPiUpdateRowOf } from "./settingsPiUpdate.ts"
-import { SettingsPiRestartDialog, useSettingsPiRestart } from "./useSettingsPiRestart.tsx"
-import { SettingsPiUpdateDialog, useSettingsPiUpdate } from "./useSettingsPiUpdate.tsx"
+import { SettingsPiRestartDialog, SettingsPiUpdateDialog } from "./SettingsPiDialogs.tsx"
+import { useSettingsPiRestart } from "./useSettingsPiRestart.ts"
+import { useSettingsPiUpdate } from "./useSettingsPiUpdate.ts"
 import { DesktopSttSettingsRows } from "./SttSection.tsx"
 import { DesktopPiRemoteRuntimeGroup } from "./PiRemoteRuntimeSection.tsx"
 import {
@@ -134,6 +136,8 @@ export function GeneralPage() {
   // intent unconditionally -- the switchSync push effects send it only
   // where it deviates from the device baseline.
   const switchesPending = relay.switchSyncView.mode === "pending" && !!relay.roomId
+  const gateDisabled = switchesPending || !relay.roomId || !!relay.lazySession || !relay.authed || !relay.online ||
+    !relay.browserOnline || relay.adminAccess === "required"
   // D-1: without a usable viewer identity no device report can ever
   // reach this viewer, so the pending state would never resolve and the
   // local values rendered under it would masquerade as device truth
@@ -142,7 +146,7 @@ export function GeneralPage() {
   // with an identity, the pending behavior above stays exactly as-is.
   const identityRequired = switchDisplayStateOf(relay.switchSyncView, relay.viewerIdentity) === "identity-required"
   const document = useSettingsDocument(relay)
-  const writer = useSettingsWriter(relay)
+  const writer = useSettingsWriter(relay, document)
   const connected = relay.authed && relay.browserOnline
   const connectionText = connected ? tpl`Connected · ${serverDisplayName(relay.serverName, hostname(relay.relayUrl))}` : relay.browserOnline ? t("Not connected") : t("Browser offline")
   const dictationKeys = prefs.dictationShortcut.split(/\s+\+\s+/).filter(Boolean)
@@ -168,7 +172,7 @@ export function GeneralPage() {
         act.notify(text)
         return
       }
-      const httpBase = relayHttpBaseFromUrl(relay.relayUrl || "")
+      const httpBase = relayHttpBaseFromUrl(relay.transportUrl ?? relay.relayUrl ?? "")
       const probeUrl = httpBase ? `${httpBase}/healthz` : "/"
       const res = await fetch(probeUrl, { method: httpBase ? "GET" : "HEAD", cache: "no-store" })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
@@ -320,7 +324,7 @@ export function GeneralPage() {
             <SettingsSwitch
               label={t("Tool execution approval gate")}
               checked={conversation.approvalGate}
-              disabled={switchesPending}
+              disabled={gateDisabled}
               onChange={(checked) => writeConversation({ approvalGate: checked })}
             />
           )}
@@ -336,7 +340,7 @@ export function GeneralPage() {
           <SettingsRadioGroup
             label={t("Which tools should the approval gate ask about?")}
             tooltip={t("When “Ask only about listed tools” is selected, the specific tool list is managed by the device-side extension configuration.")}
-            disabled={switchesPending}
+            disabled={gateDisabled}
             value={conversation.approvalGateTier}
             options={APPROVAL_TIER_OPTIONS}
             onChange={(value) => writeConversation({ approvalGateTier: value })}
@@ -352,6 +356,12 @@ export function GeneralPage() {
             onChange={(checked) => act.setPref("speechToText", checked)}
           />
         </SettingsRow>
+        <SettingsSelect
+          label={t("Dictation language")}
+          value={prefs.dictationLanguage}
+          options={DICTATION_OPTIONS}
+          onChange={value => act.setPref("dictationLanguage", value)}
+        />
         <SettingsRow title={t("Dictation shortcut")}>
           <SettingsShortcutCapture
             label={t("Dictation shortcut")}
@@ -396,7 +406,7 @@ export function GeneralPage() {
         relay={relay}
         document={document}
         platform={relay.selectedDevice?.platform ?? null}
-        notify={act.notify}
+        writer={writer}
       />
 
       <GeneralRestartGroup relay={relay} notify={act.notify} onOpenDevices={() => setPage("devices")} />

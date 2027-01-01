@@ -1,71 +1,54 @@
-# `usage.activity.v1` (Settings "Usage Activity" Data Protocol, P10)
+# Personal activity reports
 
-> Single source of truth: `caps["usage.activity.v1"]` and `limits.usage*` in `protocol/v4.json`.
-> After changing the protocol, run `node protocol/sync.cjs` (syncs `relay/protocol.json` and the extension's PROTOCOL block),
-> then run `test/usage-contract.test.mjs` / `test/usage-relay.test.mjs`.
+In protocol 5 a viewer can read aggregated usage for a single computer. The [data API](../DOC/personal-data-api.md) defines framing and cancellation. [personal.mts](personal.mts) defines `UsageParams`, `Usage` and `UsageSnapshot`. The separate team service applies its own project permissions.
 
-## 1. Pipeline
+## Request and response
 
-```
-pi session jsonl (local on device) -> extension aggregate scan
-  -> usage_snapshot (extension -> relay)
-  -> relay validation + cache keyed by account+device
-  -> usage_get (viewer -> relay) -> usage_refresh (relay -> extension) -> usage_snapshot (relay -> viewer)
-  -> rendered by UI useUsageActivity()
+Read `deviceId` and `accessRevision` together from the current roster. Send a query on the authenticated viewer socket.
+
+```json
+{"type":"query","id":"activity_1","op":"usage.get","params":{"deviceId":"desk","accessRevision":"0123456789abcdef0123456789abcdef"}}
 ```
 
-- Single data source: local `PI_CODING_AGENT_DIR|~/.pi/agent` + `/sessions/<project>/<session>.jsonl` on the device;
-  do not mix relay room records (they are a subset of the same data and mixing would double-count).
-- Semantics: bucketed by local calendar day; only `role=user` counts toward user messages; `totalTokens` = API processing volume (context re-reported each turn),
-  so UI labels must say "Token activity/usage" only; **never read, transmit, or display monetary cost**; send aggregate counts only, with no message bodies, titles, cwds, or paths.
-- Snapshot shape is defined in `ui/src/pi/usage/types.ts` (`UsageSnapshotV1`); the extension mirror type is guarded against drift by tests.
-- `summary.peaks` semantics: `tokens` = day with max **totalTokens** in the snapshot window; `messages` = day with max **user message count**
-  (counting `role=user` only, not assistant -- matches the "most active day" design and the `real-expected.json` ledger).
+- The optional `force:true` bypasses a fresh relay cache entry. Concurrent reads can still share one scan.
+- An `ok:true` result has `data.deviceId` and `data.available`. A full response carries `snapshot`, `snapshotId`, `receivedAt` and `stale`. Show the coverage and date of a partial report. An unavailable response has a `reason` such as `device_offline` or `timeout`. Do not turn missing data into zero usage.
+- Handle an `ok:false` result separately. On an access change, remove the old report from the viewer and refresh the roster.
+- To stop reading, send `{"type":"cancel","id":"activity_1","op":"usage.get"}`. The last cancellation withdraws the computer request. A reply to an obsolete request cannot update the report.
 
-## 2. Frames
+### Conditional reads
 
-| Direction | Frame | Fields |
-|---|---|---|
-| viewer -> relay | `usage_get` | `deviceId` (required, device under this account), `requestId` (viewer-generated, echoed verbatim in response), `force?` (`true` = bypass relay cache, Settings refresh button) |
-| relay -> extension | `usage_refresh` | `deviceId`, `requestId` (relay-generated) |
-| extension -> relay | `usage_snapshot` | `deviceId`, `requestId?`, `snapshot` (`UsageSnapshotV1`) |
-| relay -> viewer | `usage_snapshot` | `deviceId`, `requestId?`, `available`, `reason?`, `snapshot?`, `receivedAt?`, `stale?` |
+Keep at most the last validated report in memory for the current connection, computer and access revision. To reopen that report, include its `snapshotId` as `params.ifSnapshotId`. The relay checks the current permission and computer state again. A hit returns `unchanged: true` and the current freshness without any `snapshot` body. A miss returns the complete report when available. For example, a hit can now be stale if the computer just went offline.
 
-- When `available=false`, `reason` ∈ `no_data | device_offline | unsupported | timeout | stale`; the UI renders an empty state with a short reason instead of throwing an error.
-- Relay cache freshness window is 5 min (`USAGE_CACHE_TTL_MS`); the relay only sends `usage_refresh` when expired or `force` is set.
-  Concurrent requests for the same device coalesce into a single refresh, and all waiting viewers receive the same snapshot.
-- **Request ID reconciliation (low-22)**: while the relay has a pending refresh, `usage_snapshot` must echo the matching
-  `requestId` (`relayRequestId` sent in `usage_refresh`) to settle it. Snapshots with a missing or mismatched ID
-  are treated as late/unsolicited pushes and **neither settle the request nor update the cache** (otherwise an old snapshot could overwrite a freshly triggered `force` refresh).
-  When there are no waiters, unsolicited snapshots pushed by the device may still warm the relay cache.
-- **Connection basis for `stale` (low-21)**: on a cache hit, `stale` checks the connection capable of refreshing usage
-  (the extension room connection declaring `usage.activity.v1`, `usageConnOf`), not the attach window's
-  `dev.conn`. If attach is online without usage capability, `stale:true` is still set.
-- Relay validation cross-checks `summary` against `days` (low-23): `totals` is the trailing 30-day subset and must be
-  <= the full `days` sum; `peaks` dates must exist in `days` and not exceed the single-day maximum (messages peak upper bound uses
-  user+assistant combined), and `streaks.current <= longest`. Mismatched snapshots are rejected in full.
-- Device offline / roster lost after relay restart: return `available:true + stale:true` if cached; otherwise return `device_offline`/`no_data`.
-- Snapshot <= 256KB (`usageSnapshotMaxBytes`); days <= 400; models <= 8; oversized snapshots are rejected/truncated (`coverage.truncated`).
+```json
+{"type":"result","id":"activity_2","op":"usage.get","ok":true,"data":{"available":true,"deviceId":"desk","receivedAt":1798228800000,"snapshotId":"aa0123456789abcdef0123456789abcd","stale":true,"unchanged":true}}
+```
 
-## 3. Auth and Isolation
+Accept an acknowledgement only for the same conditional request and identifier. If the matching body was evicted while the request was in flight, make one ordinary read. `force: true` takes precedence over a condition. When data is available, a forced read always gets a complete body, including on offline fallback. Shared scans retain each reader's own condition. A new accepted report gets a new identifier even if two reports arrived in the same millisecond.
 
-- Viewers handshake with the existing viewer token; `usage_get` only accepts devices belonging to this account (the relay's configured account).
-  Unknown or unauthorized `deviceId` values return an empty `no_data` state (without distinguishing errors or leaking whether the device exists).
-- Relay cache files are hashed by `accountId + deviceId` on disk (`data/accounts/usage/`), isolated across accounts, and contain aggregate snapshots only.
-- The extension only scans local sessions when it receives `usage_refresh`; it never pushes proactively and never exposes files or message bodies.
+The identifier is opaque and valid only for the relay's in-memory report. It cannot confer access. A relay restart or memory eviction may require a full response. Clear the report on logout, disconnection, computer switch or access change. Never mix a missing body with data from another computer.
 
-## 4. Legacy Compatibility
+## Computer and relay
 
-| Peer | Behavior |
-|---|---|
-| Legacy extension (no cap) | Relay sends `usage_refresh` -> legacy peer replies `unknown_type`; relay does not retry and returns an `unsupported` empty state |
-| Legacy relay (no cap) | New UI sees no `usage.activity.v1` in handshake caps -> `useUsageActivity` immediately enters the `unsupported` empty state (no wasted request) |
-| Legacy viewer | Never sends `usage_get`; new relay never proactively sends usage frames to it, leaving existing behavior unchanged |
-| Malformed / oversized / cost-bearing snapshot | Relay validation fails -> dropped and logged; waiting viewers hit the 8s timeout and receive cached stale data or a `timeout` empty state |
+The generated `UsageRefresh`, `UsageReply` and `UsageCancel` schemas cover the computer channel. Viewer conditions stay at the relay. The relay chooses the attachment that owns the selected computer. It sends `usage_refresh` with a fresh `requestId` and `deviceId`. The [attach process](../deploy/lib/attach-usage.cjs) reads the configured Pi session directories locally. An open conversation is unnecessary. It sends `usage_snapshot` with the same request ID and device ID plus `ok:true,snapshot` or `ok:false,code`. The relay checks the sending connection, request ownership and exact result shape. A `usage_cancel` removes that reader from the active scan.
 
-## 5. Caching and Degradation
+The request timeout is 8 seconds. The scanner aims to finish within 75% of that window to leave time for the reply. A snapshot can contain up to 400 days and 8 model summaries and must fit within 256 KiB. The report contains day counts, token counts, model and provider names, timezone, scan coverage and cache information. It does not include message bodies, file paths, credentials or costs. Model and provider names can identify private services. Keep the report and the caches private.
 
-- Device side: `<agentDir>/usage-days.json` (per-file mtime+size plus daily aggregate contributions; timezone change, version mismatch, or corruption triggers a full rescan).
-- Relay side: `data/accounts/usage/<hash(account)>-<hash(device)>.json` (`{v, accountId, deviceId, receivedAt, snapshot}`),
-  written atomically; corrupted files are treated as a cache miss.
-- Failure on either side degrades gracefully to an empty state without affecting pi, the relay, or other Settings features.
+## Interpreting the data
+
+- `v` is `usage.activity.v1`. This tag identifies the report format within protocol 5.
+- Days are in ascending order. Use the computer's timezone when interpreting dates. `summary.totals` covers the 30 days through the computer's generation date. The relay verifies totals, streaks, peak dates and counts against daily rows.
+- A fork or clone counts as a new session on its creation day. Pi keeps the original entry times when copying history. In a file with a `parentSession` header the scanner skips the opening sequence of user and assistant entries written strictly before the child was created. New work counts normally, including the first entry with an equal or missing write time. The scanner uses entry times for this boundary and message times for daily totals. It never follows the parent path. Removing the original from the shared history also removes its contribution.
+- If a fork or clone is dated after the scan day, the scanner still excludes copied turns, marks coverage partial and rechecks the file on the next day's refresh.
+- `range.hasEarlierDays: true` means the computer found more than 400 dates with activity and returned the latest 400. A complete scan still supports conditional reads and offline reuse. This limit does not change the 30-day totals. Omit the field when all recorded dates fit.
+- `coverage.files` must equal the sum of `parsedFiles`, `cacheHitFiles` and `skippedFiles`. If files were skipped, errors occurred or the scan was truncated, a viewer can inspect the partial report. It cannot replace the last complete offline copy.
+- The live conversation footer has a different source. Pi's `contextUsage.percent` uses percentage points, where 100 means full.
+
+## Cache and isolation
+
+The computer keeps incremental per-file contributions in `<agentDir>/usage-days-v5.json` and checks its source scope before reuse. When Node provides a named time zone and a time zone database version, both must match. A seasonal clock change alone leaves previously dated records usable. For older cache entries or unknown rules the offset must also match. The relay stores complete reports under `data/accounts/usage/`, keyed by a digest of the account and device. It checks the embedded account, device, access revision and schema on read. The relay can reuse a complete report for up to five minutes while its original attachment still owns the computer. Reuse stops at the computer’s local midnight. A scan requested before midnight may arrive too late to be current. Its result is marked `stale: true` and the next read can refresh it. A disconnected computer, timeout or unsupported refresh can yield a valid older report marked `stale:true`. Files from a prior access revision cannot be reused.
+
+Run the scanner, validation and WebSocket scenarios together.
+
+```bash
+node --test test/usage-aggregate.test.mjs test/usage-contract.test.mjs test/usage-relay.test.mjs
+```

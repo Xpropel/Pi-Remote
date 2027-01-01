@@ -63,28 +63,29 @@ describe("new-session model selection: stage locally, apply after room creation,
   test("useDeviceDefaultModel and useDeviceModelData: both send only read-only get_available_models", () => {
     const shared = read("pi/containers/cShared.ts")
     const defBody = code(fnBody(shared, "export function useDeviceDefaultModel("))
-    assert.match(defBody, /currentRoomDeviceId\((?:relay|cur)\) === deviceId && commandsReady\((?:relay|cur)\)/)
-    assert.match(defBody, /runDeviceCommand/)
-    assert.match(defBody, /mode !== "off" \? "get_available_models" : null/)
-    assert.deepEqual(defBody.match(/"[a-z]+_[a-z_]+"/g), ['"get_available_models"'], "only this command should be sent")
-    assert.doesNotMatch(defBody, /set_model|set_thinking_level/)
-    assert.match(defBody, /effectiveDeviceDefaultOf\(models\.data, applied\)/)
-    assert.match(defBody, /availableOnly: true/)
-    assert.doesNotMatch(shared, /deviceDefaultModels\.get\(deviceId\)/)
-
+    assert.match(defBody, /useAppliedDefaultModel\(relay, deviceId\)/)
+    assert.match(defBody, /effectiveDeviceDefaultOf\(undefined, applied\)/)
+    assert.doesNotMatch(defBody, /runDeviceCommand|runCommand|get_available_models|set_model|set_thinking_level/)
     const dataBody = code(fnBody(shared, "export function useDeviceModelData("))
-    assert.match(dataBody, /open && mode !== "off" \? "get_available_models" : null/)
-    assert.doesNotMatch(dataBody, /set_model|set_thinking_level/)
+    assert.match(dataBody, /useComputerChoices\(relay, deviceId, open && mode === "device"\)/)
+    assert.doesNotMatch(dataBody, /runDeviceCommand|runCommand|get_available_models|set_model|set_thinking_level/)
+    const choices = code(fnBody(shared, "function useComputerChoices("))
+    assert.match(choices, /availableModels\(request\.deviceId, controller\.signal\)/)
+    assert.match(choices, /controller\.abort\(\)/)
     assert.match(shared, /newModel:\s*"c:new-model"/)
   })
 
-  test("PiEmptyComposer: interactive model selector works (desktop menu / phone sheet); static state remains read-only with no boilerplate", () => {
+  test("PiEmptyComposer: interactive model selector works (desktop menu / phone sheet); static state remains read-only with no boilerplate", async () => {
     const src = code(read("components/pi/composer/PiEmptyComposer.tsx"))
     assert.match(src, /withMenu\(\s*"model"/)
     assert.match(src, /sheetClick\("model"/)
     assert.match(src, /<TextSelector[\s\S]*?data-cw-id="pi-new-model"/)
     assert.match(src, /<div data-cw-id="pi-new-model"/)
-    assert.match(src, /export const EMPTY_MODEL_FALLBACK = t\("Device default model"\)/)
+    const options = await import("../ui/src/components/pi/composer/options.ts")
+    assert.equal(options.EMPTY_MODEL_FALLBACK, "Device default model")
+    assert.equal(options.EMPTY_PLACEHOLDER, "What should pi do?")
+    assert.equal(options.BLOCKED_PLACEHOLDER, "Input disabled")
+    assert.equal(options.FOLLOW_UP_PLACEHOLDER, "Continue asking…")
     assert.match(src, /export const EMPTY_MODEL_NOTE = ""/)
     assert.doesNotMatch(src, /You can switch in the composer after starting/)
   })
@@ -95,7 +96,7 @@ const { createDraftActions, bindNewSessionDraft, newSessionDraftOf, keepStarting
 
 test("first prompt requires confirmed provider, model, reasoning and restricted tool list in the original room", async () => {
   const model = { provider: "local", modelId: "one", name: "Friendly" }
-  const input = { model, roomId: "start", thinkingLevel: "high", askOnly: true, active: () => true }
+  const input = { model, roomId: "start", thinkingLevel: "high", askOnly: true, canSetTools: true, active: () => true }
   const ack = { set_model: { model }, set_thinking_level: { level: "high" }, set_active_tools: { tools: ["read"] } }
   const correct = { model: { provider: "local", modelId: "one" }, thinkingLevel: "high", askOnly: true }
   const calls = []
@@ -141,7 +142,7 @@ test("selection, return to the same session, or newer text during any startup aw
     const ticket = actions.capture()
     const seen = []
     const result = await prepareInitialPrompt({
-      roomId: "one", active: ticket.unchanged, model, thinkingLevel: "high", askOnly: true,
+      roomId: "one", active: ticket.unchanged, model, thinkingLevel: "high", askOnly: true, canSetTools: true,
       run: async (command, _, room) => {
         assert.equal(room, "one")
         if (seen.length === at) {
@@ -174,4 +175,74 @@ test("new session recovery is scoped to tab, relay and account, restores text on
   bindNewSessionDraft("", "", storage)
   assert.equal(map.size, 0)
   assert.equal(newSessionDraftOf(), "")
+})
+
+test("Ask only never allows a first message before the host has authorized and confirmed the tool set", async () => {
+  const calls = []
+  const initial = {
+    roomId: "new-session", active: () => true, askOnly: true, model: { provider: "fixture", modelId: "one" },
+    run: async command => {
+      calls.push(command)
+      if (command === "set_model") return { model: initial.model }
+      if (command === "set_active_tools") throw Object.assign(new Error("denied"), { code: "admin_required" })
+      throw new Error("unexpected command")
+    },
+  }
+  const submit = async options => {
+    const confirmed = await prepareInitialPrompt(options)
+    if (confirmed) calls.push("prompt")
+  }
+  await assert.rejects(submit(initial), /Admin token required/)
+  await assert.rejects(submit({ ...initial, canSetTools: false }), /Admin token required/)
+  assert.deepEqual(calls, [])
+  await assert.rejects(submit({ ...initial, canSetTools: true }), { code: "admin_required" })
+  assert.deepEqual(calls, ["set_model", "set_active_tools"])
+})
+
+test("new-session launches and model selections retire together on a change of login even with an empty draft", async () => {
+  const { newSessionSnapshot, updateNewSession, subscribeNewSession } = await import("../ui/src/relay/newSessionState.ts")
+  const storage = { get: () => null, set: () => true, remove: () => true }
+  bindNewSessionDraft("laptop", "owner", storage)
+  const initial = newSessionSnapshot()
+  const launch = { text: "Private", deviceId: "same", phase: "start" }
+  updateNewSession({ deviceId: "same", folder: "/files", model: { provider: "local", modelId: "one" }, error: "earlier", starting: launch })
+  const seen = []
+  const detach = subscribeNewSession(() => seen.push([newSessionSnapshot(), newSessionDraftOf()]))
+  try {
+    bindNewSessionDraft("laptop", "owner", storage)
+    assert.equal(newSessionSnapshot().starting, launch)
+    assert.deepEqual(seen, [])
+    bindNewSessionDraft("laptop", "another", storage)
+    assert.deepEqual(seen, [[initial, ""]])
+    setNewSessionDraft("Second account")
+    updateNewSession({ folder: "/other", browsing: true })
+    bindNewSessionDraft("another-relay", "another", storage)
+    assert.deepEqual(seen.at(-1), [initial, ""])
+    updateNewSession({ deviceId: "same", folder: "/project" })
+    bindNewSessionDraft("", "", storage)
+    assert.deepEqual(newSessionSnapshot(), initial)
+  } finally {
+    detach()
+    bindNewSessionDraft("", "", storage)
+  }
+})
+
+test("layout changes preserve the new-session visit and real navigation cancels one active request", async () => {
+  const { attachNewSessionView, newSessionSnapshot, updateNewSession } = await import("../ui/src/relay/newSessionState.ts")
+  const cancellations = []
+  const cancel = id => cancellations.push(id)
+  const desktop = attachNewSessionView(cancel)
+  const initial = newSessionSnapshot()
+  updateNewSession({ deviceId: "desk", auto: { deviceId: "desk", folder: "/example" }, starting: { deviceId: "desk" } })
+  const pending = newSessionSnapshot()
+  desktop()
+  const phone = attachNewSessionView(cancel)
+  await Promise.resolve()
+  assert.equal(newSessionSnapshot(), pending)
+  assert.deepEqual(cancellations, [])
+  phone()
+  phone()
+  await Promise.resolve()
+  assert.deepEqual(cancellations, ["desk"])
+  assert.deepEqual(newSessionSnapshot(), initial)
 })

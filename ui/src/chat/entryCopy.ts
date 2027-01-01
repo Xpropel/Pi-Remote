@@ -1,3 +1,5 @@
+import { redactDiagnosticText } from "../relay/diagnosticText.ts"
+
 /** Copy text extractor for session tree entries. Does not mutate input; excludes previews, bookmarks, and tool arguments. */
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -32,7 +34,7 @@ function contentCopy(host: Record<string, unknown>): string | null {
   if (!Object.hasOwn(host, "content")) return null
   let text: unknown = extractText(host.content)
   if ((text === "" || text === null || text === undefined) && host.role === "assistant" && typeof host.errorMessage === "string") {
-    text = host.errorMessage
+    text = redactDiagnosticText(host.errorMessage)
   }
   return kept(text)
 }

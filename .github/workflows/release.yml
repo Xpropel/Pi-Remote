@@ -18,7 +18,10 @@ on:
         default: ""
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  ANDROID_CHANNEL: ${{ vars.ANDROID_RELEASE_CHANNEL || 'release' }}
 
 concurrency:
   group: release-${{ github.ref }}
@@ -101,51 +104,25 @@ jobs:
       - name: Run quality checks
         run: |
           npm run check:extension
+          npm run check:types
+          npm run check:protocol
+          npm run check:deploy
           npm run check:tests
           npm run check:js
 
       - name: Build web bundle
         working-directory: ui
-        run: npx tsc -b && npm run build
+        run: npm run build
+
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux
+
+      - name: Run full test suite
+        run: npm test -- --built-web
 
       - name: Package device & relay archives
         run: |
-          mkdir -p dist/release-packages
-          BASE_ITEMS=(
-            .env.example
-            LICENSE
-            README.md
-            README.zh-CN.md
-            package.json
-            package-lock.json
-            protocol/v4.json
-            relay
-            team
-            deploy
-            web
-          )
-          EXCLUDES=(
-            -x "relay/config.json"
-            -x "team/config.json"
-            -x "relay/data/*"
-            -x "team/data/*"
-            -x "node_modules/*"
-            -x "*/node_modules/*"
-            -x ".env"
-            -x "*/.env"
-            -x "*.DS_Store"
-            -x "._*"
-            -x "*/._*"
-          )
-
-          RELAY_ZIP="dist/release-packages/Pi-Remote-relay-${TAG}.zip"
-          zip -qry "$RELAY_ZIP" "${BASE_ITEMS[@]}" "${EXCLUDES[@]}"
-
-          DEVICE_BASE="dist/release-packages/Pi-Remote-device-linux-${TAG}.zip"
-          zip -qry "$DEVICE_BASE" "${BASE_ITEMS[@]}" extension/pi-remote-sync.ts "${EXCLUDES[@]}"
-          cp "$DEVICE_BASE" "dist/release-packages/Pi-Remote-device-macos-${TAG}.zip"
-          cp "$DEVICE_BASE" "dist/release-packages/Pi-Remote-device-windows-${TAG}.zip"
-
+          npm run package:release -- "$TAG"
           ls -lh dist/release-packages/
 
       - name: Verify archive contents & hygiene
@@ -159,13 +136,20 @@ jobs:
               "relay/config.example.json" \
               "team/config.example.json" \
               "team/config.js" \
+              "team/protocol/contract.mjs" \
+              "team/protocol/openapi.cjs" \
+              "protocol/personal-v5.schema.json" \
+              "relay/api/contract.mjs" \
+              "deploy/relay-files.txt" \
               "README.md" \
               "README.zh-CN.md" \
               ".env.example"; do
               grep -qxF "$required" <<<"$LIST" || { echo "Missing $required in $z"; exit 1; }
             done
             if [[ "$z" == *"-device-"* ]]; then
-              grep -qxF "extension/pi-remote-sync.ts" <<<"$LIST" || { echo "Missing extension/pi-remote-sync.ts in $z"; exit 1; }
+              for src in deploy/web-build.json deploy/lib/account-keys.cjs deploy/lib/contract.generated.mjs extension/pi-remote-sync.ts ui/index.html ui/package-lock.json ui/src/pi/main.tsx; do
+                grep -qxF "$src" <<<"$LIST" || { echo "Missing $src in $z"; exit 1; }
+              done
             fi
             if grep -qE '(^|/)\.env$|(^|/)relay/config\.json$|(^|/)team/config\.json$|(^|/)node_modules/|(^|/)pelican' <<<"$LIST"; then
               echo "Hygiene check failed for $z"
@@ -174,6 +158,9 @@ jobs:
             fi
           done
           echo "All package archives passed hygiene checks."
+
+      - name: Start both servers from isolated release archives
+        run: node --no-experimental-strip-types test/labs/release.mjs
 
       - name: Upload package artifacts
         uses: actions/upload-artifact@v4
@@ -184,7 +171,7 @@ jobs:
           retention-days: 7
 
   android:
-    name: Build Android debug APK
+    name: Build verified Android release APK
     runs-on: ubuntu-latest
     needs: validate
     timeout-minutes: 25
@@ -230,20 +217,37 @@ jobs:
           npm ci
           npm --prefix ui ci
 
-      - name: Build Android debug APK
+      - name: Build a non-debug APK
         run: |
+          case "$ANDROID_CHANNEL" in
+            release) args=() ;;
+            parallel) args=(--parallel) ;;
+            *) echo "ANDROID_RELEASE_CHANNEL must be release or parallel"; exit 1 ;;
+          esac
           chmod +x android/gradlew
-          npm run build:android
-          APK="dist/Pi-Remote-${TAG}-android-debug.apk"
-          test -f "$APK"
-          ls -lh "$APK"
-          sha256sum "$APK"
+          npm run build:android -- --release "${args[@]}"
+          node scripts/sign-android.mjs --check-unsigned "${args[@]}"
+          echo "APK=dist/Pi-Remote-${TAG}-android-${ANDROID_CHANNEL}-unsigned.apk" >> "$GITHUB_ENV"
+
+      - name: Sign and verify the pinned release certificate
+        if: github.event_name == 'push' || inputs.dry_run == false
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: |
+          args=()
+          if [[ "$ANDROID_CHANNEL" == parallel ]]; then args=(--parallel); fi
+          node scripts/sign-android.mjs "${args[@]}"
+          echo "APK=dist/Pi-Remote-${TAG}-android-${ANDROID_CHANNEL}.apk" >> "$GITHUB_ENV"
 
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: release-android
-          path: dist/Pi-Remote-*-android-debug.apk
+          path: ${{ env.APK }}
           if-no-files-found: error
           retention-days: 7
 
@@ -290,6 +294,8 @@ jobs:
 
   publish:
     name: Publish GitHub Release
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     needs: [validate, packages, android, ios]
     if: github.event_name == 'push' || inputs.dry_run == false
@@ -313,7 +319,7 @@ jobs:
             "Pi-Remote-device-macos-${TAG}.zip"
             "Pi-Remote-device-windows-${TAG}.zip"
             "Pi-Remote-relay-${TAG}.zip"
-            "Pi-Remote-${TAG}-android-debug.apk"
+            "Pi-Remote-${TAG}-android-${ANDROID_CHANNEL}.apk"
             "Pi-Remote-${TAG}-ios-unsigned.ipa"
           )
           for f in "${EXPECTED[@]}"; do
@@ -339,6 +345,6 @@ jobs:
             "Pi-Remote-device-macos-${TAG}.zip" \
             "Pi-Remote-device-windows-${TAG}.zip" \
             "Pi-Remote-relay-${TAG}.zip" \
-            "Pi-Remote-${TAG}-android-debug.apk" \
+            "Pi-Remote-${TAG}-android-${ANDROID_CHANNEL}.apk" \
             "Pi-Remote-${TAG}-ios-unsigned.ipa" \
             "SHA256SUMS.txt"

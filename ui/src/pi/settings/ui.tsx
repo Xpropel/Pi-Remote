@@ -10,7 +10,8 @@
  */
 import {
   useCallback,
-  useEffect,
+  useId,
+  useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -108,49 +109,34 @@ export function SettingsHoverTitle({
   tooltip?: string
   className?: string
 }) {
-  const [tip, setTip] = useState<TooltipCoords | null>(null)
-  const timerRef = useRef<number | null>(null)
-  const anchorRef = useRef<HTMLSpanElement | null>(null)
+  if (!tooltip) return className ? <span className={className}>{children}</span> : <>{children}</>
+  return <TooltipAnchor tooltip={tooltip} className={className}>{children}</TooltipAnchor>
+}
 
-  const clearTimer = useCallback(() => {
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current)
-      timerRef.current = null
-    }
-  }, [])
+function TooltipAnchor({ tooltip, children, className }: { tooltip: string; children: ReactNode; className?: string }) {
+  const [tip, setTip] = useState<TooltipCoords | null>(null)
+  const cleanup = useRef<(() => void) | null>(null)
+  const anchorRef = useRef<HTMLSpanElement | null>(null)
+  const id = useId()
 
   const close = useCallback(() => {
-    clearTimer()
+    cleanup.current?.()
+    cleanup.current = null
     setTip(null)
-  }, [clearTimer])
+  }, [])
 
-  useEffect(() => clearTimer, [clearTimer])
+  useLayoutEffect(() => () => cleanup.current?.(), [])
 
-  useEffect(() => {
-    if (!tooltip) close()
-  }, [tooltip, close])
-
-  useEffect(() => {
-    if (!tip) return
+  const handleMouseEnter = () => {
+    cleanup.current?.()
+    // Escape and scrolling must cancel the pending timer too, not just an
+    // already visible tooltip. Only the hovered title owns listeners.
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") close()
     }
     window.addEventListener("scroll", close, true)
     window.addEventListener("keydown", onKeyDown, true)
-    return () => {
-      window.removeEventListener("scroll", close, true)
-      window.removeEventListener("keydown", onKeyDown, true)
-    }
-  }, [tip, close])
-
-  if (!tooltip) {
-    return className ? <span className={className}>{children}</span> : <>{children}</>
-  }
-
-  const handleMouseEnter = () => {
-    clearTimer()
-    timerRef.current = window.setTimeout(() => {
-      timerRef.current = null
+    const timer = window.setTimeout(() => {
       const el = anchorRef.current
       if (!el) return
       const rect = el.getBoundingClientRect()
@@ -160,6 +146,11 @@ export function SettingsHoverTitle({
       const y = placement === "above" ? Math.round(rect.top - 7) : Math.round(rect.bottom + 7)
       setTip({ x, y, placement })
     }, SETTINGS_TITLE_TOOLTIP_DELAY_MS)
+    cleanup.current = () => {
+      window.clearTimeout(timer)
+      window.removeEventListener("scroll", close, true)
+      window.removeEventListener("keydown", onKeyDown, true)
+    }
   }
 
   return (
@@ -167,6 +158,7 @@ export function SettingsHoverTitle({
       ref={anchorRef}
       className={className ? `${className} settings-has-tooltip` : "settings-has-tooltip"}
       data-settings-tooltip=""
+      aria-describedby={tip ? id : undefined}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={close}
       onPointerDown={close}
@@ -174,6 +166,7 @@ export function SettingsHoverTitle({
       {children}
       {tip ? (
         <span
+          id={id}
           role="tooltip"
           className={`settings-title-tip settings-title-tip--${tip.placement}`}
           style={{ left: `${tip.x}px`, top: `${tip.y}px` }}
@@ -817,19 +810,46 @@ export function SettingsColorDots({
   status?: SettingsItemStatus
 }) {
   const inert = settingsItemInert(status, disabled)
+  const control = (
+    <ColorPicker key={inert ? "disabled" : "enabled"} label={label} value={value}
+      options={options} inert={inert} onChange={onChange} />
+  )
+  if (!label) return control
+  return (
+    <SettingsRow title={label} description={description} tooltip={tooltip} disabled={disabled} status={status}>
+      {control}
+    </SettingsRow>
+  )
+}
+
+function ColorPicker({ label, value, options, inert, onChange }: {
+  label?: string
+  value: string | null
+  options: readonly SettingsColorOption[]
+  inert: boolean
+  onChange?: (value: string) => void
+}) {
   const [open, setOpen] = useState(false)
   const wrapRef = useRef<HTMLSpanElement | null>(null)
+  const trigger = useRef<HTMLButtonElement>(null)
+  const groupId = useId()
+  const dismiss = useCallback(() => {
+    setOpen(false)
+    trigger.current?.focus({ preventScroll: true })
+  }, [])
   const activeOption = options.find((option) => option.value === value) ?? options[0]
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) return
+    wrapRef.current?.querySelector<HTMLButtonElement>('[role="radio"][tabindex="0"]')?.focus({ preventScroll: true })
     const onPointerDown = (event: PointerEvent) => {
       if (!wrapRef.current?.contains(event.target as Node)) setOpen(false)
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        event.preventDefault()
         event.stopPropagation()
-        setOpen(false)
+        dismiss()
       }
     }
     window.addEventListener("pointerdown", onPointerDown, true)
@@ -838,19 +858,18 @@ export function SettingsColorDots({
       window.removeEventListener("pointerdown", onPointerDown, true)
       window.removeEventListener("keydown", onKeyDown, true)
     }
-  }, [open])
+  }, [open, dismiss])
 
-  useEffect(() => {
-    if (inert && open) setOpen(false)
-  }, [inert, open])
-
-  const control = (
-    <span ref={wrapRef} className="settings-color-picker">
+  return (
+    <span ref={wrapRef} className="settings-color-picker" onBlur={event => {
+      if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false)
+    }}>
       <button
+        ref={trigger}
         type="button"
         className="settings-color-trigger"
         disabled={inert}
-        aria-haspopup="true"
+        aria-controls={open ? groupId : undefined}
         aria-expanded={open}
         aria-label={label ?? activeOption?.label ?? t("Color")}
         onClick={() => {
@@ -868,6 +887,7 @@ export function SettingsColorDots({
       {open ? (
         <span
           className="settings-color-menu settings-color-dots"
+          id={groupId}
           role="radiogroup"
           aria-label={label ?? t("Color")}
           onKeyDown={(event) => handleRadioArrow(event, options, value, inert, onChange)}
@@ -881,6 +901,7 @@ export function SettingsColorDots({
                 type="button"
                 role="radio"
                 aria-checked={on}
+                tabIndex={option === activeOption ? 0 : -1}
                 aria-label={typeof option.label === "string" ? option.label : undefined}
                 title={option.label}
                 disabled={inert}
@@ -888,7 +909,7 @@ export function SettingsColorDots({
                 onClick={() => {
                   if (!inert) {
                     onChange?.(option.value)
-                    setOpen(false)
+                    dismiss()
                   }
                 }}
               >
@@ -901,12 +922,6 @@ export function SettingsColorDots({
         </span>
       ) : null}
     </span>
-  )
-  if (!label) return control
-  return (
-    <SettingsRow title={label} description={description} tooltip={tooltip} disabled={disabled} status={status}>
-      {control}
-    </SettingsRow>
   )
 }
 
@@ -1039,18 +1054,14 @@ export {
 export {
   ProviderConfigModal,
   ModelConfigModal,
-  McpServerModal,
   ProviderModelsFetchModal,
   type ModelConfigModel,
   type ModelConfigProvider,
   type UpsertProviderPayload,
   type UpsertModelPayload,
-  type McpConfigServer,
-  type UpsertMcpServerPayload,
   type FetchedProviderModel,
   type FetchedProviderModelsResult,
   type ProviderConfigModalProps,
   type ModelConfigModalProps,
-  type McpServerModalProps,
   type ProviderModelsFetchModalProps,
 } from "./ConfigModals.tsx"

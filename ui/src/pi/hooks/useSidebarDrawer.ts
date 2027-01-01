@@ -8,7 +8,7 @@
  * active = true while DesktopApp is in tablet tier. Every "toggle sidebar" entry point (button, Cmd+B,
  * command palette, customized shortcut) routes through toggleSidebarOrDrawer so the check happens in one place.
  */
-import { useSyncExternalStore } from "react"
+import { useCallback, useMemo, useState, useSyncExternalStore } from "react"
 import { bpOf } from "../../shell/breakpoints.ts"
 
 export interface SidebarDrawerState {
@@ -23,6 +23,17 @@ export interface SidebarDrawerControl {
   open: boolean
   toggle: () => void
   close: () => void
+}
+
+/** A drawer belongs to one continuous visit to a dual-pane session. Leaving
+ * the layout and later returning to the same room must not reopen it. */
+export function useDualPaneDrawer(active: boolean, roomId: string, loginId?: string): SidebarDrawerControl {
+  const visit = useMemo(() => active ? { loginId, roomId } : null, [active, loginId, roomId])
+  const [opened, setOpened] = useState<typeof visit>(null)
+  const open = visit !== null && opened === visit
+  const toggle = useCallback(() => setOpened(prev => prev === visit ? null : visit), [visit])
+  const close = useCallback(() => setOpened(null), [])
+  return useMemo(() => ({ open, toggle, close }), [open, toggle, close])
 }
 
 const IDLE: SidebarDrawerState = Object.freeze({ active: false, open: false })

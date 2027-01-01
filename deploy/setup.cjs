@@ -51,7 +51,7 @@ const relayLine = `PI_REMOTE_RELAY=${relayUrl || extractUrl(text) || "ws://127.0
 // Functional replacement so sequences like $& or $1 in a token are not interpreted as replacement patterns.
 text = text.replace(/^PI_REMOTE_RELAY=.*$/m, () => relayLine);
 text = text.replace(/^PI_REMOTE_TOKEN=.*$/m, () => `PI_REMOTE_TOKEN=${localToken}`);
-text = text.replace(/^PI_REMOTE_PROJECTS=[ \t]*$/m, () => `PI_REMOTE_PROJECTS=${ROOT}`);
+text = withDefaultProject(text, ROOT);
 
 // .env holds the local/device token: create with owner-only read/write (0600). Existing files keep their content,
 // but permissions must be tightened; warn explicitly if chmod fails instead of silently leaving tokens readable by others.
@@ -101,24 +101,32 @@ function randomToken(randomBytes = crypto.randomBytes) {
   return randomBytes(32).toString("base64url");
 }
 
-/** Build local relay config.json contents (three distinct tokens; tunnel field reserved for named tunnels, only quick is written here). */
-function buildLocalRelayConfig({ root = ROOT, hostname = os.hostname(), randomBytes = crypto.randomBytes, tailscale = false, publicUrl = "" } = {}) {
+/**
+ * Build local relay config.json contents.
+ * Fresh configs listen on loopback. lan:true binds the viewer to all interfaces; a reachable viewer has
+ * remote bash/shell off unless allowRemoteExec:true, because its token crosses plain HTTP.
+ * Existing config.json files never pass through here, and relay/config.js runtime defaults are unchanged.
+ * The three tokens are distinct; the tunnel field is reserved for named tunnels, only quick is written here.
+ */
+function buildLocalRelayConfig({ root = ROOT, hostname = os.hostname(), randomBytes = crypto.randomBytes, tailscale = false, lan = false, allowRemoteExec = false, publicUrl = "" } = {}) {
   const tokens = new Set();
   while (tokens.size < 3) tokens.add(randomToken(randomBytes));
   const [localToken, viewerToken, adminToken] = [...tokens];
+  const exposed = lan && !tailscale;
+  const remoteExec = !exposed || allowRemoteExec;
   const cfg = {
     deploymentMode: tailscale ? "tailscale" : "direct",
     localPort: 7001,
     viewerPort: 7002,
     localHost: "127.0.0.1",
-    viewerHost: tailscale ? "127.0.0.1" : "0.0.0.0",
+    viewerHost: exposed ? "0.0.0.0" : "127.0.0.1",
     localToken,
     viewerToken,
     adminToken,
     requireAdminForCommands: false,
     requireAdminForStt: false,
-    allowRemoteBash: true,
-    allowRemoteShell: true,
+    allowRemoteBash: remoteExec,
+    allowRemoteShell: remoteExec,
     allowLegacyLocal: tailscale ? false : true,
     securityHeaders: true,
     cspExtraConnectSrc: [],
@@ -133,6 +141,36 @@ function buildLocalRelayConfig({ root = ROOT, hostname = os.hostname(), randomBy
   return cfg;
 }
 
+function withDefaultProject(text, root) {
+  return text.replace(/^PI_REMOTE_PROJECTS=[ \t]*$/m, () => {
+    if (!require("./lib/attach-env.cjs").isWorkspacePath(root)) {
+      throw new Error("Cannot use this installation directory as a single project. Choose a shorter path without semicolons, control characters or trailing spaces, or run npm run personal -- --workspace=<folder> with a different project.");
+    }
+    return `PI_REMOTE_PROJECTS=${root}`;
+  });
+}
+
+// A preview must use the same initial project list and the same template
+// checks as setup. Existing installations no longer need this file.
+function localTemplate(root, folders) {
+  const { decodeText } = require("./lib/personal-config.cjs");
+  const { parseEnv, withEnvValues } = require("./lib/attach-env.cjs");
+  let text = decodeText(fs.readFileSync(path.join(root, ".env.example")), ".env.example").replace(/^\uFEFF/, "");
+  for (const name of ["PI_REMOTE_RELAY", "PI_REMOTE_TOKEN", "PI_REMOTE_PROJECTS"]) {
+    const lines = text.split(/\r?\n/).filter(line => line.split("=", 1)[0].trim() === name);
+    if (lines.length !== 1 || !lines[0].startsWith(name + "=")) {
+      throw new Error("Invalid .env.example. Expected exactly one " + name + " entry.");
+    }
+  }
+  if (folders) text = withEnvValues(text, folders);
+  text = withDefaultProject(text, root);
+  const vars = parseEnv(text);
+  if (!vars.PI_REMOTE_PROJECTS || (folders && Object.keys(folders).some(key => vars[key] !== folders[key]))) {
+    throw new Error("The .env.example template did not produce a usable project list.");
+  }
+  return { text, vars };
+}
+
 function setupLocal(options = {}) {
   const root = options.root || ROOT;
   const force = options.force === true;
@@ -140,7 +178,6 @@ function setupLocal(options = {}) {
   const writeError = options.writeErr || ((line) => console.error(line));
   const configPath = path.join(root, "relay", "config.json");
   const localEnvPath = path.join(root, ".env");
-  const localExamplePath = path.join(root, ".env.example");
 
   recoverSetup(root);
   const existing = [];
@@ -156,25 +193,22 @@ function setupLocal(options = {}) {
     writeError("Warning: --force rebuild rotates all three relay tokens. Existing pairing/login tokens become invalid immediately; devices must re-pair via attach --link.");
   }
 
-  const config = buildLocalRelayConfig({ root, hostname: options.hostname, randomBytes: options.randomBytes, tailscale: options.tailscale === true, publicUrl: options.publicUrl || "" });
+  let { text } = localTemplate(root, options.folders);
+  // Preparing dependencies can take time. Never save a different Pi
+  // executable or workspace list from the one personal setup inspected.
+  if (options.expectedTemplate !== undefined && text !== options.expectedTemplate) {
+    throw new Error(".env.example changed during installation. Review the template and rerun npm run personal.");
+  }
+  const config = buildLocalRelayConfig({ root, hostname: options.hostname, randomBytes: options.randomBytes, tailscale: options.tailscale === true, lan: options.lan === true, allowRemoteExec: options.allowRemoteExec === true, publicUrl: options.publicUrl || "" });
   if (options.localOnly) {
     config.viewerHost = "127.0.0.1";
     config.personalAccess = "local";
   }
   fs.mkdirSync(path.dirname(configPath), { recursive: true });
   // Device .env: generated from template with the same replacement rules as the legacy flow; relay is pinned to loopback and token is the new localToken.
-  let text = fs.readFileSync(localExamplePath, "utf8").replace(/^\uFEFF/, "");
-  for (const name of ["PI_REMOTE_RELAY", "PI_REMOTE_TOKEN", "PI_REMOTE_PROJECTS"]) {
-    const lines = text.split(/\r?\n/).filter(line => line.split("=", 1)[0].trim() === name);
-    if (lines.length !== 1 || !lines[0].startsWith(name + "=")) {
-      throw new Error("Invalid .env.example. Expected exactly one " + name + " entry.");
-    }
-  }
   text = text.replace(/^PI_REMOTE_RELAY=.*$/m, () => "PI_REMOTE_RELAY=ws://127.0.0.1:7001");
   const localToken = config.localToken;
   text = text.replace(/^PI_REMOTE_TOKEN=.*$/m, () => "PI_REMOTE_TOKEN=" + localToken);
-  text = text.replace(/^PI_REMOTE_PROJECTS=[ \t]*$/m, () => `PI_REMOTE_PROJECTS=${root}`);
-  if (options.folders) text = require("./lib/attach-env.cjs").withEnvValues(text, options.folders);
   const device = require("./lib/attach-env.cjs").parseEnv(text);
   if (device.PI_REMOTE_TOKEN !== config.localToken || device.PI_REMOTE_RELAY !== "ws://127.0.0.1:7001" ||
       !device.PI_REMOTE_PROJECTS) throw new Error("The device template did not produce a usable local configuration.");
@@ -183,9 +217,16 @@ function setupLocal(options = {}) {
   out("Serverless (local) mode initialized:");
   out("  relay config = " + configPath + " (mode 600; distinct random localToken / viewerToken / adminToken generated, not printed)");
   out("  device .env  = " + localEnvPath + " (PI_REMOTE_RELAY=ws://127.0.0.1:7001, PI_REMOTE_TOKEN filled with local token)");
+  if (config.viewerHost === "0.0.0.0") {
+    out("  Viewer port 7002 accepts other computers on your network over plain HTTP.");
+    out(config.allowRemoteBash ? "  Remote bash and shell are ON: anyone holding viewerToken can run commands on this computer."
+      : "  Remote bash and shell are off. To enable them set allowRemoteBash / allowRemoteShell in relay/config.json.");
+  } else if (!options.tailscale) {
+    out("  Viewer port 7002 accepts this computer only. To admit phones on trusted Wi-Fi: npm run personal -- --lan");
+  }
   out("Next steps:");
   out("  1) deploy/attach.sh --link           Scan to exchange this device for a proper device token (same flow as server mode)");
-  out("  2) deploy/attach.sh --qr             Open the attach window and show a one-scan mobile QR code (same LAN Wi-Fi)");
+  out("  2) deploy/attach.sh --qr             Open the attach window and show a one-scan mobile QR code (same Wi-Fi; needs LAN access)");
   out("  3) deploy/attach.sh --tunnel         Open the attach window with a temporary Cloudflare public domain and print its QR code");
   if (options.tailscale) {
     out("  Tailscale mode enabled: both relay channels bind 127.0.0.1 and allowLegacyLocal is false.");
@@ -230,7 +271,19 @@ function main(argv) {
         }
       }
     }
+    const lan = cliArgs.includes("--lan");
+    const allowRemoteExec = cliArgs.includes("--allow-remote-exec");
+    if (lan && (cliArgs.includes("--local-only") || cliArgs.includes("--tailscale"))) {
+      console.error("--lan cannot be combined with --local-only or --tailscale.");
+      return 2;
+    }
+    if (allowRemoteExec && !lan) {
+      console.error("--allow-remote-exec only applies together with --lan (remote bash and shell are already on for this-computer-only setups).");
+      return 2;
+    }
     const res = setupLocal({
+      lan,
+      allowRemoteExec,
       force: cliArgs.includes("--force"),
       tailscale: cliArgs.includes("--tailscale"),
       localOnly: cliArgs.includes("--local-only"),
@@ -244,7 +297,7 @@ function main(argv) {
   return 0;
 }
 
-module.exports = { main, legacyMain, setupLocal, buildLocalRelayConfig, cleanLocalServerName };
+module.exports = { main, legacyMain, setupLocal, localTemplate, buildLocalRelayConfig, cleanLocalServerName };
 
 if (require.main === module) {
   const code = main(process.argv.slice(2));

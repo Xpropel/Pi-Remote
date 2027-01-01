@@ -90,7 +90,7 @@ test("readArchive & manifestRow extract last model and thinking level from activ
   }
 });
 
-test("sanitizeArchive and RelayIndex._sessionFrom preserve lastModel and lastThinkingLevel cleanly", () => {
+test("archive admission rejects malformed model data and the catalog replaces model and thinking metadata", () => {
   const sanitized = sanitizeArchive({
     id: "s-1",
     cwd: "/tmp/a",
@@ -106,37 +106,33 @@ test("sanitizeArchive and RelayIndex._sessionFrom preserve lastModel and lastThi
     lastModel: { provider: "xing" }, // missing modelId
     messages: [{ id: "1", role: "user", text: "hi" }],
   });
-  assert.equal("lastModel" in badModelSanitized, false);
+  assert.equal(badModelSanitized, null);
 
   const dir = makeTmpDir("pi-idx-model-");
+  const index = new AccountIndex(dir);
   try {
-    const idx = new AccountIndex(dir);
-    const first = idx._sessionFrom(null, {
-      id: "s-1",
-      cwd: "/tmp/a",
-      lastModel: { provider: "xing", modelId: "glm-5.3" },
-      lastThinkingLevel: "high",
-    }, { deleted: false, updatedAt: 1000 });
-    assert.deepEqual(first.lastModel, { provider: "xing", modelId: "glm-5.3" });
+    const original = {
+      id: "s-1", cwd: "/tmp/a", fileRevision: "one",
+      lastModel: { provider: "xing", modelId: "glm-5.3" }, lastThinkingLevel: "high",
+    };
+    const write = session => {
+      const result = index.applyManifest("admin", "pc", { full: false, sessions: [session], updatedAt: 1000 });
+      assert.ok(result.ok);
+      return index.getSession("admin", "pc", session.id);
+    };
+    const first = write(original);
+    assert.deepEqual(first.lastModel, original.lastModel);
     assert.equal(first.lastThinkingLevel, "high");
-
-    // Incremental update omitting lastModel preserves previous value
-    const incremental = idx._sessionFrom(first, {
-      id: "s-1",
-      name: "Renamed",
-    }, { deleted: false, updatedAt: 2000 });
-    assert.deepEqual(incremental.lastModel, { provider: "xing", modelId: "glm-5.3" });
-    assert.equal(incremental.lastThinkingLevel, "high");
-
-    // Explicit null clears stored value
-    const cleared = idx._sessionFrom(first, {
-      id: "s-1",
-      lastModel: null,
-      lastThinkingLevel: null,
-    }, { deleted: false, updatedAt: 3000 });
+    const renamed = write({ ...original, name: "Renamed", fileRevision: "two" });
+    assert.deepEqual(renamed.lastModel, original.lastModel);
+    assert.equal(renamed.lastThinkingLevel, "high");
+    // A host observation is the complete metadata for this revision.
+    // A file with no model must not inherit another revision's choice.
+    const cleared = write({ id: original.id, cwd: original.cwd, fileRevision: "three" });
     assert.equal("lastModel" in cleared, false);
     assert.equal("lastThinkingLevel" in cleared, false);
   } finally {
+    index.release();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -299,9 +295,9 @@ test("resolveInitialSessionModel enforces staged > archive/row last model > devi
   assert.equal(staged.model, "DeepSeek V4.1 Flash");
   assert.equal(staged.thinkingLevel, "low");
 
-  // parseLazySelection round-trips lastModel & lastThinkingLevel
+  // The login-bound locator cannot substitute for a fresh model lookup.
   const raw = lazyMod.serializeLazySelection({
-    id: "s1",
+    id: "s1", accountId: "viewer", accessRevision: "a".repeat(32),
     deviceId: "dev-1",
     title: "Chat",
     cwd: "/tmp/proj",
@@ -313,10 +309,11 @@ test("resolveInitialSessionModel enforces staged > archive/row last model > devi
     openable: false,
     lastModel: { provider: "xing", modelId: "glm-5.3" },
     lastThinkingLevel: "high",
-  });
+  }, "login", "relay");
   const restored = lazyMod.parseLazySelection(raw);
-  assert.deepEqual(restored.lastModel, { provider: "xing", modelId: "glm-5.3" });
-  assert.equal(restored.lastThinkingLevel, "high");
+  assert.equal(restored.id, "s1");
+  assert.equal(restored.loginId, "login");
+  assert.doesNotMatch(raw, /glm-5|high|xing|tmp|Chat/);
 
   // devices.ts parseSessionList preserves lastModel & lastThinkingLevel
   const parsedList = devicesMod.parseSessionList([
@@ -354,15 +351,62 @@ test("Settings ModelPage: newly added custom models under a configured provider 
   assert.ok(choices.some((c) => c.key === "xing/glm-5.3"), "newly added custom model must appear in Default Model choices");
 });
 
-test("Source contracts: useRelay hydrates existing/fallback models and NewSessionContainer applies configured default model on new rooms", () => {
-  const useRelaySrc = fs.readFileSync(path.resolve("ui/src/relay/useRelay.ts"), "utf8");
-  assert.match(useRelaySrc, /useRelayModelSync\(/);
-  assert.match(useRelaySrc, /seedSessionModel\(/);
+test("model and thinking hydration respect the selected copy, explicit choices and the current device default", async () => {
+  const ui = createRequire(new URL("../ui/package.json", import.meta.url));
+  const { createElement } = ui("react");
+  const { renderToStaticMarkup } = ui("react-dom/server");
+  const loader = createJiti(import.meta.url, { interopDefault: false, alias: { "@": path.resolve("ui/src") } });
+  const { useRelayModelSync } = await loader.import(path.resolve("ui/src/relay/useRelayModelSync.ts"));
+  const id = "report", deviceId = "desktop";
+  const model = modelId => ({ provider: "local", modelId });
+  const old = { id, deviceId, lastModel: model("old-row"), lastThinkingLevel: "high" };
+  const latest = { id, deviceId, clearedAt: 200 };
+  const archive = { id, messages: [], lastModel: model("old-preview"), lastThinkingLevel: "max" };
+  const roomsRef = { current: [latest] };
+  const key = deviceId + "\n" + id;
+  const archivesRef = { current: new Map([[key, archive]]) };
+  const lazyPendingModelRef = { current: null }, lazyCatalogRef = { current: null };
+  let controls, listed = old;
+  const updates = [];
+  const requested = [];
+  function Harness() {
+    controls = useRelayModelSync({
+      roomsRef, archivesRef, lazyPendingModelRef, lazyCatalogRef, thinkingLevelRef: { current: "" },
+      devicesRef: { current: [{ id: deviceId, online: true }] }, authedRef: { current: true },
+      library: { snapshot: () => ({ sessionsByDevice: { [deviceId]: [listed] } }) },
+      profiles: { current: () => ({ defaultModel: "configured", defaultProvider: "local", defaultThinkingLevel: "medium" }) },
+      models: { async available(id) { requested.push(id); return { available: [], models: [] }; } },
+      setModel() {}, setModelMeta(value) { updates.push(value.modelId); }, setThinkingLevel() {},
+    });
+    return null;
+  }
+  renderToStaticMarkup(createElement(Harness));
+  function check(hint, expected, thinking, fetchIfMissing = false) {
+    const selected = controls.seedSessionModel(id, deviceId, { rowHint: hint, fetchIfMissing });
+    assert.equal(selected.modelMeta.modelId, expected);
+    assert.equal(selected.thinkingLevel, thinking);
+    assert.equal(updates.at(-1), expected);
+  }
+  check({ ...latest, lastModel: model("new-row"), lastThinkingLevel: "low" }, "new-row", "low");
+  check(latest, "configured", "medium");
+  check(undefined, "configured", "medium");
+  listed = { ...latest, lastModel: model("current"), lastThinkingLevel: "low" };
+  check(undefined, "current", "low");
+  archivesRef.current.set(key, { ...archive, clearedAt: 200, lastModel: model("current-preview") });
+  check(latest, "current-preview", "max");
+  roomsRef.current = [{ ...old, deviceId: "another" }];
+  check(undefined, "current-preview", "max");
+  lazyPendingModelRef.current = { sessionId: id, model: { ...model("manual"), name: "Manual" }, thinkingLevel: "low" };
+  check(latest, "manual", "low", true);
+  check(latest, "manual", "low", true);
+  assert.deepEqual(requested, [deviceId], "reuse an in-flight lookup");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(lazyCatalogRef.current.deviceId, deviceId);
+  check(latest, "manual", "low", true);
+  assert.deepEqual(requested, [deviceId], "a valid empty catalog is a cached answer");
+});
 
-  const modelSyncSrc = fs.readFileSync(path.resolve("ui/src/relay/useRelayModelSync.ts"), "utf8");
-  assert.match(modelSyncSrc, /resolveInitialSessionModel\(/);
-  assert.match(modelSyncSrc, /pi-settings-overlay-change/);
-
+test("new conversations and both settings layouts wire the configured default model", () => {
   const newSessionSrc = fs.readFileSync(path.resolve("ui/src/pi/containers/NewSessionContainer.tsx"), "utf8");
   assert.match(newSessionSrc, /const defaultModel = useDeviceDefaultModel\(relay, device\?\.id \?\? null\)/);
   assert.match(newSessionSrc, /defaultModel: state\.model \? null : defaultModel/);
@@ -370,6 +414,6 @@ test("Source contracts: useRelay hydrates existing/fallback models and NewSessio
 
   for (const p of ["ui/src/pi/settings/pages/ModelPage.tsx", "ui/src/pi/settings/mobile/pages/ModelPage.tsx"]) {
     const src = fs.readFileSync(path.resolve(p), "utf8");
-    assert.match(src, /writer\.save\("defaultModel", defaultModelPatch\(choice\.provider, choice\.modelId\)\)\.then\(\(ok\) => \{\s*if \(ok\) modelsQuery\.reload\(\)/);
+    assert.match(src, /DefaultModelChoice/);
   }
 });

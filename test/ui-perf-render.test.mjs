@@ -54,7 +54,11 @@ describe("medium-1: source contracts (message-level memo + container derived cac
   const container = code(read("ui/src/pi/containers/TranscriptContainer.tsx"))
 
   test("ItemView is wrapped in memo (shallow prop ref comparison)", () => {
-    assert.match(transcript, /const ItemView = memo\(function ItemView\(\{ item, variant, density, open, fold, foldLong, subagentSlot, replyMeta, thinkingSince, showRetry, onOpenImage \}: ItemViewProps\)/)
+    // Only a stable primitive should scope selection to the current chat.
+    // Keep the memoization check independent of destructuring order.
+    assert.match(transcript, /const ItemView = memo\(function ItemView\(\{[^}]+\}: ItemViewProps\)/)
+    assert.match(transcript, /interface ItemViewProps \{[^}]*scope\?: string\b/)
+    assert.match(transcript, /<ItemView\s+key=\{item\.key\}\s+item=\{item\}\s+scope=\{src\.sessionKey\}/)
     assert.match(transcript, /\}\)\n\nfunction isLiveTail/)
   })
 
@@ -74,7 +78,12 @@ describe("medium-1: source contracts (message-level memo + container derived cac
 
   test("container derives piItems / items via useMemo and stabilizes openImage via useCallback", () => {
     assert.match(container, /const piItems = useMemo\(/)
-    assert.match(container, /\[liveItems, archiveItems, fallbackItems, observed\]/)
+    assert.match(container, /const source = liveItems\.length > 0 \? liveItems : \(archiveItems \?\? fallbackItems\)/)
+    assert.match(container, /useMemo\(\(\) => piItemsOf\(source, observed\), \[source, observed\]\)/)
+    assert.match(container, /\[previewId, sessionArchive\]/)
+    const relay = code(read("ui/src/relay/useRelay.ts"))
+    assert.match(relay, /useMemo\(\(\) => archiveView\(activeArchive\), \[activeArchive\]\)/)
+    assert.match(relay, /if \(sessionId === previewSessionId\) return activeArchiveView/)
     assert.match(container, /const items = useMemo\(\(\) => \(outboxItems\.length > 0 \? \[\.\.\.piItems, \.\.\.outboxItems\] : piItems\), \[piItems, outboxItems\]\)/)
     assert.match(container, /const openImage = useCallback<PiOpenImage>\(/)
   })

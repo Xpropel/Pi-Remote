@@ -1,24 +1,11 @@
 /**
- * Socket frame helper functions and history-window runners extracted from
+ * Socket frame helpers extracted from
  * `useRelay.ts` to keep the main hook focused on state wiring.
  */
 import type { MutableRefObject } from "react"
-import { RelayError, errorCode } from "./devices.ts"
-import {
-  HISTORY_DISCOVERY_START,
-  chainInWindow,
-  entryIdOf,
-  findAnchor,
-  headFingerprints,
-  parseEntriesResult,
-  windowStartOf,
-  type ChainEntry,
-  type EntriesResult,
-} from "./history.ts"
 import { authResponseFrame, contentKeyGrantFrame } from "./protocol.ts"
 import { parseContentKeyGrantMsg, parseContentKeyRequestMsg } from "./relayFrameParsers.ts"
-import type { Notice, ViewerListWaiter } from "./relayTypes.ts"
-import type { Transcript } from "./transcript.ts"
+import type { Notice } from "./relayTypes.ts"
 import type { ViewerIdentityCore } from "./viewerIdentity.ts"
 import { t } from "../i18n/index.ts"
 
@@ -62,110 +49,54 @@ export function handleAuthChallengeFrame(args: {
   })()
 }
 
-/** Handle `content_key_grant` addressed to this viewer. */
-export function handleContentKeyGrantFrame(args: {
+type KeyExchange = {
   ws: WebSocket
-  wsRef: MutableRefObject<WebSocket | null>
-  authed: boolean
+  active: () => boolean
+  accountId: string
   core: ViewerIdentityCore | null
   msg: Record<string, unknown>
+}
+
+/** An async unseal must not survive a sign-out, authority change or a
+ * replacement connection. A conflicting delivery never overwrites a slot. */
+export async function handleContentKeyGrantFrame(args: KeyExchange & {
   syncIdentityState: () => void
   drainAllDeferred: () => void
   setNotice: (next: Notice) => void
   sendAckReport: (fp: string) => void
-}): void {
-  const { ws, wsRef, authed, core, msg, syncIdentityState, drainAllDeferred, setNotice, sendAckReport } = args
-  if (!core || !authed) return
+}): Promise<void> {
+  const { active, accountId, core, msg, syncIdentityState, drainAllDeferred, setNotice, sendAckReport } = args
+  if (!active() || !core || core.accountId() !== accountId) return
   const grant = parseContentKeyGrantMsg(msg)
-  void core.acceptAckGrant(grant).then((accepted) => {
-    syncIdentityState()
-    if (!accepted) return
-    drainAllDeferred()
-    setNotice({ text: t("Account content key received (ACK): this device now holds the content key."), tone: "warn" })
-    const fp = core.ackFpFor(core.accountId())
-    if (fp && wsRef.current === ws) sendAckReport(fp)
-  })
-}
-
-/** Handle `content_key_request` from another keyed endpoint. */
-export function handleContentKeyRequestFrame(args: {
-  ws: WebSocket
-  wsRef: MutableRefObject<WebSocket | null>
-  authed: boolean
-  core: ViewerIdentityCore | null
-  msg: Record<string, unknown>
-}): void {
-  const { ws, wsRef, authed, core, msg } = args
-  if (!core || !authed) return
-  const { fromFp, fromBoxPub, account } = parseContentKeyRequestMsg(msg, core.accountId())
-  if (!fromFp || !fromBoxPub || fromFp === core.snapshot().keyFp) return
-  void core.wrapAckGrant(account, fromFp, fromBoxPub).then((blob) => {
-    if (blob && wsRef.current === ws) {
-      try {
-        ws.send(JSON.stringify(contentKeyGrantFrame({ to: fromFp, blob })))
-      } catch {
-        /* the close path handles a dead socket */
-      }
-    }
-  })
-}
-
-/** Resolve a pending `list_viewers` waiter upon receiving a `viewer_list` frame. */
-export function handleViewerListFrame(
-  msg: Record<string, unknown>,
-  waiters: Map<string, ViewerListWaiter>,
-): void {
-  const waiter = typeof msg.id === "string" ? waiters.get(msg.id) : undefined
-  if (!waiter) return
-  waiters.delete(msg.id as string)
-  window.clearTimeout(waiter.timer)
-  waiter.resolve(Array.isArray(msg.viewers) ? msg.viewers : [])
-}
-
-/** Fetch one `get_entries` window, halving `limit` up to 3 times on `payload_too_large`. */
-export async function fetchHistoryWindow(
-  runCommand: (command: string, args?: Record<string, unknown>) => Promise<unknown>,
-  limit: number,
-): Promise<EntriesResult> {
-  let lim = Math.max(1, Math.floor(limit))
-  for (let tries = 0; ; tries += 1) {
-    try {
-      const data = await runCommand("get_entries", { limit: lim })
-      const parsed = parseEntriesResult(data)
-      if (!parsed) throw new RelayError("bad_args", t("get_entries response has an unexpected shape; unable to fetch missing entries"))
-      return parsed
-    } catch (error) {
-      if (errorCode(error) === "payload_too_large" && lim > 64 && tries < 3) {
-        lim = Math.floor(lim / 2)
-        continue
-      }
-      throw error
-    }
+  if (!grant || grant.accountId !== accountId || grant.to !== core.snapshot().keyFp) return
+  const before = core.ackFpFor(accountId)
+  const accepted = await core.acceptAckGrant(grant, active)
+  if (!active() || core.accountId() !== accountId) return
+  syncIdentityState()
+  if (!accepted) {
+    const text = core.snapshot().keyMismatch
+      ? t("Content keys differ. Your saved keys are unchanged. Check the fingerprints in Settings.")
+      : t("Could not verify the content key. Reconnect or restore a backup in Settings.")
+    setNotice({ text, tone: "warn" })
+    return
   }
+  const fp = core.ackFpFor(accountId)
+  if (!fp || fp === before) return
+  sendAckReport(fp)
+  drainAllDeferred()
+  setNotice({ text: t("Account content key received (ACK): this device now holds the content key."), tone: "warn" })
 }
 
-/** Locate the initial history cursor by fingerprinting the current transcript head against expanding windows. */
-export async function discoverHistoryAnchor(args: {
-  items: Transcript["items"]
-  alive: () => boolean
-  fetchWindow: (limit: number) => Promise<EntriesResult>
-  remember: (page: EntriesResult) => void
-}): Promise<{ cursor: { entryId: string; index: number }; chain: ChainEntry[] } | null> {
-  const head = headFingerprints(args.items)
-  if (!head.length) throw new RelayError("bad_args", t("No historical entries available to align with the current transcript"))
-  let limit = HISTORY_DISCOVERY_START
-  for (let round = 0; round < 6; round += 1) {
-    const page = await args.fetchWindow(limit)
-    if (!args.alive()) return null
-    args.remember(page)
-    const tail = page.entries[page.entries.length - 1]
-    const seg = chainInWindow(page, page.leafId || entryIdOf(tail))
-    const hit = findAnchor(seg, head)
-    if (hit) return { cursor: { entryId: hit.id, index: hit.index }, chain: seg }
-    if (windowStartOf(page) <= 0) {
-      throw new RelayError("bad_args", t("Transcript entries don't align with local session entries (possibly due to a recent branch switch). Reopen the session and try again"))
-    }
-    limit *= 2
+/** Normal requests are answered only by a key-authenticated holder in
+ * the same account. No credential or sender data is copied into the reply. */
+export async function handleContentKeyRequestFrame({ ws, active, accountId, core, msg }: KeyExchange): Promise<void> {
+  const target = parseContentKeyRequestMsg(msg)
+  if (!active() || !core || !target || !accountId || accountId !== core.accountId() || target.account !== accountId ||
+      target.fromFp === core.snapshot().keyFp || core.snapshot().keyMismatch || !core.hasAckFor(accountId)) return
+  try {
+    const blob = await core.wrapAckGrant(accountId, target.fromFp, target.fromBoxPub)
+    if (blob && active() && !core.snapshot().keyMismatch) ws.send(JSON.stringify(contentKeyGrantFrame({ to: target.fromFp, blob })))
+  } catch {
+    // Dropped sockets or invalid recipient keys never trigger a plaintext retry.
   }
-  throw new RelayError("bad_args", t("History is too long to locate the loaded beginning for now. Reopen the session and try again."))
 }

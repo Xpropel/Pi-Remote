@@ -12,6 +12,7 @@ const ROOT = path.resolve(__dirname, "..");
 const require = createRequire(import.meta.url);
 
 const attach = require(path.join(ROOT, "deploy", "attach.cjs"));
+const { profileClient } = require("./helpers/attach-v5.cjs");
 const attachLaunch = require(path.join(ROOT, "deploy", "lib", "attach-launch.cjs"));
 const runHidden = require(path.join(ROOT, "deploy", "run-pi-hidden.cjs"));
 const { createJiti } = require("jiti");
@@ -66,7 +67,7 @@ function makeFakeBridge(overrides = {}) {
     beginImageAddressWait() { return false; },
     tryResolveImageAddress() {},
     emitEvent() {},
-    enqueueManifest() {},
+    sessionChanged() {},
     setBusy(b) { this.busy = b; },
     ...overrides,
   };
@@ -240,33 +241,21 @@ test("AttachController hidden claim liveness, spawn error surfacing, and piRemot
   ctl.ws = { readyState: 1, send: (s) => frames.push(JSON.parse(s)), close() {} };
   assert.equal(ctl.launcher, "hidden");
 
-  // Default get_settings exposes piRemote defaults without needing an active session
-  await ctl.onGetSettings({ id: "gs1", command: "get_settings" });
-  const gs1 = frames.find((f) => f.id === "gs1");
+  // The device exposes defaults immediately, even before a session starts.
+  ctl.authed = true;
+  const profile = profileClient(ctl, frames);
+  const gs1 = profile.read();
   assert.equal(gs1.ok, true);
   assert.deepEqual(gs1.data.settings.piRemote, { idleTimeoutMinutes: 0, launcher: "hidden" });
 
-  // piRemote-only settings_set returns restartRequired:false and updates this.launcher live
-  await ctl.onSettingsSet({
-    id: "ss1",
-    command: "settings_set",
-    args: { settings: { piRemote: { idleTimeoutMinutes: 12, launcher: "tmux" } } },
-  });
-  const ss1 = frames.find((f) => f.id === "ss1");
+  const ss1 = profile.update(gs1.data.revision, { piRemote: { idleTimeoutMinutes: 12, launcher: "tmux" } });
   assert.equal(ss1.ok, true);
   assert.equal(ss1.data.restartRequired, false);
   assert.equal(ctl.launcher, "tmux");
-
-  // Switch back to hidden so spawnPlanned uses the hidden launcher without start-pi.sh
-  await ctl.onSettingsSet({
-    id: "ss2",
-    command: "settings_set",
-    args: { settings: { piRemote: { launcher: "hidden" } } },
-  });
+  const ss2 = profile.update(ss1.data.revision, { piRemote: { launcher: "hidden" } });
+  assert.equal(ss2.ok, true);
   assert.equal(ctl.launcher, "hidden");
-
-  await ctl.onGetSettings({ id: "gs2", command: "get_settings" });
-  assert.deepEqual(frames.find((f) => f.id === "gs2").data.settings.piRemote, { idleTimeoutMinutes: 12, launcher: "hidden" });
+  assert.deepEqual(profile.read().data.settings.piRemote, { idleTimeoutMinutes: 12, launcher: "hidden" });
 
   // Hidden launch failure reads last log line and clears claim
   const pendingFail = ctl.onHarness({ id: "h-fail", command: "harness_start", args: { cwd: app } });
@@ -297,13 +286,13 @@ test("AttachController hidden claim liveness, spawn error surfacing, and piRemot
   attach.writeExitCodePath(exitFile, 0);
   assert.equal(ctl.claimAlive({ hidden: true, at: Date.now(), pidFile, exitFile }), false, "exitFile invalidates claim even if pid is reused");
 
-  // Env override takes precedence over settings.json in get_settings
   ctl.env = { PI_REMOTE_IDLE_TIMEOUT_MINUTES: "0" };
-  await ctl.onGetSettings({ id: "gs3", command: "get_settings" });
-  assert.equal(frames.find((f) => f.id === "gs3").data.settings.piRemote.idleTimeoutMinutes, 0);
+  assert.deepEqual(profile.read().data.settings.piRemote, {
+    idleTimeoutMinutes: 0, launcher: "hidden", idleTimeoutLocked: true,
+  });
 });
 
-test("extension idle auto-kill: scoping, scheduling, blockers, cancellation, settings_set, and clean shutdown", async (t) => {
+test("extension idle auto-kill: scoping, scheduling, blockers, cancellation, profile changes and clean shutdown", async (t) => {
   const dir = mkTmp(t);
   const agentDir = path.join(dir, "agent");
   const env = { PI_CODING_AGENT_DIR: agentDir, PI_REMOTE_HIDDEN_SESSION: "1" };
@@ -393,39 +382,34 @@ test("extension idle auto-kill: scoping, scheduling, blockers, cancellation, set
   assert.equal(dueBridge.pidStopping, true);
   assert.deepEqual(events, ["stop", "shutdown", "exit:0"]);
 
-  // bridgeCmdGetSettings / bridgeCmdSettingsSet integration
-  const prevDir = process.env.PI_CODING_AGENT_DIR;
-  const prevHidden = process.env.PI_REMOTE_HIDDEN_SESSION;
+  // The relay only invalidates the profile. The extension obtains the
+  // new timeout from the same profile on disk and reports runtime state.
+  const previous = { ...process.env };
   process.env.PI_CODING_AGENT_DIR = agentDir;
   process.env.PI_REMOTE_HIDDEN_SESSION = "1";
+  process.env.PI_REMOTE_DEVICE_ID = "computer";
+  delete process.env.PI_REMOTE_IDLE_TIMEOUT_MINUTES;
   try {
     const cmdBridge = makeFakeBridge({
-      pi: { getSettings: () => ({ steeringMode: "all", apiKey: "secret-val" }) },
-      lastReplyAt: Date.now(),
+      authed: true, lastReplyAt: Date.now(), _settingOr: (_key, value) => value,
     });
-    const resSet = bridgeCommands.bridgeCmdSettingsSet(cmdBridge, {
-      settings: { piRemote: { idleTimeoutMinutes: 20, launcher: "hidden" } },
-    });
-    assert.equal(resSet.ok, true);
-    assert.equal(resSet.restartRequired, false);
-    assert.ok(cmdBridge.idleKillAt > Date.now(), "settings_set reschedules idleKillAt immediately");
-    const resGet = bridgeCommands.bridgeCmdGetSettings(cmdBridge);
-    assert.equal(resGet.settings.steeringMode, "all");
-    assert.equal(resGet.settings.piRemote.idleTimeoutMinutes, 20);
-    assert.equal(resGet.settings.piRemote.launcher, "hidden");
-    assert.equal(resGet.settings.piRemote.managed, true);
-    assert.equal(resGet.settings.piRemote.idleKillAt, cmdBridge.idleKillAt);
-    bridgeSync.bridgeCancelIdleKill(cmdBridge);
-
-    // Mixed pi-native + piRemote patch still returns restartRequired:true
-    const resMixed = bridgeCommands.bridgeCmdSettingsSet(cmdBridge, {
-      settings: { steeringMode: "one-at-a-time", piRemote: { idleTimeoutMinutes: 25 } },
-    });
-    assert.equal(resMixed.restartRequired, true);
-    bridgeSync.bridgeCancelIdleKill(cmdBridge);
+    const event = { type: "profile_changed", deviceId: "computer", workspace: null, revision: "b".repeat(32) };
+    writeSettings(agentDir, { piRemote: { idleTimeoutMinutes: 20 } });
+    bridgeSync.bridgeHandle(cmdBridge, { ...event, workspace: dir });
+    bridgeSync.bridgeHandle(cmdBridge, { ...event, deviceId: "another" });
+    assert.equal(cmdBridge.idleKillAt, null);
+    bridgeSync.bridgeHandle(cmdBridge, event);
+    const state = bridgeCommands.bridgeCmdGetState(cmdBridge);
+    assert.deepEqual(state.piRemote, { managed: true, idleKillAt: cmdBridge.lastReplyAt + 20 * 60_000 });
+    writeSettings(agentDir, { piRemote: { idleTimeoutMinutes: 0 } });
+    bridgeSync.bridgeHandle(cmdBridge, { ...event, revision: "a".repeat(32) });
+    assert.equal(cmdBridge.idleKillAt, null);
+    assert.equal(cmdBridge.idleKillTimer, null);
   } finally {
-    if (prevDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = prevDir;
-    if (prevHidden === undefined) delete process.env.PI_REMOTE_HIDDEN_SESSION; else process.env.PI_REMOTE_HIDDEN_SESSION = prevHidden;
+    for (const key of ["PI_CODING_AGENT_DIR", "PI_REMOTE_HIDDEN_SESSION", "PI_REMOTE_DEVICE_ID", "PI_REMOTE_IDLE_TIMEOUT_MINUTES"]) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
   }
 });
 
@@ -465,7 +449,6 @@ test("extension index wiring: agent_settled clears busy before scheduling idle k
     for (const fn of handlers.get(name) || []) fn(event, null);
   };
   // Grab the live Bridge instance by spying on a harmless event handler via input/agent_start -> use global?
-  // Instead, intercept via bridge-sync? No, verify behavior indirectly through get_settings or just wrap prototype:
   // Wait: verify via Bridge.prototype.setBusy capture!
   const BridgeCtor = jiti(path.join(ROOT, "extension", "src", "bridge.ts")).Bridge;
   const origSetBusy = BridgeCtor.prototype.setBusy;
@@ -535,7 +518,6 @@ test("a slow hidden start stays owned across the reply deadline and roster churn
     },
   });
   ctl.ws = { readyState: 1, send: payload => frames.push(JSON.parse(payload)) };
-  ctl.trackLaunch = true;
   const begin = ctl.onHarness({ id: "first", args: { cwd: dir }, timeoutMs: 100 });
   await new Promise(resolve => setImmediate(resolve));
   const launchId = children[0].options.env.PI_REMOTE_LAUNCH_ID;
@@ -581,7 +563,8 @@ test("synchronous spawn failures, early exits and replaced claims are isolated",
   assert.equal((await first).code, "spawn_failed");
   const second = launch();
   await new Promise(resolve => setImmediate(resolve));
-  ctl.observeRooms([{ id: "fresh", cwd: dir, online: true, deviceId: "local" }]);
+  const { launchId } = [...ctl.spawnedByCwd.values()][0];
+  ctl.observeRooms([{ id: "fresh", launchId, cwd: dir, online: true, deviceId: "local" }]);
   await second;
   ctl.observeRooms([]);
   const third = launch();

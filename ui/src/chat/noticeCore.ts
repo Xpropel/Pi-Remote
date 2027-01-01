@@ -505,6 +505,20 @@ export function retractNoticeScope(state: NoticeState, scope: string, now: numbe
   return fillVisible({ ...current, visible, queue }, now)
 }
 
+/** A withdrawal ends both the notice and its context, including any
+ * already visible actions. Filter the whole batch before filling a slot. */
+function retireRoomNotices(state: NoticeState, rooms: ReadonlySet<string>, now: number): NoticeState {
+  if (!rooms.size || (!state.visible.length && !state.queue.length)) return state
+  const retired = (key: string | null) => key?.startsWith("room:") && rooms.has(key.slice(5))
+  const keep = (item: NoticeItem) => !retired(item.scope) && !retired(item.context)
+  const visible = state.visible.filter(keep)
+  const queue = state.queue.filter(keep)
+  if (visible.length === state.visible.length && queue.length === state.queue.length) return state
+  const next = { ...state, visible, queue }
+  const current = expireVisible(next, now)
+  return current === next ? fillVisible(next, now) : current
+}
+
 /** "Clear all" for compat shim: preserves seq to prevent id reuse. */
 export function clearNotices(state: NoticeState): NoticeState {
   return { ...state, visible: [], queue: [] }
@@ -602,6 +616,7 @@ export type NoticeEvent =
   | { type: "pause"; id: string; reason: NoticePauseReason; now: number }
   | { type: "resume"; id: string; reason: NoticePauseReason; now: number }
   | { type: "retract-scope"; scope: string; now: number }
+  | { type: "retire-rooms"; rooms: ReadonlySet<string>; now: number }
   | { type: "set-max-visible"; maxVisible: number; now: number }
   | { type: "set-hidden"; hidden: boolean; now: number }
   | { type: "clear" }
@@ -623,6 +638,8 @@ export function noticeReducer(state: NoticeState, event: NoticeEvent): NoticeSta
       return resumeNotice(state, event.id, event.reason, event.now)
     case "retract-scope":
       return retractNoticeScope(state, event.scope, event.now)
+    case "retire-rooms":
+      return retireRoomNotices(state, event.rooms, event.now)
     case "set-max-visible":
       return setNoticeMaxVisible(state, event.maxVisible, event.now)
     case "set-hidden":

@@ -26,6 +26,7 @@ export function MobileNavShell({
   onDrawerOpenChange,
   sessionTitle,
   sessionSubtitle,
+  sessionBadge,
   sessionAttentionCount,
   onSessionInfo,
   onSessionPane,
@@ -36,14 +37,14 @@ export function MobileNavShell({
   archiveView,
   archivedCount,
   children,
-}: PiMobileNavProps & { children?: ReactNode }) {
+}: PiMobileNavProps & { children?: ReactNode; sessionBadge?: ReactNode }) {
   const [innerDrawer, setInnerDrawer] = useState(false)
   const open = drawerOpen ?? innerDrawer
   const setOpen = (next: boolean) => {
     if (drawerOpen === undefined) setInnerDrawer(next)
     onDrawerOpenChange?.(next)
   }
-  const edge = useRef<{ x: number; y: number } | null>(null)
+  const edge = useRef<{ x: number; y: number; pointerId: number } | null>(null)
   // A navigation or a mode change from a peer can unmount an open drawer
   // before its closing animation runs. Do not reopen it on the next chat.
   const canShowDrawer = mode === "drawer" && page === "session" && !data.search.open
@@ -90,14 +91,20 @@ export function MobileNavShell({
     <div
       {...rootProps}
       onPointerDown={(event) => {
-        if (mode !== "drawer" || open || event.clientX > 24) return
-        edge.current = { x: event.clientX, y: event.clientY }
+        edge.current = null
+        if (mode !== "drawer" || open || !event.isPrimary || event.button !== 0 || event.clientX > 24) return
+        edge.current = { x: event.clientX, y: event.clientY, pointerId: event.pointerId }
+      }}
+      onPointerMove={(event) => {
+        const start = edge.current
+        if (start && (start.pointerId !== event.pointerId || Math.abs(event.clientY - start.y) >= 40)) edge.current = null
       }}
       onPointerCancel={() => { edge.current = null }}
+      onLostPointerCapture={() => { edge.current = null }}
       onPointerUp={(event) => {
         const start = edge.current
         edge.current = null
-        if (!start || open || mode !== "drawer") return
+        if (!start || event.pointerId !== start.pointerId || open || mode !== "drawer") return
         if (event.clientX - start.x > 44 && Math.abs(event.clientY - start.y) < 40) setOpen(true)
       }}
     >
@@ -105,6 +112,7 @@ export function MobileNavShell({
         variant="chat"
         title={sessionTitle || data.serverName}
         subtitle={sessionTitle ? sessionSubtitle : undefined}
+        titleBadge={sessionTitle ? sessionBadge : undefined}
         attentionCount={sessionAttentionCount}
         onTitleClick={onSessionInfo}
         onOpenDrawer={mode === "drawer" ? () => setOpen(true) : undefined}

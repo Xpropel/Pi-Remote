@@ -1,5 +1,5 @@
 import { translate } from "@/i18n"
-import { useEffect, useRef, useState, type ReactNode } from "react"
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import "./tokens.css"
 import "./sidebar.css"
 import { SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN, type PiSidebarGroup, type PiSidebarProps, type PiSidebarSession } from "./types"
@@ -42,11 +42,11 @@ export interface UnifiedSidebarView {
  * -> identity row; resizable 220-360 (double-click resets) / collapsible to 56px icon rail, persisted via host actions. Consumes only `--sb-*` colors.
  */
 export function UnifiedSidebar({ data, actions, slots, className, onHoverSession, view }: PiSidebarProps & { view?: UnifiedSidebarView }) {
-  const widthRef = useRef(data.width)
+  const endResize = useRef<(() => void) | null>(null)
   const wasSearchOpen = useRef(data.search.open)
   const [dragging, setDragging] = useState(false)
-  widthRef.current = data.width
   const collapsed = data.collapsed
+  useLayoutEffect(() => () => endResize.current?.(), [collapsed])
   const newLabel = data.newSessionLabel ?? t("New session")
   const shortcuts = view?.shortcuts
   // a11y: restore focus to the search button after closing search.
@@ -59,32 +59,43 @@ export function UnifiedSidebar({ data, actions, slots, className, onHoverSession
   }, [data.search.open])
   const style = { "--sb-width": `${collapsed ? 56 : data.width}px` } as React.CSSProperties
   const onResizeStart = (event: React.PointerEvent<HTMLSpanElement>) => {
-    if (event.button !== 0) return
+    if (event.button !== 0 || endResize.current) return
     event.preventDefault()
-    const startX = event.clientX
-    const startWidth = widthRef.current
-    const target = event.currentTarget
-    target.setPointerCapture?.(event.pointerId)
+    const { clientX: startX, pointerId, currentTarget: target } = event
+    const startWidth = data.width
+    let width = startWidth
+    target.setPointerCapture?.(pointerId)
     setDragging(true)
     const body = document.body.style
     const restore = { cursor: body.cursor, userSelect: body.userSelect }
     body.cursor = "col-resize"
     body.userSelect = "none"
-    const move = (moveEvent: PointerEvent) => {
-      widthRef.current = clampWidth(startWidth + (moveEvent.clientX - startX))
-      actions.resize(widthRef.current)
+    const controller = new AbortController()
+    const { signal } = controller
+    const move = (next: PointerEvent) => {
+      if (next.pointerId !== pointerId) return
+      const requested = clampWidth(startWidth + next.clientX - startX)
+      if (width === requested) return
+      width = requested
+      actions.resize(width)
     }
-    const up = () => {
-      window.removeEventListener("pointermove", move)
-      window.removeEventListener("pointerup", up)
-      window.removeEventListener("pointercancel", up)
+    const finish = () => {
+      controller.abort()
+      endResize.current = null
+      if (target.hasPointerCapture?.(pointerId)) target.releasePointerCapture(pointerId)
       body.cursor = restore.cursor
       body.userSelect = restore.userSelect
       setDragging(false)
     }
-    window.addEventListener("pointermove", move)
-    window.addEventListener("pointerup", up)
-    window.addEventListener("pointercancel", up)
+    const up = (next: PointerEvent) => {
+      if (next.pointerId === pointerId) finish()
+    }
+    endResize.current = finish
+    window.addEventListener("pointermove", move, { signal })
+    window.addEventListener("pointerup", up, { signal })
+    window.addEventListener("pointercancel", up, { signal })
+    window.addEventListener("blur", finish, { signal })
+    target.addEventListener("lostpointercapture", up, { signal })
   }
   const showInbox = typeof data.inboxCount === "number" && !!actions.openInbox
   const inboxCount = data.inboxCount ?? 0

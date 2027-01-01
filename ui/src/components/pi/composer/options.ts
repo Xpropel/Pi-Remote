@@ -5,6 +5,46 @@ import type { CHostMessage } from "./types"
 import { t } from "../../../i18n/index.ts"
 import { elapsedText } from "../../../i18n/relative.ts"
 
+/** Default placeholder; non-defaults only use the three short strings from section 1.6 ("Queue while busy", "Input disabled", "Load on send"), with details in the status row below */
+export const FOLLOW_UP_PLACEHOLDER = t("Continue asking…")
+/** S7 and approval-blocked placeholder */
+export const BLOCKED_PLACEHOLDER = t("Input disabled")
+
+/** First message of a new session can only be plain text: no slash / @ menu here (available after session starts in follow-up composer) */
+export const EMPTY_PLACEHOLDER = t("What should pi do?")
+
+/** Fallback when device default model name is unavailable */
+export const EMPTY_MODEL_FALLBACK = t("Device default model")
+
+/** K08 extension statuses cap: max 2 segments, 24 chars each (truncate with "..." beyond) */
+export const STATUS_EXTRA_MAX = 2
+export const STATUS_EXTRA_CHARS = 24
+
+export function statusExtraOf(extra: readonly string[] | undefined): string[] {
+  const labels: string[] = []
+  for (const entry of extra ?? []) {
+    const text = entry.trim()
+    if (!text) continue
+    // A Unicode code point occupies at most two UTF-16 code units.
+    const chars = Array.from(text.slice(0, (STATUS_EXTRA_CHARS + 1) * 2))
+    labels.push(chars.length > STATUS_EXTRA_CHARS ? `${chars.slice(0, STATUS_EXTRA_CHARS - 1).join("")}…` : text)
+    if (labels.length === STATUS_EXTRA_MAX) break
+  }
+  return labels
+}
+
+/** Settings categories (H01): Appearance / Conversation / Notifications & sounds / Device / Connection & help / About */
+export const SETTINGS_SECTIONS = [
+  { id: "appearance", label: t("Appearance") },
+  { id: "conversation", label: t("Conversation") },
+  { id: "notify", label: t("Notifications & sounds") },
+  { id: "devices", label: t("Device") },
+  { id: "mobile", label: t("Mobile") },
+  { id: "usage", label: t("Usage activity") },
+  { id: "connection", label: t("Connection & help") },
+  { id: "about", label: t("About") },
+] as const
+
 /** Delivery mode labels (E04; protocol terms steer / follow_up do not appear in UI) */
 export const DELIVERY_LABEL: Record<"steer" | "follow_up", string> = {
   steer: t("Insert into current turn"),

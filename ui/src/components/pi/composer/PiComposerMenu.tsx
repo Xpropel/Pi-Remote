@@ -3,6 +3,7 @@ import { DropdownMenu } from "radix-ui"
 import { FileTypeIcon, MENU_DIVIDER_BORDER, MENU_ROW_HL, MENU_ROW_HL_DATA, MENU_ROW_HL_HOVER, MenuLabel, MenuSeparator, MenuSurface } from "@/components/kit"
 import { fileKindOf } from "@/components/kit/diff/shared"
 import { ChartColumn, FileText, Image as ImageIcon, SquareSlash } from "@/components/kit/icons"
+import { highlightMatch } from "@/pi/model/highlightMatch"
 import { usePiMenuSurface } from "@/components/pi/shared/layers"
 import { cn } from "@/lib/utils"
 import { filterMentions, mentionDir, mentionLabel } from "./options"
@@ -261,15 +262,9 @@ export function PiSlashMenu({ variant, groups, activeKey, activeIndex, onActiveC
 
 /** Bold the matching substring in the filename (case-insensitive) */
 function Highlight({ text, query }: { text: string; query: string }) {
-  const i = query ? text.toLowerCase().indexOf(query.toLowerCase()) : -1
-  if (i < 0) return <>{text}</>
-  return (
-    <>
-      {text.slice(0, i)}
-      <b className="font-(--cw-weight-semibold)">{text.slice(i, i + query.length)}</b>
-      {text.slice(i + query.length)}
-    </>
-  )
+  const hit = highlightMatch(text, query)
+  if (!hit) return <>{text}</>
+  return <>{hit.before}<b className="font-(--cw-weight-semibold)">{hit.match}</b>{hit.after}</>
 }
 
 export interface PiMentionMenuProps extends Omit<PiComposerMenuProps, "children">, ListboxRowHandlers {

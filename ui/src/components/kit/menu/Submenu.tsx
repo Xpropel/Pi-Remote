@@ -8,8 +8,10 @@ import { useCallback, useEffect, useRef, useState, type ComponentProps, type CSS
 import { ContextMenu as ContextMenuPrimitive, DropdownMenu as DropdownMenuPrimitive } from "radix-ui"
 import type { Forced } from "@/components/kit/types"
 import { cn } from "@/lib/utils"
-import { MenuItemContent, menuItemClass } from "./MenuItem"
-import { MenuSurfaceImpl, useMenuContext, type MenuSurfaceProps } from "./MenuSurface"
+import { MenuItemContent } from "./MenuItem"
+import { menuItemClass } from "./styles"
+import { useMenuContext } from "./context"
+import { MenuSurfaceImpl, type MenuSurfaceProps } from "./MenuSurface"
 
 export interface SubmenuProps extends Omit<ComponentProps<"div">, "children" | "onSelect"> {
   /** Parent row label */

@@ -6,6 +6,7 @@ const os = require("node:os");
 const path = require("node:path");
 const ROOT = path.resolve(__dirname, "../..");
 
+/** @param {string} value */
 function unescapeEnvValue(value) {
   let v = String(value ?? "").trim();
   if ((v.startsWith('"') && v.endsWith('"') && v.length >= 2) || (v.startsWith("'") && v.endsWith("'") && v.length >= 2)) {
@@ -14,7 +15,12 @@ function unescapeEnvValue(value) {
   return v.trim();
 }
 
-function parseEnv(text) {
+/**
+ * @param {string} text
+ * @param {(key: string, value: string) => void} [assignment] Observe duplicates before the last value wins.
+ */
+function parseEnv(text, assignment) {
+  /** @type {Record<string, string>} */
   const out = {};
   const src = String(text || "").replace(/^\uFEFF/, "");
   for (const line of src.split(/\r?\n/)) {
@@ -22,7 +28,10 @@ function parseEnv(text) {
     if (!s || s.startsWith("#")) continue;
     const i = s.indexOf("=");
     if (i <= 0) continue;
-    out[s.slice(0, i).trim()] = unescapeEnvValue(s.slice(i + 1));
+    const key = s.slice(0, i).trim();
+    const value = unescapeEnvValue(s.slice(i + 1));
+    assignment?.(key, value);
+    out[key] = value;
   }
   return out;
 }
@@ -30,6 +39,7 @@ function parseEnv(text) {
 /**
  * Resolve env file path: `--env <file>` > `ATTACH_ENV_FILE` > repo-root `.env`.
  * Returns { path, source, explicit } without reading files or touching the network.
+ * @param {readonly string[]} [argv] @param {NodeJS.ProcessEnv} [environ] @param {string} [root]
  */
 function resolveEnvFile(argv = [], environ = process.env, root = ROOT) {
   const args = Array.isArray(argv) ? argv : [];
@@ -48,7 +58,8 @@ function resolveEnvFile(argv = [], environ = process.env, root = ROOT) {
 }
 
 /** Same path forms as Pi. An invalid override must not fall through to
- * the default profile, particularly when starting a child in another cwd. */
+ * the default profile, particularly when starting a child in another cwd.
+ * @param {string} value @param {string} [home] */
 function piDirectory(value, home = os.homedir()) {
   const raw = String(value || "").trim();
   if (raw === "~") return home;
@@ -60,11 +71,13 @@ function piDirectory(value, home = os.homedir()) {
   return path.resolve(raw);
 }
 
+/** @param {NodeJS.ProcessEnv} [env] @param {string} [home] */
 function agentDirectory(env = process.env, home = os.homedir()) {
   const raw = String(env?.PI_CODING_AGENT_DIR || "").trim();
   return raw ? piDirectory(raw, home) : path.join(home, ".pi", "agent");
 }
 
+/** @param {NodeJS.ProcessEnv} [environ] */
 function defaultAttachFile(environ = process.env) {
   const override = environ.PI_REMOTE_ATTACH_FILE;
   if (override && String(override).trim()) return path.resolve(String(override).trim());
@@ -78,8 +91,10 @@ function defaultAttachFile(environ = process.env) {
  * must not drift with the launch cwd); a relative process-env value resolves
  * against the cwd. defaultPath replaces only the built-in default location
  * (deploy/linux/device.cjs resolves its agent home through injected options).
+ * @param {string} [envPath] @param {NodeJS.ProcessEnv} [environ] @param {string} [defaultPath]
  */
 function resolveAttachFile(envPath, environ = process.env, defaultPath = "") {
+  /** @type {Record<string, string>} */
   let fileVars = {};
   if (envPath && fs.existsSync(envPath)) {
     try {
@@ -87,7 +102,7 @@ function resolveAttachFile(envPath, environ = process.env, defaultPath = "") {
     } catch {}
   }
   const fromFile = typeof fileVars.PI_REMOTE_ATTACH_FILE === "string" ? fileVars.PI_REMOTE_ATTACH_FILE.trim() : "";
-  if (fromFile) return path.resolve(path.dirname(envPath), fromFile);
+  if (fromFile && envPath) return path.resolve(path.dirname(envPath), fromFile);
   const fromEnv = environ && typeof environ.PI_REMOTE_ATTACH_FILE === "string" ? environ.PI_REMOTE_ATTACH_FILE.trim() : "";
   if (fromEnv) return path.resolve(fromEnv);
   if (defaultPath) return path.resolve(defaultPath);

@@ -18,16 +18,22 @@ import { AgentProse, ChatColumn, InlineLink } from "@/components/kit"
 import { cn } from "@/lib/utils"
 import { piAgoEn, piDuration, piThinkSeconds, piTokens } from "@/components/pi/shared/format"
 import { usePiStatic } from "@/components/pi/shared/layers"
+import { earlierPage, newerPage, pageSettled, positionedPage, rejoinLoadedTail, type ReadingPage } from "@/pi/model/readingPage"
+import { useBranchRead, type BranchSource } from "@/pi/hooks/useBranchRead"
 import { usePiMotion } from "@/pi/hooks/useReducedMotion"
 import { usePiStickToBottom } from "@/pi/hooks/usePiStickToBottom"
-import { isOwnSendAppended, lastKeyOf, newItemsAfter, PI_TRANSCRIPT_WINDOW, showEarlierText, transcriptWindowOf } from "@/pi/model/transcriptWindow"
-import { PiTranscriptActionsContext, usePiTranscriptActions, type PiTranscriptActions } from "./actions"
+import { isOwnSendAppended, lastKeyOf, newItemsAfter, PI_TRANSCRIPT_WINDOW, showEarlierText, showNewerText, transcriptWindowOf } from "@/pi/model/transcriptWindow"
+import { FileRefOriginContext, PiTranscriptActionsContext, usePiTranscriptActions, type PiTranscriptActions } from "./actions"
+import { DeferredCodeHighlight } from "./useCachedHighlightLines"
 import { PiDiffCard } from "./PiDiffCard"
 import { PiProse } from "./PiProse"
+import { LiveReplyBody } from "./LiveReplyBody"
+import { PiReply } from "./PiReply"
+import { REPLY_SECTION_THRESHOLD } from "./replySections"
 import { PiSelectionToolbar } from "./PiSelectionToolbar"
-import { PiExploreRows, PiReceipt, PiRunningLine, PiThinking, PiToolLine, PiTurnError } from "./PiStreamLines"
+import { PiExploreRows, PiReceipt, PiRunningLine, PiStreamTopLine, PiThinking, PiToolLine, PiTurnError, type PiStreamTopLineItem } from "./PiStreamLines"
 import { PiTerminalCard } from "./PiTerminalCard"
-import { PiImageGrid, PiReplyActions, PiUserTurn } from "./PiTurnParts"
+import { PiImageGrid, PiReplyActions, PiUserTurn, PreviewNotice } from "./PiTurnParts"
 import { T_SECONDARY, TOUCH_44_TEXT } from "./styles"
 import {
   bashPhrase,
@@ -50,7 +56,7 @@ import {
 } from "./tools"
 import { itemEndOf, lastAssistantOf, retryTurnOf, runningTurnOf, splitTurns, turnDurationOf, turnViewsOf, type Turn } from "./turns"
 import type { PiAssistantItem, PiBlock, PiDensity, PiImagePart, PiItem, PiSubagent, PiToolBlock } from "@/components/pi/shared/types"
-import { tpl } from "../../../i18n/index.ts"
+import { t, tpl } from "../../../i18n/index.ts"
 
 /** Imperative handle for PiTranscript (interactive mode via ref): tray "Scroll to bottom" button calls scrollToBottom. */
 export interface PiTranscriptHandle {
@@ -72,6 +78,8 @@ export interface PiTranscriptProps {
   density?: PiDensity
   /** Stream top notice line (PiStreamTopLine: backfill error, offline read-only, unloaded hint...). */
   topLine?: ReactNode
+  /** Only offer a network read after all locally available items are visible. */
+  history?: BranchSource
   /**
    * Turn in progress: hides elapsed duration and action row; shows "Working 42s" at stream tail.
    * line: false = turn still active without rendering running row (while awaiting user reply, state lives on the approval card only, §5).
@@ -110,6 +118,8 @@ export interface PiTranscriptProps {
   static?: boolean
   /** Session identifier: changing switches session (resets render window to 300, scrolls to bottom, fades in). */
   sessionKey?: string
+  evicted?: number
+  onDetached?: (rows: readonly PiItem[] | null) => void
   /** Interactive: called when stick-to-bottom state changes (fires once on mount). Container forwards scrollDown / newCount to tray. */
   onStickChange?: (state: PiStickChange) => void
   /** Interactive: clicked an image inside a user card or read result (opens lightbox). */
@@ -192,32 +202,46 @@ function desktopColumn(layout: "centered" | "pane") {
 /**
  * Interactive mode (PLAN 4.3):
  * - Reuses existing scroll containers: desktop = ChatColumn [data-cw-scroller], phone = single PiPhonePage [data-pi-scroller] (no extra wrapper;
- *   overscroll-behavior is already contain, design §4.5). Attaches use-stick-to-bottom via usePiStickToBottom instead of ChatColumn's
- *   built-in auto-stick (which only yields to wheel/touch and pulls back on keyboard scroll-up).
+ *   overscroll-behavior is already contain, design §4.5). usePiStickToBottom owns both the scroller and the content box.
  * - Root exposes data-pi-stick="bottom" | "free" and data-pi-new-count for ui-interact assertions.
  */
 function PiTranscriptLive(props: PiTranscriptProps) {
   const { items, variant, scroll = "bottom", layout = "centered", autoScroll = true, className, sessionKey, onStickChange, ref } = props
   const phone = variant === "phone"
-  const stick = usePiStickToBottom()
+  const [page, setPage] = useState<ReadingPage | null>(null)
+  const win = useMemo(() => positionedPage(items, page), [items, page])
+  const { onDetached, evicted = 0 } = props
+  useLayoutEffect(() => { onDetached?.(win.detached ? win.visible : null) }, [onDetached, win.detached, win.visible])
+  const { earlier, newer, cancel, read } = useBranchRead(sessionKey, props.history, page, win, setPage)
+  const follow = autoScroll && !win.ahead
+  const stick = usePiStickToBottom(follow)
+  const atBottom = !win.ahead && stick.atBottom
   const { pageTransitionMs } = usePiMotion()
-  const [limit, setLimit] = useState(PI_TRANSCRIPT_WINDOW)
-  /** Last item when leaving bottom: key + index at that moment (falls back to index if key is replaced in place, O-R1). */
   const [mark, setMark] = useState<{ key: string; at: number } | null>(null)
   const [shownKey, setShownKey] = useState(sessionKey)
-  // Session switch: reset render window to 300 and clear new-message counter (adjust state during render per React docs).
   const switched = sessionKey !== shownKey
+  const joined = rejoinLoadedTail(page, items)
   if (switched) {
     setShownKey(sessionKey)
-    setLimit(PI_TRANSCRIPT_WINDOW)
+    setPage(null)
     setMark(null)
+  } else if (joined !== page) {
+    setPage(joined)
+  } else if (page && pageSettled(page, win.visible)) {
+    setPage({ ...page, visible: win.visible })
   }
-  // Record last item when leaving bottom and clear on return (D21 "N new messages" counts items after this marker).
+  // Leaving the tail freezes the start of the visible range, even if new
+  // messages arrive. Only a real return to the latest page releases it.
   const lastKey = lastKeyOf(items)
-  if (!switched && !stick.atBottom && mark == null && lastKey != null) setMark({ key: lastKey, at: items.length - 1 })
-  if (stick.atBottom && mark != null) setMark(null)
-  const newCount = stick.atBottom ? 0 : newItemsAfter(items, mark?.key ?? null, mark?.at)
-  const win = transcriptWindowOf(items, limit)
+  if (!switched && !atBottom && mark == null && lastKey != null) {
+    setMark({ key: lastKey, at: evicted + items.length - 1 })
+    if (!page) setPage({ visible: win.visible, root: !win.hidden && !props.history?.history.truncated })
+  }
+  if (atBottom && mark != null) {
+    setMark(null)
+    setPage(null)
+  }
+  const newCount = atBottom ? 0 : newItemsAfter(items, mark?.key ?? null, mark?.at, evicted)
 
   /** Phone = root node; desktop = empty tail anchor (ChatColumn does not expose scroll ref, so search upward from anchor). */
   const anchorRef = useRef<HTMLDivElement>(null)
@@ -228,8 +252,7 @@ function PiTranscriptLive(props: PiTranscriptProps) {
   const autoScrollRef = useRef(autoScroll)
   useLayoutEffect(() => {
     autoScrollRef.current = autoScroll
-    if (!autoScroll) release()
-  }, [autoScroll, release])
+  }, [autoScroll])
   useLayoutEffect(() => {
     const el = anchorRef.current
     const scroller = el?.closest<HTMLElement>(phone ? "[data-pi-scroller]" : "[data-cw-scroller]") ?? null
@@ -239,24 +262,11 @@ function PiTranscriptLive(props: PiTranscriptProps) {
     if (scroller) {
       // Land directly at target offset before paint (no flash at top); numeric value stays parked without sticking.
       const at = initialScroll.current
-      if (at === "bottom") scroller.scrollTop = scroller.scrollHeight
-      else {
-        scroller.scrollTop = at
-        release()
-      }
-      if (!autoScrollRef.current) release()
+      scroller.scrollTop = at === "bottom" ? scroller.scrollHeight : at
     }
     attach(scroller, content)
-    // When autoScroll is off, growing content will not scroll automatically; keep contentRef so manual "Scroll to bottom" and newCount still work.
-    const ro =
-      content && typeof ResizeObserver !== "undefined"
-        ? new ResizeObserver(() => {
-            if (!autoScrollRef.current) release()
-          })
-        : null
-    if (ro && content) ro.observe(content)
+    if (typeof initialScroll.current === "number") release()
     return () => {
-      ro?.disconnect()
       attach(null, null)
       scrollerRef.current = null
       contentRef.current = null
@@ -275,27 +285,70 @@ function PiTranscriptLive(props: PiTranscriptProps) {
     if (pageTransitionMs > 0) contentRef.current?.animate?.([{ opacity: 0 }, { opacity: 1 }], { duration: SWITCH_FADE_MS, easing: "ease-out" })
   }, [shownKey, scrollToBottom, release, pageTransitionMs])
 
-  // Message sent from this page (O-R1): jump to bottom and re-stick so the stream does not stay parked at an earlier scroll position.
+  const jumping = useRef(false)
+  const jumpToLatest = useCallback(() => {
+    cancel()
+    if (!win.ahead) return scrollToBottom()
+    jumping.current = true
+    setPage(null)
+  }, [win.ahead, scrollToBottom, cancel])
+  useLayoutEffect(() => {
+    if (!jumping.current || page != null) return
+    jumping.current = false
+    scrollToBottom(true)
+  }, [page, scrollToBottom])
   const sentLast = useRef(lastKey)
   useLayoutEffect(() => {
     const prev = sentLast.current
     sentLast.current = lastKey
-    if (isOwnSendAppended(items, prev)) scrollToBottom()
-  }, [items, lastKey, scrollToBottom])
+    if (isOwnSendAppended(items, prev)) jumpToLatest()
+  }, [items, lastKey, jumpToLatest])
 
-  // Show earlier page: record distance from bottom and restore after prepending so viewport content does not jump.
-  const restore = useRef<number | null>(null)
+  // A page can come from the local render window or from the computer.
+  // Keep the same visible turn in place unless the reader moved meanwhile.
+  const restore = useRef<{ node: Element | null; y: number; top: number; distance: number; session: typeof sessionKey; remote: boolean } | null>(null)
+  const remember = useCallback((direction: "earlier" | "newer" | "remote") => {
+    const el = scrollerRef.current
+    if (!el) return
+    const turns = el.querySelectorAll('[data-pi-part="turn"]')
+    const node = turns[direction === "newer" ? turns.length - 1 : 0] ?? null
+    restore.current = { node, y: node?.getBoundingClientRect().top ?? 0, top: el.scrollTop, distance: el.scrollHeight - el.scrollTop, session: sessionKey, remote: direction === "remote" }
+  }, [sessionKey])
   const showEarlier = useCallback(() => {
-    const s = scrollerRef.current
-    restore.current = s ? s.scrollHeight - s.scrollTop : null
-    setLimit((l) => l + PI_TRANSCRIPT_WINDOW)
-  }, [])
+    cancel()
+    remember("earlier")
+    setPage(earlierPage(items, win))
+  }, [cancel, remember, items, win])
+  const stayedAtEdge = () => {
+    const prior = restore.current
+    const root = scrollerRef.current
+    return !!root && !!prior && Math.abs(root.scrollTop - prior.top) < 64
+  }
+  const showNewer = () => {
+    if (win.remoteAhead && (page?.leaf || !props.history)) return jumpToLatest()
+    remember("newer")
+    if (win.remoteAhead) void read("newer", stayedAtEdge)
+    else {
+      cancel()
+      setPage(newerPage(items, win))
+    }
+  }
+  const requestEarlier = () => {
+    remember("remote")
+    void read("history", stayedAtEdge)
+  }
+  // A Load click can beat the scroll event that freezes the live tail.
+  // Freezing keeps the same rows on screen, so retain the request's
+  // anchor until the displayed range actually changes.
+  const firstKey = win.visible[0]?.key
+  const finalKey = win.visible.at(-1)?.key
   useLayoutEffect(() => {
     const s = scrollerRef.current
-    if (restore.current == null || !s) return
-    s.scrollTop = s.scrollHeight - restore.current
+    const old = restore.current
     restore.current = null
-  }, [limit])
+    if (!old || !s || old.session !== sessionKey || (old.remote && Math.abs(old.top - s.scrollTop) > 2)) return
+    s.scrollTop = old.node?.isConnected ? s.scrollTop + old.node.getBoundingClientRect().top - old.y : s.scrollHeight - old.distance
+  }, [firstKey, finalKey, sessionKey])
 
   // Store callback in a ref so inline functions from containers do not re-trigger reporting every render.
   const onStick = useRef(onStickChange)
@@ -303,11 +356,11 @@ function PiTranscriptLive(props: PiTranscriptProps) {
     onStick.current = onStickChange
   })
   useEffect(() => {
-    onStick.current?.({ atBottom: stick.atBottom, newCount })
-  }, [stick.atBottom, newCount])
-  useImperativeHandle(ref, () => ({ scrollToBottom: () => scrollToBottom() }), [scrollToBottom])
+    onStick.current?.({ atBottom, newCount })
+  }, [atBottom, newCount])
+  useImperativeHandle(ref, () => ({ scrollToBottom: jumpToLatest }), [jumpToLatest])
 
-  const stickData = { "data-pi-stick": stick.atBottom ? "bottom" : "free", "data-pi-new-count": String(newCount) }
+  const stickData = { "data-pi-stick": atBottom ? "bottom" : "free", "data-pi-new-count": String(newCount) }
   const content = (
     <TranscriptContent
       src={props}
@@ -315,6 +368,13 @@ function PiTranscriptLive(props: PiTranscriptProps) {
       hidden={win.hidden}
       nextPage={win.nextPage}
       onShowEarlier={showEarlier}
+      newer={win.remoteAhead ? 1 : win.nextNewer}
+      newerLabel={win.remoteAhead ? (page?.leaf || !props.history ? t("Scroll to bottom") : t("Load newer messages")) : undefined}
+      newerStatus={newer ?? undefined}
+      earlierStatus={earlier ?? undefined}
+      onShowNewer={showNewer}
+      onRequestEarlier={requestEarlier}
+      beforeAppend={stick.beforeAppend}
       onOpenImage={props.onOpenImage}
     />
   )
@@ -328,7 +388,7 @@ function PiTranscriptLive(props: PiTranscriptProps) {
   return (
     <ChatColumn data-pi-part="transcript" data-variant="desktop" {...stickData} {...desktopColumn(layout)} className={className}>
       {content}
-      <PiSelectionToolbar containerRef={scrollerRef} onQuote={props.actions?.quoteSelection} />
+      <PiSelectionToolbar key={sessionKey} containerRef={scrollerRef} onQuote={props.actions?.quoteSelection} />
       <div ref={anchorRef} aria-hidden data-pi-part="stream-end" />
     </ChatColumn>
   )
@@ -345,6 +405,13 @@ interface TranscriptContentProps {
   nextPage: number
   /** Interactive: click handler for "Show earlier N". */
   onShowEarlier?: () => void
+  newer?: number
+  newerLabel?: string
+  earlierStatus?: PiStreamTopLineItem
+  newerStatus?: PiStreamTopLineItem
+  onShowNewer?: () => void
+  onRequestEarlier?: () => void
+  beforeAppend?: () => void
   /** Interactive: click handler for images (omitted in static mode). */
   onOpenImage?: PiOpenImage
 }
@@ -356,8 +423,11 @@ interface TranscriptContentProps {
 const NO_BLOCK_KEYS: readonly string[] = []
 const TurnTextContext = createContext<boolean | null>(null)
 
+// A new assistant fragment does not change the user's question.
+const Question = memo(PiUserTurn)
+
 /** Stream content (shared by static and interactive): top line -> "Show earlier N" -> turns -> running row. */
-function TranscriptContent({ src, items, hidden, nextPage, onShowEarlier, onOpenImage: openImage }: TranscriptContentProps) {
+function TranscriptContent({ src, items, hidden, nextPage, newer = 0, newerLabel, earlierStatus, newerStatus, onShowNewer, onShowEarlier, onRequestEarlier, beforeAppend, onOpenImage: openImage }: TranscriptContentProps) {
   const {
     variant,
     density = "balanced",
@@ -375,14 +445,101 @@ function TranscriptContent({ src, items, hidden, nextPage, onShowEarlier, onOpen
     cancelRunningLabel,
     foldLong = false,
   } = src
-  const phone = variant === "phone"
   const turns = splitTurns(items)
   // Memoize expanded/folded Sets by prop identity so 1s clock ticks and 50ms stream batches stop creating new Sets
   // and breaking ItemView memoization (UI perf med-1).
   const open = useMemo(() => new Set(expanded), [expanded])
   const fold = useMemo(() => new Set(folded), [folded])
-  const runningTurn = runningTurnOf(turns, running != null)
-  const retryTurn = retryTurnOf(turns, running != null)
+  const runningTurn = runningTurnOf(turns, running != null, newer)
+  const retryTurn = retryTurnOf(turns, running != null, newer)
+  const display = useMemo(() => ({
+    sessionKey: src.sessionKey, beforeAppend, variant, density, open, fold, foldLong, openImage,
+  }), [src.sessionKey, beforeAppend, variant, density, open, fold, foldLong, openImage])
+  return (
+    <>
+      {topLine}
+      {!hidden && earlierStatus && <PiStreamTopLine lines={[{ ...earlierStatus, onAction: onRequestEarlier }]} />}
+      {hidden > 0 && (
+        <div data-pi-part="show-earlier" data-hidden={hidden} className="pb-(--cw-space-2)">
+          <PiReceipt>
+            <InlineLink className={cn("whitespace-nowrap", TOUCH_44_TEXT)} onClick={onShowEarlier}>
+              {showEarlierText(nextPage)}
+            </InlineLink>
+          </PiReceipt>
+        </div>
+      )}
+      {turnViewsOf(turns).map(({ turn, index: ti, attempts }, vi) => {
+        const isRunningTurn = ti === runningTurn
+        // Turn duration start/end rules live in turnDurationOf (turns.ts): when a queued message interrupts, the previous turn ends at injection time.
+        const duration = isRunningTurn ? null : turnDurationOf(turns, ti)
+        const lastAssistant = lastAssistantOf(turn)
+        return (
+          // Pass the gap instead of the row index. When the window
+          // shifts, only the first visible turn loses its top margin.
+          <TranscriptTurn
+            key={turn.user?.key ?? `t${ti}`}
+            src={display}
+            user={turn.user}
+            body={turn.rest.length === 1 ? turn.rest[0] : turn.rest}
+            attempts={attempts.length ? attempts : undefined}
+            gap={vi > 0 && "mt-(--cw-space-6)"}
+            duration={duration}
+            deferred={!!onShowEarlier && ti < turns.length - 8}
+            showRetry={ti === retryTurn}
+            lastAssistant={lastAssistant}
+            meta={!isRunningTurn && lastAssistant ? replyMeta(lastAssistant, now) : null}
+            active={isRunningTurn ? { subagents, now, thinkingSince } : undefined}
+          />
+        )
+      })}
+      {newerStatus ? <PiStreamTopLine lines={[{ ...newerStatus, onAction: onShowNewer }]} /> : newer > 0 ? (
+        <div data-pi-part="show-newer" data-newer={newer} className="pt-(--cw-space-2)">
+          <PiReceipt>
+            <InlineLink className={cn("whitespace-nowrap", TOUCH_44_TEXT)} onClick={onShowNewer}>
+              {newerLabel ?? showNewerText(newer)}
+            </InlineLink>
+          </PiReceipt>
+        </div>
+      ) : running && running.line !== false && (
+        <PiRunningLine
+          label={runningLabel}
+          tone={runningTone}
+          detail={runningDetail}
+          onCancel={onCancelRunning}
+          cancelLabel={cancelRunningLabel}
+          elapsed={running.since != null ? piDuration(now - running.since, { zero: true }) : undefined}
+        />
+      )}
+    </>
+  )
+}
+
+interface TranscriptTurnProps {
+  src: Pick<ItemViewProps, "beforeAppend" | "variant" | "density" | "open" | "fold" | "foldLong"> & {
+    sessionKey?: string
+    openImage?: PiOpenImage
+  }
+  user?: Turn["user"]
+  body: PiItem | PiItem[]
+  attempts?: readonly Turn[]
+  gap: string | false
+  duration: number | null
+  deferred: boolean
+  showRetry: boolean
+  lastAssistant?: PiAssistantItem
+  meta: string | null
+  active?: Pick<PiTranscriptProps, "subagents" | "now" | "thinkingSince">
+}
+
+// A usual turn is one question and one reply. Passing those original
+// objects separately lets memo skip the complete row during editing and
+// streaming. Recompute multi-item turns, retries and the active row.
+const TranscriptTurn = memo(function TranscriptTurn({
+  src, user, body, attempts = [], gap, duration, deferred, showRetry, lastAssistant, meta, active,
+}: TranscriptTurnProps) {
+  const { beforeAppend, variant, density, open, fold, foldLong, openImage } = src
+  const isRunningTurn = !!active
+  const rest = Array.isArray(body) ? body : [body]
   const renderAttemptItem = (item: PiItem) => (
     <ItemView
       key={item.key}
@@ -398,75 +555,44 @@ function TranscriptContent({ src, items, hidden, nextPage, onShowEarlier, onOpen
       onOpenImage={openImage}
     />
   )
-  return (
-    <>
-      {topLine}
-      {hidden > 0 && (
-        <div data-pi-part="show-earlier" data-hidden={hidden} className="pb-(--cw-space-2)">
-          <PiReceipt>
-            <InlineLink className={cn("whitespace-nowrap", TOUCH_44_TEXT)} onClick={onShowEarlier}>
-              {showEarlierText(nextPage)}
-            </InlineLink>
-          </PiReceipt>
-        </div>
-      )}
-      {turnViewsOf(turns).map(({ turn, index: ti, attempts }, vi) => {
-        const isRunningTurn = ti === runningTurn
-        // Turn duration start/end rules live in turnDurationOf (turns.ts): when a queued message interrupts, the previous turn ends at injection time.
-        const duration = isRunningTurn ? null : turnDurationOf(turns, ti)
-        const lastAssistant = lastAssistantOf(turn)
-        const hasTurnText = turn.rest.some(
-          (it) => it.kind === "assistant" && it.blocks.some((b) => b.kind === "text" && b.text.trim().length > 0),
-        )
-        let subagentsPlaced = !isRunningTurn || !subagents || subagents.length === 0
-        return (
-          // 24px gap between turns (collapses with user card top 16px), visibly wider than intra-turn 6/8px spacing.
-          <div key={turn.user?.key ?? `t${ti}`} data-pi-part="turn" className={cn("group/turn", vi > 0 && "mt-(--cw-space-6)")}>
-            {turn.user && <PiUserTurn item={turn.user} imageHeight={phone ? 120 : 160} onOpenImage={openImage} />}
-            {duration != null && duration > 0 && <PiReceipt>Worked for {piDuration(duration, { zero: true })}</PiReceipt>}
-            {attempts.length > 0 && <RetriedAttempts attempts={attempts} retrying={isRunningTurn} renderItem={renderAttemptItem} />}
-            <TurnTextContext.Provider value={hasTurnText}>
-              {turn.rest.map((item) => {
-                let sub: ReactNode = null
-                if (!subagentsPlaced && item.kind === "assistant") {
-                  subagentsPlaced = true
-                  sub = <SubagentRows subagents={subagents ?? []} now={now} />
-                }
-                return (
-                  <ItemView
-                    key={item.key}
-                    item={item}
-                    variant={variant}
-                    density={density}
-                    open={open}
-                    fold={fold}
-                    foldLong={foldLong}
-                    subagentSlot={sub}
-                    replyMeta={!isRunningTurn && item === lastAssistant ? replyMeta(item, now) : null}
-                    thinkingSince={isRunningTurn && item === lastAssistant ? thinkingSince : undefined}
-                    showRetry={ti === retryTurn}
-                    onOpenImage={openImage}
-                  />
-                )
-              })}
-            </TurnTextContext.Provider>
-            {!subagentsPlaced && <SubagentRows subagents={subagents ?? []} now={now} />}
-          </div>
-        )
-      })}
-      {running && running.line !== false && (
-        <PiRunningLine
-          label={runningLabel}
-          tone={runningTone}
-          detail={runningDetail}
-          onCancel={onCancelRunning}
-          cancelLabel={cancelRunningLabel}
-          elapsed={running.since != null ? piDuration(now - running.since, { zero: true }) : undefined}
-        />
-      )}
-    </>
+  const hasTurnText = !rest.some(it => it.kind === "assistant" && it.truncated) && rest.some(
+    (it) => it.kind === "assistant" && it.blocks.some((b) => b.kind === "text" && b.text.trim().length > 0),
   )
-}
+  // Show live subagents at the first assistant item, or below a
+  // question that is still waiting for the first assistant fragment.
+  const agents = active?.subagents?.length ? <SubagentRows subagents={active.subagents} now={active.now} /> : null
+  const firstAssistant = agents ? rest.findIndex(item => item.kind === "assistant") : -1
+  return (
+    <div data-pi-part="turn" className={cn("group/turn", gap)}>
+      {user && <Question item={user} imageHeight={variant === "phone" ? 120 : 160} onOpenImage={openImage} />}
+      {duration != null && duration > 0 && <PiReceipt>Worked for {piDuration(duration, { zero: true })}</PiReceipt>}
+      {attempts.length > 0 && <RetriedAttempts attempts={attempts} retrying={isRunningTurn} renderItem={renderAttemptItem} />}
+      <DeferredCodeHighlight.Provider value={deferred}>
+        <TurnTextContext.Provider value={hasTurnText}>
+          {rest.map((item, index) => (
+            <ItemView
+              key={item.key}
+              item={item}
+              scope={src.sessionKey}
+              beforeAppend={beforeAppend}
+              variant={variant}
+              density={density}
+              open={open}
+              fold={fold}
+              foldLong={foldLong}
+              subagentSlot={index === firstAssistant ? agents : null}
+              replyMeta={item === lastAssistant ? meta : null}
+              thinkingSince={item === lastAssistant ? active?.thinkingSince : undefined}
+              showRetry={showRetry}
+              onOpenImage={openImage}
+            />
+          ))}
+        </TurnTextContext.Provider>
+      </DeferredCodeHighlight.Provider>
+      {firstAssistant < 0 && agents}
+    </div>
+  )
+})
 
 function replyMeta(item: PiAssistantItem, now: number): string {
   const end = itemEndOf(item)
@@ -496,6 +622,8 @@ function SubagentRows({ subagents, now }: { subagents: readonly PiSubagent[]; no
 
 interface ItemViewProps {
   item: PiItem
+  scope?: string
+  beforeAppend?: () => void
   variant: "desktop" | "phone"
   density: PiDensity
   open: Set<string>
@@ -509,6 +637,12 @@ interface ItemViewProps {
   onOpenImage?: PiOpenImage
 }
 
+// A cut can join a code fence, file link or shell command to unrelated text.
+// Show the excerpt as selectable text without constructing actions from it.
+function Excerpt({ text }: { text: string }) {
+  return <div data-pi-part="excerpt" className="mx-(--stream-inset) whitespace-pre-wrap [overflow-wrap:anywhere]">{text}</div>
+}
+
 /**
  * Memoized single transcript item (UI perf med-1): 1s ticks (now only flows to the last reply via replyMeta) and 50ms stream batches
  * no longer re-render all 300 items. Props are compared by reference:
@@ -517,7 +651,16 @@ interface ItemViewProps {
  * - subagentSlot: non-null only on the first assistant message of an active turn (already updates every second for elapsed time);
  * - replyMeta: computed only for the last assistant reply, updating only on minute boundaries.
  */
-const ItemView = memo(function ItemView({ item, variant, density, open, fold, foldLong, subagentSlot, replyMeta, thinkingSince, showRetry, onOpenImage }: ItemViewProps) {
+const ItemView = memo(function ItemView({ item, scope, beforeAppend, variant, density, open, fold, foldLong, subagentSlot, replyMeta, thinkingSince, showRetry, onOpenImage }: ItemViewProps) {
+  if ((item.kind === "custom" || item.kind === "summary" || item.kind === "bash") && item.truncated) {
+    return (
+      <div>
+        <PiReceipt>{item.kind === "summary" ? item.title : item.label}</PiReceipt>
+        <Excerpt text={item.kind === "bash" ? [item.command, item.output].filter(Boolean).join("\n") : item.text} />
+        <PiReceipt><PreviewNotice /></PiReceipt>
+      </div>
+    )
+  }
   switch (item.kind) {
     case "user":
       return <PiUserTurn item={item} onOpenImage={onOpenImage} />
@@ -568,6 +711,8 @@ const ItemView = memo(function ItemView({ item, variant, density, open, fold, fo
       return (
         <AssistantView
           item={item}
+          scope={scope}
+          beforeAppend={beforeAppend}
           variant={variant}
           density={density}
           open={open}
@@ -607,8 +752,17 @@ function cutBlockOf(item: PiAssistantItem): number {
   return -1
 }
 
+/** A file link belongs to a specific text block, independent of the
+ * number of tokens that have arrived since the link was displayed. */
+function ReplyOrigin({ itemKey, blockIndex, children }: { itemKey: string; blockIndex: number; children: ReactNode }) {
+  const value = useMemo(() => ({ itemKey, blockIndex }), [itemKey, blockIndex])
+  return <FileRefOriginContext.Provider value={value}>{children}</FileRefOriginContext.Provider>
+}
+
 function AssistantView({
   item,
+  scope,
+  beforeAppend,
   variant,
   density,
   open,
@@ -622,10 +776,12 @@ function AssistantView({
 }: Omit<ItemViewProps, "item"> & { item: PiAssistantItem }) {
   const phone = variant === "phone"
   const actions = usePiTranscriptActions()
+  const [keepOpening, onRead] = useState(false)
   const turnTextCtx = useContext(TurnTextContext)
-  const turnHasText = turnTextCtx ?? item.blocks.some((b) => b.kind === "text" && b.text.trim().length > 0)
+  const turnHasText = !item.truncated && (turnTextCtx ?? item.blocks.some((b) => b.kind === "text" && b.text.trim().length > 0))
   const out: ReactNode[] = []
   const blocks = item.blocks
+  let partial = item.truncated
   const cutAt = cutBlockOf(item)
   const stopped = !item.live && stoppedEnd(item.stopReason, item.errorMessage)
   let placed = subagentSlot == null
@@ -639,6 +795,16 @@ function AssistantView({
   while (i < blocks.length) {
     const b = blocks[i]
     const key = `${item.key}:${i}`
+    if (item.truncated && (b.kind === "text" || b.kind === "thinking")) {
+      placeSub()
+      if (b.text && b.kind === "thinking") {
+        out.push(<PiToolLine key={key} verb={t("Thinking")}><Excerpt text={b.text} /></PiToolLine>)
+      } else if (b.text) {
+        out.push(<Excerpt key={key} text={b.text} />)
+      }
+      i++
+      continue
+    }
     if (b.kind === "thinking") {
       if (!b.text.trim()) {
         i++
@@ -670,23 +836,53 @@ function AssistantView({
       placeSub()
       const maxHeight = phone ? 220 : 180
       out.push(
-        b.prose ? (
-          <PiProse key={key} nodes={b.prose} fold={fold.has(key) ? { maxHeight } : undefined} />
-        ) : (
-          // Production (P5.4): text blocks are raw Markdown rendered with react-markdown; active tail streams (unclosed fences stay plain text).
-          <PiProse
-            key={key}
-            markdown={b.text}
-            streaming={isLiveTail(blocks, i, item.live)}
-            cut={i === cutAt}
-            fold={fold.has(key) ? { maxHeight } : foldLong ? { maxHeight, auto: true } : undefined}
-          />
-        ),
+        // History replacement can reuse item keys. Give its code disclosures
+        // a fresh origin before mounting the replacement text.
+        <ReplyOrigin key={scope ? scope + ":" + key : key} itemKey={item.key} blockIndex={i}>
+          {b.prose ? (
+            <PiProse nodes={b.prose} fold={fold.has(key) ? { maxHeight } : undefined} />
+          ) : i !== cutAt && !fold.has(key) && !foldLong && b.text.length > REPLY_SECTION_THRESHOLD ? (
+            <PiReply text={b.text} streaming={isLiveTail(blocks, i, item.live)} keepOpening={keepOpening} />
+          ) : (
+            <PiProse
+              markdown={b.text}
+              streaming={isLiveTail(blocks, i, item.live)}
+              cut={i === cutAt}
+              fold={fold.has(key) ? { maxHeight } : foldLong ? { maxHeight, auto: true } : undefined}
+            />
+          )}
+        </ReplyOrigin>,
       )
       i++
       continue
     }
     placeSub()
+    if (b.truncated) {
+      partial = true
+      const images = b.images
+      const status = streamToolStatus(b, stopped)
+      out.push(
+        <div key={key} data-pi-part="partial-tool">
+          <PiToolLine
+            verb={t("Partial tool details")}
+            detail={b.name}
+            trailing={status === "failed" ? "Failed" : undefined}
+            trailingTone={status === "failed" ? "error" : "muted"}
+          >
+            {b.outputText ? <Excerpt text={b.outputText} /> : null}
+          </PiToolLine>
+          {images?.length ? (
+            <PiImageGrid
+              images={images}
+              height={phone ? 120 : 160}
+              onOpen={onOpenImage ? (index, el) => onOpenImage(images, index, el) : undefined}
+            />
+          ) : null}
+        </div>,
+      )
+      i++
+      continue
+    }
     const w = toolWeight(b.name)
     const mergeRead = density === "compact"
     if (w === "explore" || (mergeRead && w === "read")) {
@@ -694,7 +890,7 @@ function AssistantView({
       let j = i
       while (j < blocks.length) {
         const nb = blocks[j]
-        if (nb.kind !== "tool") break
+        if (nb.kind !== "tool" || nb.truncated) break
         const nw = toolWeight(nb.name)
         if (!(nw === "explore" || (mergeRead && nw === "read"))) break
         group.push(nb)
@@ -830,6 +1026,7 @@ function AssistantView({
     i++
   }
   placeSub()
+  if (partial) out.push(<PiReceipt key="preview"><PreviewNotice live={item.live} /></PiReceipt>)
   const end = stopReasonText(item.stopReason, item.errorMessage)
   // Turns that errored mid-way and auto-retried do not show "Regenerate": attach only to the final reply of the turn (replyMeta is passed only there).
   const retry = showRetry && replyMeta != null
@@ -867,7 +1064,7 @@ function AssistantView({
       ),
     )
   }
-  return <div data-pi-part="assistant">{out}</div>
+  return <LiveReplyBody item={item} scope={scope} beforeAppend={beforeAppend} onRead={onRead}>{out}</LiveReplyBody>
 }
 
 function mergeReads(summary: string, reads: number): string {

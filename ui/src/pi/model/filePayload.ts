@@ -45,6 +45,15 @@ export function filePayloadOf(value: unknown): PiFilePayload | null {
   }
 }
 
+/** Prefer the original file size, even for an excerpt. Older hosts
+ * sometimes omit it. Padding and whitespace are not part of the bytes. */
+export function filePayloadBytes(file: PiFilePayload) {
+  if (file.size != null) return file.size
+  if (file.encoding === "utf8") return new TextEncoder().encode(file.data).length
+  const characters = file.data.replace(/[=\s]/g, "").length
+  return Math.floor(characters * 3 / 4)
+}
+
 /** Treat utf8 as text; for base64, only image/* can be previewed and everything else is binary */
 export function fileKindOf(file: PiFilePayload): "text" | "image" | "binary" {
   if (file.encoding === "utf8") return "text"

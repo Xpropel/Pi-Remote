@@ -170,7 +170,7 @@ test("D-5: runtime seal failures log loudly once and count repeats; recovery cle
   assert.ok(ev2.textEnc, "sealing resumes normally after recovery")
   assert.equal(bridge.sealKeyFault, null, "runtime fault clears on recovery")
   assert.equal(countLines("Dialog text sealing recovered"), recoveredBefore + 1, "one recovery log line emitted")
-  bridge.noteDialogAnswer({ aid: "d5-1", dialogId: ev2.dialogId, action: "submit", value: "ok" })
+  bridge.noteDialogAnswer({ aid: "d5-1", dialogId: ev2.dialogId, action: "submit", valueEnc: ext.encryptTextCt(entry.rck, "ok") })
   assert.equal(await p2, "ok")
 })
 

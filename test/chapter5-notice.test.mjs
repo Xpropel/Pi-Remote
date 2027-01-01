@@ -451,3 +451,41 @@ test("lifecycle driven solely by type fields: no string matching on title/body",
   assert.doesNotMatch(code, /(?:title|body)[^\n;]{0,60}\.(?:includes|match|test|search|indexOf)\s*\(/)
   assert.doesNotMatch(code, /new\s+RegExp\s*\([^)]*(?:title|body)/)
 })
+
+test("withdrawing several rooms never promotes another retired card or keeps its callback", async t => {
+  const { noticeStore, getNoticeSnapshot, subscribeNotices, resetNoticeStoreForTest } =
+    await import("../ui/src/chat/composer/noticeStore.ts")
+  resetNoticeStoreForTest()
+  t.after(resetNoticeStoreForTest)
+  let calls = 0
+  const action = { label: "Open", keepOpen: true }
+  const add = (id, target) => noticeStore.push({
+    id, title: id, level: "warning", actions: [action], ...target,
+  }, () => calls++)
+  add("first", { scope: "room:one", level: "error" })
+  noticeStore.pause("first", "focus")
+  add("second", { context: "room:two" })
+  add("third", { context: "room:three", level: "info" })
+  const [first] = getNoticeSnapshot().visible
+  const [second, third] = getNoticeSnapshot().queue
+  assert.deepEqual([first.id, second.id, third.id], ["first", "second", "third"])
+  const snapshots = []
+  const stop = subscribeNotices(() => snapshots.push(ids(getNoticeSnapshot().visible)))
+  try {
+    const gone = new Set(["one", "two"])
+    noticeStore.retireRooms(gone)
+    assert.deepEqual(snapshots, [["third"]])
+    assert.equal(getNoticeSnapshot().queue.length, 0)
+    noticeStore.runAction(first, action)
+    noticeStore.runAction(second, action)
+    assert.equal(calls, 0)
+    noticeStore.runAction(third, action)
+    assert.equal(calls, 1)
+    noticeStore.retireRooms(new Set(["one", "two"]))
+    assert.equal(snapshots.length, 1)
+    noticeStore.retireRooms(new Set(["three"]))
+    assert.deepEqual(snapshots, [["third"], []], "visible labels disappear when their grant is lost")
+  } finally {
+    stop()
+  }
+})

@@ -1,8 +1,8 @@
-import { useState, type KeyboardEvent } from "react"
+import { memo, useState, type KeyboardEvent } from "react"
 import { ChangesSummaryRow, DiffFileRow, DiffFileSection, DiffStat, type DiffRow } from "@/components/kit"
 import { cn } from "@/lib/utils"
 import { hapticSelection } from "@/platform/haptics"
-import { langOf } from "./PiDiffCard"
+import { langOf } from "./patch"
 import { T_ERROR, T_SECONDARY, TOUCH_44_CHILD_BUTTON } from "./styles"
 import { t, tpl } from "../../../i18n/index.ts"
 
@@ -59,18 +59,16 @@ const UNMODIFIED_SECONDARY = "[&_[data-slot=unmodified-lines-bar]]:text-(--cw-te
  * Same grammar as Cursor diffs view (rule 7): three-tier summary -> file row -> single-column unified diff (one gutter) + unmodified fold bar.
  * Data comes from this session's edit / write records, not git status; so there are no checkboxes, undo, or Commit & Push (§8).
  */
-export function PiChangesPane({ files, total, variant, openPaths, unloaded, onOpenFile, className }: PiChangesPaneProps) {
+export const PiChangesPane = memo(function PiChangesPane({ files, total, variant, openPaths, unloaded, onOpenFile, className }: PiChangesPaneProps) {
   const phone = variant === "phone"
   const defaultOpenSet = new Set(openPaths ?? (files[0] ? [files[0].path] : []))
-  const [toggled, setToggled] = useState<Record<string, boolean>>({})
-  const isOpen = (path: string) => toggled[path] ?? defaultOpenSet.has(path)
+  const [toggled, setToggled] = useState(() => new Map<string, boolean>())
+  const isOpen = (path: string) => toggled.get(path) ?? defaultOpenSet.has(path)
   const allOpen = files.length > 0 && files.every((f) => isOpen(f.path))
   const toggleAll = () => {
     hapticSelection()
     const next = !allOpen
-    const nextMap: Record<string, boolean> = {}
-    for (const f of files) nextMap[f.path] = next
-    setToggled(nextMap)
+    setToggled(new Map(files.map(f => [f.path, next])))
   }
   if (files.length === 0) {
     // No changes (design changes-pane states): no successful edit / write yet in this session; unloaded sessions cannot show edit history yet
@@ -107,8 +105,9 @@ export function PiChangesPane({ files, total, variant, openPaths, unloaded, onOp
         className={cn("shrink-0 border-t border-(--cw-divider)", phone ? cn("h-11 pr-4 pl-4", TOUCH_44_CHILD_BUTTON) : "pr-3.5")}
       />
       <div
+        data-diff-scroll=""
         className={cn(
-          "min-h-0 flex-1 overflow-y-auto [scrollbar-width:thin]",
+          "min-h-0 flex-1 overflow-y-auto overscroll-contain [scrollbar-width:thin]",
           UNMODIFIED_SECONDARY,
           phone ? "space-y-2 px-3 py-3" : "space-y-2 p-3",
         )}
@@ -128,7 +127,7 @@ export function PiChangesPane({ files, total, variant, openPaths, unloaded, onOp
               open
               onOpenChange={(next) => {
                 hapticSelection()
-                setToggled((prev) => ({ ...prev, [f.path]: next }))
+                setToggled(prev => new Map(prev).set(f.path, next))
               }}
               onOpen={onOpenFile ? () => {
                 hapticSelection()
@@ -153,13 +152,13 @@ export function PiChangesPane({ files, total, variant, openPaths, unloaded, onOp
               aria-expanded={false}
               onClick={() => {
                 hapticSelection()
-                setToggled((prev) => ({ ...prev, [f.path]: true }))
+                setToggled(prev => new Map(prev).set(f.path, true))
               }}
               onKeyDown={(e: KeyboardEvent<HTMLDivElement>) => {
                 if (e.target !== e.currentTarget) return
                 if (e.key === "Enter" || e.key === " ") {
                   e.preventDefault()
-                  setToggled((prev) => ({ ...prev, [f.path]: true }))
+                  setToggled(prev => new Map(prev).set(f.path, true))
                 }
               }}
               onOpen={onOpenFile ? () => onOpenFile(f.path) : undefined}
@@ -180,4 +179,4 @@ export function PiChangesPane({ files, total, variant, openPaths, unloaded, onOp
       </div>
     </div>
   )
-}
+})

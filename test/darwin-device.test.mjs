@@ -19,7 +19,7 @@ function tmp(prefix) {
 }
 
 const DEPLOY_LIB_FILES = fs.readdirSync(path.join(REPO, "deploy", "lib")).filter((f) => f.endsWith(".cjs") || f === "launch-values.sh").map((f) => "deploy/lib/" + f);
-const KIT_FILES = ["relay/dirLock.js", "relay/util.js", "deploy/attach.cjs", ...DEPLOY_LIB_FILES, "deploy/session-library.cjs", "deploy/start-pi.sh", "deploy/darwin/device.cjs", "deploy/darwin/device.sh", "deploy/darwin/supervise-attach.sh", "extension/pi-remote-sync.ts", "protocol/v4.json", ".env.example"];
+const KIT_FILES = ["relay/dirLock.js", "relay/util.js", "deploy/attach.cjs", ...DEPLOY_LIB_FILES, "deploy/session-library.cjs", "deploy/start-pi.sh", "deploy/darwin/device.cjs", "deploy/darwin/device.sh", "deploy/darwin/supervise-attach.sh", "extension/pi-remote-sync.ts", "protocol/v5.json", ".env.example"];
 
 /** Sandbox: kit (only required files) + home dir + two project dirs. Writes .env inside sandbox, never touching the repo. */
 function sandbox(t) {

@@ -1,253 +1,234 @@
 "use strict";
-/** Session transcripts while a device is online: kept in memory only to forward to viewers, never written to data/. */
-const { send, broadcast, hasCap } = require("./wire");
+const { isArchive, previewReply } = require("./api/contract.mjs");
+const { hasCap } = require("./wire");
+const { knownProtected, mayRead } = require("./store/searchPrivacy");
+const { inspectFile, checkPlaintext, selectionKey } = require("./api/filePrivacy");
+const { ReadFailure } = require("./api/replies");
+const {
+  publish, updateWatchers, stopPreview, fetchPreview, acceptPreview, discardPreview,
+} = require("./previewRequests");
 
 const ARCHIVE_MAX_BYTES = 200 * 1024;
-// Maximum number of cached session transcripts per device (aligned with default maxSessionsListed):
-// an unbounded cache would grow memory linearly with opened sessions on a long-lived relay, so evict by LRU.
-const ARCHIVE_MAX_SESSIONS = 200;
+const ARCHIVE_MAX_SESSIONS = 64;
+const TOTAL_BYTES = 16 * 1024 * 1024;
+const TOTAL_SESSIONS = 512;
 
-/**
- * Crypto Phase 3 sealed form (design 4.1): the archive body travels as one
- * ACK-sealed blob -- { enc:1, ct } at session level with an empty messages
- * array outside, and firstMessage as its own { enc:1, ct } envelope. The
- * gate mirrors the web consumer (useRelay.decryptAndStoreArchive).
- */
-function isSealedArchive(session) {
-  return session.enc === 1 && typeof session.ct === "string" && session.ct.length > 0;
-}
-
-function sanitizeLastModel(raw) {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const modelId = typeof raw.modelId === "string" ? raw.modelId.trim().slice(0, 200) : typeof raw.id === "string" ? raw.id.trim().slice(0, 200) : "";
-  if (!modelId) return null;
-  const provider = typeof raw.provider === "string" ? raw.provider.trim().slice(0, 100) : "";
-  const name = typeof raw.name === "string" ? raw.name.trim().slice(0, 200) : "";
-  return {
-    ...(provider ? { provider } : {}),
-    modelId,
-    ...(name ? { name } : {}),
-  };
-}
-
-function sanitizeThinkingLevel(raw) {
-  if (typeof raw !== "string") return "";
-  return raw.trim().slice(0, 32);
-}
-
-function sanitizeArchive(session) {
-  if (!session || typeof session !== "object") return null;
-  const id = typeof session.id === "string" ? session.id.trim() : "";
-  if (!id || id.length > 200) return null;
-  if (isSealedArchive(session)) {
-    // Sealed passthrough: the relay holds no ACK and must not shape
-    // ciphertext, so the envelope, the firstMessage envelope and the
-    // messages array pass exactly as received -- no String() coercion, no
-    // per-message filtering. The id is validated exactly like the plaintext
-    // path, and the size cap applies to the sealed JSON as a whole:
-    // oversize is rejected (null), never truncated, because a truncated ct
-    // would be undecryptable garbage; storeSessionArchive then also evicts
-    // any stale cached copy, the same as plaintext oversize.
-    if (!Array.isArray(session.messages)) return null;
-    let bytes = 0;
-    try {
-      bytes = Buffer.byteLength(JSON.stringify(session), "utf8");
-    } catch {
-      return null;
-    }
-    if (bytes > ARCHIVE_MAX_BYTES) return null;
-    return session;
-  }
-  const messages = [];
-  if (Array.isArray(session.messages)) {
-    for (const item of session.messages) {
-      if (!item || (item.role !== "user" && item.role !== "assistant")) continue;
-      const text = typeof item.text === "string" ? item.text.slice(0, 8000) : "";
-      if (!text.trim()) continue;
-      const row = { id: String(item.id || messages.length).slice(0, 80), role: item.role, text };
-      if (typeof item.timestamp === "number" && Number.isFinite(item.timestamp)) row.timestamp = item.timestamp;
-      messages.push(row);
-    }
-  }
-  const lastModel = sanitizeLastModel(session.lastModel);
-  const lastThinkingLevel = sanitizeThinkingLevel(session.lastThinkingLevel);
-  const body = {
-    id,
-    cwd: typeof session.cwd === "string" ? session.cwd.slice(0, 500) : "",
-    name: session.name ? String(session.name).slice(0, 200) : null,
-    firstMessage: session.firstMessage ? String(session.firstMessage).slice(0, 80) : null,
-    messageCount: Number(session.messageCount) || messages.length,
-    ...(lastModel ? { lastModel } : {}),
-    ...(lastThinkingLevel ? { lastThinkingLevel } : {}),
-    truncated: session.truncated === true,
-    omitted: Number(session.omitted) || 0,
-    messages,
-  };
-  if (Buffer.byteLength(JSON.stringify(body), "utf8") > ARCHIVE_MAX_BYTES) return null;
+function sanitizeArchive(body) {
+  if (!isArchive(body) || Buffer.byteLength(JSON.stringify(body)) > ARCHIVE_MAX_BYTES) return null;
   return body;
 }
 
-/** Archive key: matches sanitizeArchive's id check; returns "" when invalid (never matches an existing entry). */
-function archiveKey(session) {
-  const id = session && typeof session.id === "string" ? session.id.trim() : "";
-  return id && id.length <= 200 ? id : "";
-}
-
-function storeSessionArchive(deviceRecord, session) {
-  const sanitized = sanitizeArchive(session);
-  if (!deviceRecord) return null;
-  if (!sanitized) {
-    // When a new body is rejected (over the 200KB limit or invalid id), evict any old copy with the same id:
-    // keeping it makes later viewers replay an outdated snapshot that disagrees with the device's current session
-    // (report: stale version lingering after oversize archive rejection). Dropping it just clears the cache; viewers refetch on demand.
-    const id = archiveKey(session);
-    if (id && deviceRecord.archives) deviceRecord.archives.delete(id);
-    return null;
+// Serialized bodies bound memory even when a file contains thousands of
+// short messages. The cache lives only as long as this relay and the
+// attached computer. It cannot replay into a new login on its own.
+class ArchiveCache {
+  constructor({ maxBytes = TOTAL_BYTES, maxItems = TOTAL_SESSIONS } = {}) {
+    this.lru = new Map();
+    this.bytes = 0;
+    this.maxBytes = maxBytes;
+    this.maxItems = maxItems;
   }
-  if (!deviceRecord.archives) deviceRecord.archives = new Map();
-  // Re-pushing the same body counts as recently used: delete then re-insert so Map insertion order tracks LRU.
-  deviceRecord.archives.delete(sanitized.id);
-  deviceRecord.archives.set(sanitized.id, sanitized);
-  while (deviceRecord.archives.size > ARCHIVE_MAX_SESSIONS) {
-    const oldest = deviceRecord.archives.keys().next().value;
-    if (oldest === undefined) break;
-    deviceRecord.archives.delete(oldest);
-  }
-  return sanitized;
-}
 
-function broadcastSessionArchive(rooms, deviceId, session, config, accountId) {
-  // Sanitize the live path too so the 200KB limit matches the replay path when callers pass a raw object
-  // (report relay M-6: broadcasting raw objects bypassed the size limit).
-  const sanitized = sanitizeArchive(session);
-  if (!sanitized) return false;
-  const sealed = isSealedArchive(sanitized);
-  const recipients = [...rooms.viewers].filter((viewer) => {
-    if (hasCap(viewer, "session.preview") &&
-        (viewer._preview?.deviceId !== deviceId || viewer._preview.id !== sanitized.id)) return false;
-    if (sealed && !hasCap(viewer, "crypto.content")) return false;
-    if (accountId && viewer && viewer._state && viewer._state.accountId && viewer._state.accountId !== accountId) return false;
+  forget(device, id) {
+    const entry = device?.archives?.get(id);
+    if (!entry) return;
+    device.archives.delete(id);
+    if (this.lru.delete(entry)) this.bytes -= entry.bytes;
+  }
+
+  drop(device) {
+    for (const id of device?.archives?.keys() || []) this.forget(device, id);
+  }
+
+  clear() {
+    for (const item of this.lru.keys()) this.forget(item.device, item.id);
+  }
+
+  get(device, id, fileRevision, policy = false) {
+    const entry = device?.archives?.get(id);
+    if (!entry) return null;
+    if (entry.fileRevision !== fileRevision || entry.policy !== policy || entry.host !== device.conn || !this.lru.delete(entry)) {
+      this.forget(device, id);
+      return null;
+    }
+    device.archives.delete(id);
+    device.archives.set(id, entry);
+    this.lru.set(entry, true);
+    return JSON.parse(entry.body);
+  }
+
+  put(device, body, fileRevision, policy = false, access = {}) {
+    this.forget(device, body?.id);
+    if (!device || !isArchive(body) || (policy && body.enc !== 1)) return false;
+    const text = JSON.stringify(body);
+    const bytes = Buffer.byteLength(text);
+    if (bytes > Math.min(ARCHIVE_MAX_BYTES, this.maxBytes)) return false;
+    const archives = device.archives ??= new Map();
+    // Do not retain a socket, timer or reader via the completed request.
+    // Highly segmented sessions remain readable without filling the cache
+    // with a second large index of disk versions.
+    const { checks, selection } = access;
+    if (checks?.get(body.id)?.files.length > 64) return true;
+    const entry = { device, id: body.id, fileRevision, policy, host: device.conn, bytes, body: text, selection, checks };
+    this.bytes += bytes;
+    archives.set(entry.id, entry);
+    this.lru.set(entry, true);
+    while (archives.size > ARCHIVE_MAX_SESSIONS) this.forget(device, archives.keys().next().value);
+    while (this.lru.size > this.maxItems || this.bytes > this.maxBytes) {
+      const oldest = this.lru.keys().next().value;
+      this.forget(oldest.device, oldest.id);
+    }
     return true;
-  });
-  if (recipients.length) broadcast(recipients, { type: "session_archive", deviceId, session: sanitized }, config);
-  return true;
+  }
 }
 
-function warmLegacy(device, config) {
-  const socket = device?.conn;
-  if (!hasCap(socket, "session.preview") || socket._legacyPreviews) return;
-  socket._legacyPreviews = true;
-  send(socket, { type: "session_preview", deviceId: device.id, legacy: true }, config);
+function status(rooms, accountId, deviceId, id) {
+  if (rooms.cleanup?.unavailable) return "server_error";
+  if (rooms.cleanup?.has(accountId, deviceId, id)) return "cleanup_pending";
 }
 
-// Outstanding preview reads live only on the originating device socket.
-// A fresh manifest supersedes a slow read. Requests for the same version
-// share one host operation, even if several browsers select it together.
-function fetchPreview(device, sessionId, config) {
-  const socket = device.conn;
-  if (!device.online || !hasCap(socket, "session.preview")) return;
-  const pending = socket._previewRequests ??= new Map();
-  const at = Date.now();
-  const prior = pending.get(sessionId);
-  if (prior && at - prior.at < 10000) return;
-  const previewId = String(socket._nextPreview = (socket._nextPreview || 0) + 1);
-  if (!send(socket, { type: "session_preview", deviceId: device.id, sessionId, previewId }, config)) return;
-  pending.delete(sessionId);
-  pending.set(sessionId, { previewId, at });
-  if (pending.size > 256) pending.delete(pending.keys().next().value);
+// A file revision describes the source on disk, not its current privacy
+// settings. Re-keying the excerpt or locking a room must also retire a
+// previous plaintext cache and any read that began under the old policy.
+function previewPolicy(device, row, config, store, rooms) {
+  return row.firstMessageEnc?.ct ||
+    !!(device.requiresSealedContent || config.cryptoPlaintextRooms === "deny" ||
+      (store && knownProtected(store, rooms, row.id)));
 }
 
-function acceptPreview(socket, id, frame) {
-  if (frame.previewId === undefined) return true; // legacy push or local edit
-  const requests = socket._previewRequests;
-  if (!requests || requests.get(id)?.previewId !== frame.previewId) return false;
-  requests.delete(id);
-  return true;
+function revision(device, row) {
+  return JSON.stringify([selectionKey(row), device.platform, device.sessionPolicy?.revision]);
 }
 
-function requestPreview(socket, frame, { devices, rooms, index, accountId, config }) {
-  if (!hasCap(socket, "session.preview")) return;
-  socket._preview = null;
-  const { deviceId, sessionId: id } = frame;
-  if (typeof deviceId !== "string" || !deviceId || typeof id !== "string" || !id || id.length > 200) return;
+function beginRead(device, row, policy, rooms, config, index, store) {
+  const { accountId, id: deviceId } = device;
+  const access = { selection: revision(device, row) };
+  if (!policy && store?.persist) {
+    const scope = { accountId, rooms, store };
+    access.inspect = (reader, submit) => inspectFile(scope, device, reader, row, checks => {
+      const blocked = status(rooms, accountId, deviceId, row.id);
+      if (blocked) throw new ReadFailure(blocked);
+      const latest = index.getSession(accountId, deviceId, row.id);
+      if (!latest || latest.deleted) throw new ReadFailure("not_found");
+      if (device.accessFailed || access.selection !== revision(device, latest)) throw new ReadFailure("session_switched");
+      if (previewPolicy(device, latest, config, store, rooms)) throw new ReadFailure("crypto_required");
+      checkPlaintext(scope, checks, latest);
+      submit(checks);
+    });
+  }
+  return fetchPreview(device, row.id, rooms, config, row.fileRevision, policy, access);
+}
+
+function requestPreview(socket, frame, { devices, rooms, index, accountId, config, store }) {
+  const { deviceId, sessionId: id } = frame.params;
+  const watch = socket._preview = { deviceId, id, requestId: frame.id };
+  const report = code => publish(socket, config, code);
   const device = devices.get(deviceId);
-  if (!device || device.accountId !== accountId || rooms.cleanup?.unavailable ||
-      rooms.cleanup?.has(accountId, deviceId, id)) return;
+  if (device && device.accountId !== accountId) return report("no_device");
+  if (!device && !index.getDeviceRow(accountId, deviceId)) return report("no_device");
+  const row = index.getSession(accountId, deviceId, id);
+  if (!row && index.sessionPolicy(accountId, deviceId)?.fenced) return report("not_found");
+  const blocked = status(rooms, accountId, deviceId, id);
+  if (blocked) return report(blocked);
+  if (!row || row.deleted) return report("not_found");
+  if (!device?.online || !device.conn) return report("device_offline");
+  watch.selection = revision(device, row);
+  watch.fileRevision = row.fileRevision;
+  watch.policy = previewPolicy(device, row, config, store, rooms);
+  const saved = device.archives?.get(id);
+  if (saved && (saved.selection !== watch.selection || saved.policy !== watch.policy ||
+      (!watch.policy && store?.persist && (!saved.checks || !mayRead({ store, rooms }, saved.checks, id, new Map()))))) {
+    rooms.archiveCache.forget(device, id);
+  }
+  if (watch.policy && !hasCap(socket, "crypto.content")) return report("crypto_required");
+  const cached = rooms.archiveCache.get(device, id, row.fileRevision, watch.policy);
+  if (cached) return publish(socket, config, null, cached);
+  report(beginRead(device, row, watch.policy, rooms, config, index, store));
+}
+
+function receiveArchive(socket, frame, { devices, rooms, config, index, store }) {
+  const device = devices.get(frame.deviceId);
+  if (device?.conn !== socket || device.id !== socket._deviceId) return;
+  const { accountId, id: deviceId } = device;
+  if (socket._state.accountId && socket._state.accountId !== accountId) return;
+  const failed = frame.type === "session_preview_result";
+  const id = failed ? frame.sessionId : frame.session?.id;
+  const read = socket._previewRequests?.get(id);
+  if (!id || !acceptPreview(socket, id, frame)) return;
+  const report = (code, session) => updateWatchers(rooms, accountId, deviceId, id, code, config, session);
+  rooms.archiveCache.forget(device, id);
+  const blocked = status(rooms, accountId, deviceId, id);
+  if (blocked) return report(blocked);
   let row;
-  try { row = index.getSession(accountId, deviceId, id); }
-  catch { return; }
-  if (row?.deleted) return;
-  const cached = device.archives?.get(id);
-  if (!row && !cached) return;
-  socket._preview = { deviceId, id };
-  if (cached) {
-    if (!isSealedArchive(cached) || hasCap(socket, "crypto.content")) {
-      send(socket, { type: "session_archive", deviceId, session: cached }, config);
-    }
-    return;
+  try { row = index.getSession(accountId, deviceId, id); } catch { return report("server_error"); }
+  if (!row || row.deleted) return report("not_found");
+  if (device.accessFailed || read.selection !== revision(device, row)) return report("session_switched");
+  if (!previewReply.is(frame)) return report("invalid_response");
+  if (failed) return report(frame.code);
+  const body = frame.session;
+  const policy = previewPolicy(device, row, config, store, rooms);
+  if (policy !== read.policy || (policy && body.enc !== 1)) return report("crypto_required");
+  if (!policy && store?.persist && (!read.checks || !mayRead({ store, rooms }, read.checks, id, new Map()))) {
+    return report("crypto_required");
   }
-  fetchPreview(device, id, config);
+  if (!rooms.archiveCache.put(device, body, row.fileRevision, policy, read)) return report("payload_too_large");
+  report(null, body);
 }
 
-// Once the host changes its directory, invalidate old copies and refresh
-// only previews actually displayed. Multiple readers share one host query.
-function refreshPreviews(device, rooms, entries, config) {
-  if (!device || !Array.isArray(entries) || !hasCap(device.conn, "session.preview")) return;
-  const viewing = new Set();
+// Metadata-only changes, repeat scans and changes to a different session
+// do not cancel a pending read. A reconnect must reconfirm each selection.
+function refreshPreviews(device, rooms, changed, config, index, store) {
+  const { id: deviceId, accountId } = device;
+  for (const row of changed) {
+    const saved = device.archives?.get(row.id);
+    if (saved && (saved.selection !== revision(device, row) || saved.policy !== previewPolicy(device, row, config, store, rooms))) {
+      rooms.archiveCache.forget(device, row.id);
+    }
+  }
+  const rows = new Map();
   for (const viewer of rooms.viewers) {
-    if (viewer._preview?.deviceId === device.id) viewing.add(viewer._preview.id);
-  }
-  for (const id of new Set(entries.map(row => row?.id))) {
-    if (!id) continue;
-    device.archives?.delete(id);
-    device.conn._previewRequests?.delete(id);
-    if (viewing.has(id) && !rooms.cleanup?.has(device.accountId, device.id, id)) fetchPreview(device, id, config);
-  }
-}
-
-/** Deliver already-fetched transcripts to newly connected viewers, yielding to the event loop per frame so auth_result is not blocked. */
-function replaySessionArchives(socket, devices, config, accountId) {
-  if (hasCap(socket, "session.preview")) return;
-  const canSealed = hasCap(socket, "crypto.content");
-  const targetAccount = accountId || (socket && socket._state && socket._state.accountId) || "";
-  const frames = [];
-  for (const deviceRecord of devices.values()) {
-    if (!deviceRecord || !deviceRecord.id) continue;
-    if (targetAccount && deviceRecord.accountId && deviceRecord.accountId !== targetAccount) continue;
-    warmLegacy(deviceRecord, config);
-    if (!deviceRecord.archives) continue;
-    for (const session of deviceRecord.archives.values()) {
-      if (isSealedArchive(session) && !canSealed) continue;
-      frames.push({ type: "session_archive", deviceId: deviceRecord.id, session });
+    const watch = viewer._preview;
+    if (!watch || watch.deviceId !== deviceId || viewer._state?.accountId !== accountId) continue;
+    if (status(rooms, accountId, deviceId, watch.id)) continue;
+    if (!rows.has(watch.id)) {
+      try {
+        const row = index.getSession(accountId, deviceId, watch.id);
+        const policy = row && previewPolicy(device, row, config, store, rooms);
+        const key = row && revision(device, row);
+        rows.set(watch.id, { row, policy, key });
+        const pending = device.conn?._previewRequests?.get(watch.id);
+        if (pending && (policy !== pending.policy || key !== pending.selection)) {
+          discardPreview(device.conn, watch.id);
+        }
+      } catch {
+        // A metadata failure must not interrupt a room privacy transition
+        // or prevent other viewers from losing access to obsolete data.
+        rooms.archiveCache.forget(device, watch.id);
+        discardPreview(device.conn, watch.id);
+        rows.set(watch.id, null);
+      }
     }
-  }
-  let frameIndex = 0;
-  const step = () => {
-    if (!socket || socket.readyState !== 1) return;
-    const frame = frames[frameIndex++];
-    if (!frame) return;
-    // A removal, replacement or device disconnect can happen between
-    // collection and delivery, including while this replay is yielding.
-    const current = devices.get(frame.deviceId);
-    if (current?.archives?.get(frame.session.id) === frame.session &&
-        (!targetAccount || !current.accountId || current.accountId === targetAccount)) {
-      send(socket, frame, config);
+    const selection = rows.get(watch.id);
+    if (!selection) {
+      watch.fileRevision = null;
+      publish(viewer, config, "server_error");
+      continue;
     }
-    if (frameIndex < frames.length) setImmediate(step);
-  };
-  if (frames.length) setImmediate(step);
+    const { row, policy, key } = selection;
+    if (!row || row.deleted) continue;
+    if (watch.fileRevision === row.fileRevision && watch.policy === policy && watch.selection === key) continue;
+    watch.selection = key;
+    watch.fileRevision = row.fileRevision;
+    watch.policy = policy;
+    if (policy && !hasCap(viewer, "crypto.content")) {
+      publish(viewer, config, "crypto_required");
+      continue;
+    }
+    publish(viewer, config, beginRead(device, row, policy, rooms, config, index, store));
+  }
 }
 
 module.exports = {
-  ARCHIVE_MAX_BYTES,
-  ARCHIVE_MAX_SESSIONS,
-  isSealedArchive,
-  sanitizeArchive,
-  storeSessionArchive,
-  broadcastSessionArchive,
-  acceptPreview,
-  warmLegacy,
-  refreshPreviews,
-  requestPreview,
-  replaySessionArchives,
+  ARCHIVE_MAX_BYTES, ARCHIVE_MAX_SESSIONS, ArchiveCache,
+  sanitizeArchive, stopPreview, receiveArchive, refreshPreviews, requestPreview,
 };

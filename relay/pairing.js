@@ -1,6 +1,7 @@
 "use strict";
 /** Device pairing and tokens (device.token): pairing codes, per-source rate limiting, token verification */
 const crypto = require("node:crypto");
+const { canonicalJson } = require("./canonicalJson");
 const net = require("node:net");
 const PROTOCOL = require("./protocol.json");
 const { safeEqual } = require("./util");
@@ -37,7 +38,7 @@ function formatPairCode(code) {
 /**
  * Check digits (anti-misapproval): domain-separated sha256 over the bare code, taking the first
  * two bytes modulo 100 (zero-padded to 2 digits). Computed only by the relay and returned in both
- * pair_request_result and pair_lookup so terminal and mobile approval screens show the same pair
+ * pair_request_result and pairings.lookup so terminal and mobile approval screens show the same pair
  * for human verification; display clients must never compute it themselves.
  */
 function pairCheckDigits(code) {
@@ -179,20 +180,9 @@ function cleanViewerPubKeys(raw) {
   return { signPub, boxPub };
 }
 
-/** Canonical JSON for admin signatures: object keys sorted recursively, array order
- *  preserved, no whitespace. Deterministic for any JSON-parsed frame, so the relay and
- *  the web end derive byte-identical payloads from the same logical frame. */
-function canonicalJson(value) {
-  if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
-  const parts = [];
-  for (const key of Object.keys(value).sort()) parts.push(JSON.stringify(key) + ":" + canonicalJson(value[key]));
-  return "{" + parts.join(",") + "}";
-}
-
 /**
  * adminSig payload (design §7; the canonicalization is fixed here and documented in
- * protocol/v4.json under crypto.auth): utf8("pi-remote-admin-v1") || utf8(frame.type) ||
+ * protocol/v5.json under crypto.auth): utf8("pi-remote-admin-v1") || utf8(frame.type) ||
  * utf8(canonicalJson(frame without the adminSig / adminToken / type / id fields)).
  * The id field is excluded because it is a transport correlation handle, not
  * management intent: the web transports stamp the request id onto the frame AFTER
@@ -258,7 +248,7 @@ function requestSource(req) {
 }
 
 /**
- * Pairing failure ledger (ctx.pairFailures: source -> recent failure timestamps), shared by pair / pair_request / pair_lookup.
+ * Pairing failure ledger (ctx.pairFailures: source -> recent failure timestamps), shared by pair / pair_request / pairings.lookup.
  * pairSourceBlocked only checks without recording (returns true at limit so blocked retries don't extend the lock).
  * notePairFailure prunes old timestamps, moves the source to the Map tail (LRU order), and evicts the oldest source when full.
  */
@@ -274,21 +264,15 @@ function notePairFailure(failures, source, now) {
   if (failures.size > PAIR_FAIL_SOURCES_MAX) failures.delete(failures.keys().next().value);
 }
 
-/**
- * v4 device auth: constant-time compare token sha256 against every row under the account.
- * Wrong device -> device_mismatch; revoked -> device_revoked; no match -> auth_failed.
- */
+/** Look up the device token in the verified account index. */
 function checkDeviceToken(index, devices, config, deviceId, token) {
   const accountId = boundAccount(index, devices, deviceId, config.accountId);
   const hash = sha256hex(token);
-  let hit = null;
-  for (const row of index.deviceTokens(accountId)) {
-    if (safeEqual(row.hash, hash)) { hit = row; break; }
-  }
-  if (!hit) return { ok: false, code: "auth_failed" };
+  const hit = index.deviceToken(accountId, hash);
+  if (!hit || !safeEqual(hit.hash, hash)) return { ok: false, code: "auth_failed" };
   if (hit.deviceId !== deviceId) return { ok: false, code: "device_mismatch" };
   if (hit.revokedAt) return { ok: false, code: "device_revoked" };
   return { ok: true, accountId };
 }
 
-module.exports = { PAIR_FAIL_WINDOW_MS, PAIR_FAIL_MAX, PAIR_FAIL_SOURCES_MAX, PAIR_CODES_MAX, sha256hex, newPairCode, formatPairCode, normalizePairCode, pairCheckDigits, pairCheckDigitsV2, b64buf, ed25519PubKey, p256PubKey, verifyEd25519, verifyP256, cleanPubKeys, cleanPairKeys, cleanViewerPubKeys, popPayload, authPayload, keyUpdatePayload, adminPayload, pairSourceBlocked, notePairFailure, requestSource, checkDeviceToken };
+module.exports = { canonicalJson, PAIR_FAIL_WINDOW_MS, PAIR_FAIL_MAX, PAIR_FAIL_SOURCES_MAX, PAIR_CODES_MAX, sha256hex, newPairCode, formatPairCode, normalizePairCode, pairCheckDigits, pairCheckDigitsV2, b64buf, ed25519PubKey, p256PubKey, verifyEd25519, verifyP256, cleanPubKeys, cleanPairKeys, cleanViewerPubKeys, popPayload, authPayload, keyUpdatePayload, adminPayload, pairSourceBlocked, notePairFailure, requestSource, checkDeviceToken };

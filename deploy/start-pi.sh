@@ -69,7 +69,7 @@ nvm_latest_bin() {
 launch_values=${PI_REMOTE_LAUNCH_VALUES:-}
 unset PI_REMOTE_LAUNCH_VALUES
 if [ "${PI_REMOTE_PROFILE_BOUND:-}" = 1 ]; then
-  unset PI_REMOTE_TOKEN PI_REMOTE_DEVICE_TOKEN
+  unset PI_REMOTE_TOKEN PI_REMOTE_DEVICE_TOKEN PI_REMOTE_DEVICE_KEY_FILE PI_REMOTE_LAUNCH_ID
 fi
 if [ -f "$env_file" ]; then
   first=1
@@ -95,7 +95,7 @@ if [ -f "$env_file" ]; then
     case "$key" in
       PI_REMOTE_LAUNCH_VALUES|PI_REMOTE_PROFILE_BOUND|PI_REMOTE_LAUNCH_ID|PI_REMOTE_PID_FILE|PI_REMOTE_EXIT_FILE|PI_REMOTE_PI_ENV_FILE|PI_REMOTE_HIDDEN_SESSION)
         continue ;;
-      PI_CODING_AGENT_DIR|PI_CODING_AGENT_SESSION_DIR|PI_REMOTE_PROJECTS|PI_REMOTE_DEVICE_KEY_FILE|PI_REMOTE_ATTACH_FILE|PI_REMOTE_LAUNCHER|PI_REMOTE_IDLE_TIMEOUT_MINUTES|PI_REMOTE_PI_BIN)
+      PI_CODING_AGENT_DIR|PI_CODING_AGENT_SESSION_DIR|PI_REMOTE_PROJECTS|PI_REMOTE_SESSION_ACCESS|PI_REMOTE_DEVICE_KEY_FILE|PI_REMOTE_ATTACH_FILE|PI_REMOTE_LAUNCHER|PI_REMOTE_IDLE_TIMEOUT_MINUTES|PI_REMOTE_PI_BIN)
         if [ "${PI_REMOTE_PROFILE_BOUND:-}" = 1 ]; then continue; fi ;;
     esac
     if [ "$key" = PI_REMOTE_PI_BIN ]; then
@@ -118,6 +118,10 @@ if [ -n "$launch_values" ]; then
 fi
 unset launch_values
 unset PI_REMOTE_PROFILE_BOUND
+# The extension must protect the actual installation, including when
+# launched from a project directory or with a separate --env file.
+PI_REMOTE_DEPLOY_ROOT=$(cd -P "$script_dir/.." && pwd -P) || exit 1
+export PI_REMOTE_DEPLOY_ROOT
 
 if [ -z "${PI_REMOTE_RELAY:-}" ]; then
   echo "[warn] PI_REMOTE_RELAY is empty: the extension will not connect to a relay, pi still works locally" >&2

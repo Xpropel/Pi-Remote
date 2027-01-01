@@ -12,6 +12,7 @@
  *   node scripts/build-extension.mjs --check  # exit 0 if up-to-date, 1 if drifted
  */
 import fs from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -28,23 +29,37 @@ export const MANIFEST = [
   "constants.ts",
   "diagnostic-log.ts",
   "diagnostic-text.ts",
+  "provider-failure.ts",
+  "read-file.ts",
   "diag.ts",
   "auto-online.ts",
   "file-prefetch.ts",
   "dialog-approval.ts",
   "event-projection.ts",
+  "account-keys.ts",
   "crypto.ts",
   "session-files.ts",
   "config-providers.ts",
   "config-io.ts",
   "config-bridge.ts",
-  "usage-scanner.ts",
   "pty-shell.ts",
   "bridge-dialog.ts",
   "bridge-crypto.ts",
   "bridge-manifest.ts",
+  "message-preview.ts",
+  "message-view.ts",
+  "room-history.ts",
+  "migration-source.ts",
+  "room-migration.ts",
+  "branch-history.ts",
+  "session-tree.ts",
   "bridge-sync.ts",
+  "prompt-args.ts",
+  "message-delivery.ts",
   "bridge-queue.ts",
+  "room-commands.ts",
+  "live-preview.ts",
+  "live-usage.ts",
   "bridge-commands.ts",
   "bridge-sessions.ts",
   "bridge-transport.ts",
@@ -376,9 +391,36 @@ function main() {
     .replace(/^import .* from "\.\/config-providers";\n/m, "")
     .replace(/^import \* as (\w+) from ("node:\w+");$/gm, "const $1 = require($2);")
     .replace(/^export function /gm, "function ");
+  const reader = fs.readFileSync(path.join(SRC_DIR, "read-file.ts"), "utf8").replace(/\r\n/g, "\n")
+    .replace('import { RemoteError } from "./constants";', 'class FileReadError extends Error {\n  constructor(code, message) { super(message); this.code = code; }\n}')
+    .replace(/^import \* as (\w+) from ("node:\w+");$/gm, "const $1 = require($2);")
+    .replace(/^export (function|const) /gm, "$1 ")
+    .replace(/\bRemoteError\b/g, "FileReadError");
+  const accounts = fs.readFileSync(path.join(SRC_DIR, "account-keys.ts"), "utf8").replace(/\r\n/g, "\n")
+    .replace('import { PROTOCOL } from "./constants";', 'const PROTOCOL = require("../../protocol/v5.json");')
+    .replace('import { editProfileFiles, readProfileDocument } from "./config-io";', 'const { editProfileFiles, readProfileDocument } = require("./config-io.cjs");')
+    .replace(/^import \* as (\w+) from ("node:\w+");$/gm, "const $1 = require($2);")
+    .replace(/^export (function|const) /gm, "$1 ");
+  const preview = fs.readFileSync(path.join(SRC_DIR, "message-preview.ts"), "utf8").replace(/\r\n/g, "\n");
+  const promptBanner = "// Generated from extension/src/prompt-args.ts. Run npm run build:extension.\n";
+  const promptArgs = fs.readFileSync(path.join(SRC_DIR, "prompt-args.ts"), "utf8").replace(/\r\n/g, "\n");
+  const relayPrompt = stripTypeScriptTypes(promptArgs).replace(/[ \t]+$/gm, "")
+    .replace("export function validPromptArgs", "function validPromptArgs");
+  const failureBanner = "// Generated from extension/src/provider-failure.ts. Run npm run build:extension.\n";
+  const failures = fs.readFileSync(path.join(SRC_DIR, "provider-failure.ts"), "utf8").replace(/\r\n/g, "\n");
   const copies = [
+    [path.join(ROOT, "ui/src/relay/providerFailure.generated.ts"), failureBanner + failures],
+    [path.join(ROOT, "team/provider-failure.mjs"), failureBanner + stripTypeScriptTypes(failures).replace(/[ \t]+$/gm, "")],
+    [path.join(ROOT, "ui/src/relay/promptArgs.generated.ts"), promptBanner + promptArgs],
+    [path.join(ROOT, "relay/promptArgs.js"), promptBanner + '"use strict";\n' +
+      relayPrompt + "\nmodule.exports = { validPromptArgs };\n"],
+    [path.join(ROOT, "ui/src/relay/messagePreview.generated.ts"), "// Generated from extension/src/message-preview.ts. Run npm run build:extension.\n" + preview],
+    [path.join(ROOT, "deploy/lib/account-keys.cjs"), "// Generated from extension/src/account-keys.ts. Run npm run build:extension.\n" +
+      '"use strict";\n' + accounts + "\nmodule.exports = { readIdentityDocument, contentKeyFingerprint, heldContentKey, heldPrevContentKey, planContentKeyInstall, installContentKeyInKeyFile, wrapAckGrant, unwrapAckGrant, storeAckInKeyFile, storeRoomKeyInKeyFile, acceptAccountGrant, answerAccountRequest, observeIdentityFile };\n"],
+    [path.join(ROOT, "deploy/lib/read-file.cjs"), "// Generated from extension/src/read-file.ts. Run npm run build:extension.\n" +
+      '"use strict";\n' + reader + "\nmodule.exports = { FILE_MAX_BYTES, FileReadError, mimeForFile, resolveFileInRoot, readFileInRoot, previewReply, sessionFileStamp, sessionContentTag, sessionFileRevision };\n"],
     [path.join(ROOT, "deploy/lib/config-io.cjs"), "// Generated from extension/src/config-io.ts and config-providers.ts. Run npm run build:extension.\n" +
-      '"use strict";\n' + providerCode + "\n" + configIo + "\nmodule.exports = { readProfileDocument, editProfileFiles, saveProfileProvider, profileKeyInfo, checkProfileRename, profileDiscoveryAccess, fetchProfileList, profileRuntimeOverrides, checkRuntimePatch, profileDirectories };\n"],
+      '"use strict";\n' + providerCode + "\n" + configIo + "\nmodule.exports = { readProfileDocument, editProfileFiles, checkProfileShape, profileRuntimeOverrides, checkRuntimePatch, profileDirectories, sessionProjectKey, pinnedSessionProjects };\n"],
     [path.join(ROOT, "ui/src/relay/diagnosticText.ts"), banner + source],
     [path.join(ROOT, "deploy/lib/diagnostic-text.cjs"), banner + '"use strict";\n' +
       source.replace("export function redactDiagnosticText", "function redactDiagnosticText") +

@@ -44,15 +44,32 @@ jobs:
       - name: Check standalone extension build is up to date
         run: npm run check:extension
 
-      - name: Check all test files are registered in package.json
+      - name: Typecheck the extension
+        run: npm run check:types
+
+      - name: Verify both protocols and relay packaging
+        run: |
+          npm run check:protocol
+          npm run check:deploy
+
+      - name: Verify the test manifest against the checkout
         run: npm run check:tests
 
       - name: Check JS/CJS/MJS references and syntax
         run: npm run check:js
 
+      - name: Lint UI sources and browser tests
+        working-directory: ui
+        run: npm run lint
+
+      - name: Typecheck browser tests and fixtures
+        if: runner.os == 'Linux'
+        working-directory: ui
+        run: npm run check:browser
+
       - name: Typecheck and build UI
         working-directory: ui
-        run: npx tsc -b && npm run build
+        run: npm run build
 
       - name: Run i18n locale regression tests (zh_CN & en_US)
         if: runner.os != 'Windows'
@@ -62,7 +79,13 @@ jobs:
           LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8 npm run test:i18n
 
       - name: Run full test suite
-        run: npm test
+        run: npm test -- --built-web
+
+      - name: Smoke-test personal and team archives without development dependencies
+        if: runner.os == 'Linux'
+        run: |
+          npm run package:release
+          node --no-experimental-strip-types test/labs/release.mjs
 
   docker:
     name: Docker image build & hygiene
@@ -71,8 +94,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Build relay Docker image
-        run: docker build -f deploy/docker/Dockerfile -t pi-remote-ci:test .
+      - name: Verify allowed Docker build inputs
+        run: bash test/labs/container-context.sh
+
+      - name: Build personal and private team Docker images
+        run: |
+          docker build -f deploy/docker/Dockerfile -t pi-remote-ci:test .
+          docker build -f deploy/docker/Dockerfile --target team -t pi-remote-ci:team .
 
       - name: Verify built web bundle & absence of secrets in image
         run: |
@@ -83,3 +111,9 @@ jobs:
             test ! -e /app/relay/config.json &&
             echo "Docker image hygiene OK"
           '
+
+      - name: Restart the personal service and verify message persistence
+        run: bash test/labs/container-personal.sh pi-remote-ci:test
+
+      - name: Verify team TLS, membership, container replacement and recovery
+        run: bash test/labs/container-team.sh pi-remote-ci:team

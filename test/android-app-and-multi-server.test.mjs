@@ -19,6 +19,7 @@ import {
   saveServerProfile,
   writeActiveRelayUrl,
 } from "../ui/src/relay/relayEndpoint.ts";
+import { liveDetailTarget, liveStatusOnly } from "../ui/src/pi/model/livePrivacy.ts";
 import { fetchRelayHealthVersion } from "../ui/src/pi/settings/pages/aboutData.ts";
 import { resolveAndroidBackAction } from "../ui/src/platform/android.ts";
 import {
@@ -162,10 +163,10 @@ test("relayHttpBaseFromUrl and fetchRelayHealthVersion probe the remote relay or
   let fetchedUrl = "";
   const info = await fetchRelayHealthVersion(async (url) => {
     fetchedUrl = String(url);
-    return { ok: true, json: async () => ({ ok: true, version: "2.2.0", proto: 4 }) };
+    return { ok: true, json: async () => ({ ok: true, version: "2.2.0", proto: 5 }) };
   }, "http://203.0.113.10:7002");
   assert.equal(fetchedUrl, "http://203.0.113.10:7002/healthz");
-  assert.deepEqual(info, { version: "2.2.0", proto: 4 });
+  assert.deepEqual(info, { version: "2.2.0", proto: 5 });
 });
 
 test("resolveAndroidBackAction peels overlays, sub-views, panes, and phone chat before exiting", () => {
@@ -245,6 +246,66 @@ test("Capacitor Android config, manifest, MainActivity, and PWA assets meet secu
     const buf = fs.readFileSync(path.join(ROOT, rel));
     assert.ok(buf.subarray(0, 8).equals(PNG_SIG), `${rel} must be a valid PNG`);
   }
+});
+
+test("live updates default to fixed status and numbers even when every rich field contains private data", () => {
+  const secret = "Private content";
+  const phases = {
+    working: "Working", thinking: "Thinking", running: "Running", asking: "Asking",
+    waiting: "Confirm", done: "Worked", error: "Failed",
+  };
+  for (const [phase, chip] of Object.entries(phases)) {
+    const card = liveStatusOnly({
+      phase, chip: secret, title: secret, detail: secret, roomId: secret, sessionTitle: secret,
+      modelProvider: secret, modelId: secret, activeTask: secret, liveActivityText: secret,
+      taskLines: [secret], unknown: secret, contextPercent: 12,
+      progress: 75, taskCompleted: 3, taskTotal: 4, startedAt: 8000,
+    });
+    assert.equal(card.phase, phase);
+    assert.equal(card.chip, chip);
+    assert.equal(card.taskCompleted, 3);
+    assert.equal(card.taskTotal, 4);
+    assert.equal(card.progress, 75);
+    assert.equal(card.startedAt, 8000);
+    assert.ok(card.detail.length);
+    assert.equal(JSON.stringify(card).includes(secret), false);
+    assert.ok(!("contextPercent" in card));
+  }
+  assert.deepEqual(liveStatusOnly({ phase: secret }), { phase: "idle" });
+  assert.deepEqual(liveStatusOnly({ phase: "idle", roomId: secret }), { phase: "idle" });
+  assert.deepEqual(liveStatusOnly({ phase: "thinking", progress: 101, taskCompleted: 1000, taskTotal: 1, startedAt: -1 }),
+    liveStatusOnly({ phase: "thinking" }));
+  assert.equal(readAndroidLiveUpdateEnabled(null), false);
+  assert.equal(readAndroidLiveUpdateEnabled({ getItem() { throw Error("blocked"); } }), false);
+  assert.equal(readAndroidLiveUpdateEnabled({ getItem: () => "not a preference" }), false);
+  assert.equal(writeAndroidLiveUpdateEnabled(false, { getItem: () => "1", setItem() {} }), false);
+});
+
+test("native details require a verified current plaintext computer and room. A change retires the previous target", () => {
+  const revision = "a".repeat(32);
+  const device = { id: "pc", accountId: "person", sessionAccess: "all", accessRevision: revision, auth: "token", requiresSealedContent: false };
+  const room = { id: "chat", accountId: "person", deviceId: "pc", accessRevision: revision, enc: false, online: true };
+  const view = {
+    authed: true, online: true, selectedDevice: device, selectedDeviceId: device.id, roomId: room.id,
+    rooms: [room], sidebarOwner: { accountId: "person" },
+  };
+  const target = liveDetailTarget(view);
+  assert.ok(target);
+  for (const patch of [{ authed: false }, { online: false }, { roomCryptoStatus: "ready" }, { lazySession: {} },
+    { selectedDeviceId: "other" }, { sidebarOwner: { accountId: "other" } }]) {
+    assert.equal(liveDetailTarget({ ...view, ...patch }), null);
+  }
+  for (const change of [{ auth: "key" }, { requiresSealedContent: true }, { requiresSealedContent: undefined },
+    { accessRevision: undefined }, { accountId: "other" }]) {
+    assert.equal(liveDetailTarget({ ...view, selectedDevice: { ...device, ...change } }), null);
+  }
+  for (const change of [{ online: false }, { enc: true }, { enc: undefined }, { previewOnly: true },
+    { requiresSealedContent: true }, { firstMessageEnc: {} }, { accessRevision: "b".repeat(32) },
+    { deviceId: "other" }, { accountId: "other" }, { accountId: undefined }]) {
+    assert.equal(liveDetailTarget({ ...view, rooms: [{ ...room, ...change }] }), null);
+  }
+  assert.notEqual(liveDetailTarget({ ...view, rooms: [{ ...room, hostRevision: "1".repeat(16) }] }), target);
+  assert.notEqual(liveDetailTarget({ ...view, rooms: [{ ...room, clearedAt: 10 }] }), target);
 });
 
 test("Android 16 Live Updates / Fluid Cloud produces 4-state English capsules, 3-node task cards, live thinking context, and API 36 native service", () => {
@@ -632,10 +693,6 @@ test("Android 16 Live Updates / Fluid Cloud produces 4-state English capsules, 3
   assert.match(manifest, /android\.permission\.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS/);
   assert.match(manifest, /android:name="\.LiveUpdateService"/);
 
-  const liveActivityTs = fs.readFileSync(path.join(ROOT, "ui", "src", "platform", "liveActivity.ts"), "utf8");
-  assert.match(liveActivityTs, /function wrapNativePlugin\(/);
-  assert.match(liveActivityTs, /cachedPlugin\s*=\s*wrapNativePlugin\(raw\)/);
-
   const serviceJava = fs.readFileSync(
     path.join(ROOT, "android", "app", "src", "main", "java", "com", "piremote", "app", "LiveUpdateService.java"),
     "utf8",
@@ -655,6 +712,8 @@ test("Android 16 Live Updates / Fluid Cloud produces 4-state English capsules, 3
   assert.match(serviceJava, /"Worked"/);
   assert.match(serviceJava, /#8B5CF6/);
   assert.match(serviceJava, /EXTRA_SESSION_TITLE/);
+  const logCalls = serviceJava.match(/Log\.[vdiew]\([^;]+;/g) ?? [];
+  assert.doesNotMatch(logCalls.join("\n"), /sessionTitle|titleBase|modelId|taskCompleted|taskTotal|detailText|taskLines|liveActivityText|currentChipText/);
   assert.match(serviceJava, /EXTRA_MODEL_ID/);
   assert.match(serviceJava, /EXTRA_CONTEXT_PERCENT/);
   assert.match(serviceJava, /EXTRA_ACTIVE_TASK/);
@@ -807,8 +866,11 @@ test("Android 16 Live Updates / Fluid Cloud produces 4-state English capsules, 3
     path.join(ROOT, "ui", "src", "pi", "containers", "PaneContainer.tsx"),
     "utf8",
   );
-  assert.match(paneContainer, /isAndroidNative\(\)/);
-  assert.match(paneContainer, /nativeSaveFile\(/);
+  const downloader = fs.readFileSync(path.join(ROOT, "ui", "src", "platform", "download.ts"), "utf8");
+  const action = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "containers", "useDownload.ts"), "utf8");
+  assert.match(paneContainer, /useDownload\(preview\?\.input/);
+  assert.match(action, /await saveDownload\(input\)/);
+  assert.match(downloader, /if \(isAndroidNative\(\)\)[\s\S]*?await nativeSaveFile\(input\)/);
   assert.match(paneContainer, /file\.status === "loading"/);
 
   // QR scan choice sheet (camera vs album photo) + multi-pass quiet-zone decoder
@@ -847,7 +909,7 @@ test("Android 16 Live Updates / Fluid Cloud produces 4-state English capsules, 3
   assert.match(loginContainerSrc, /decodeQrFromImageFile/);
 
   const piAppSrc = fs.readFileSync(
-    path.join(ROOT, "ui", "src", "pi", "PiApp.tsx"),
+    path.join(ROOT, "ui", "src", "pi", "PersonalRelay.tsx"),
     "utf8",
   );
   assert.match(piAppSrc, /pi-qr-scanner-close/);
@@ -962,7 +1024,8 @@ test("Android native v2.3 optimizations: PiSpeech voice input, PiHaptics linear-
     "utf8",
   );
   assert.match(liveServiceJava, /ellipsizeMiddlePath/);
-  assert.match(liveServiceJava, /head \+ "…" \+ tail/);
+  // Unicode boundaries and suffixes are exercised by LiveUpdateTextTest on the JVM.
+  assert.match(liveServiceJava, /compactModelId\(rawModel,/);
   assert.match(liveServiceJava, /raw\.trim\(\)\.toLowerCase\(Locale\.ROOT\)/);
 
   const brandJava = fs.readFileSync(
@@ -1130,7 +1193,7 @@ test("Android native v2.3 optimizations: PiSpeech voice input, PiHaptics linear-
   assert.match(composerContainerSrc, /onContextMenu=\{/);
 
   const piAppSrc = fs.readFileSync(
-    path.join(ROOT, "ui", "src", "pi", "PiApp.tsx"),
+    path.join(ROOT, "ui", "src", "pi", "PersonalRelay.tsx"),
     "utf8",
   );
   assert.match(piAppSrc, /\.settings-modal-close/);
@@ -1164,7 +1227,13 @@ test("login binds a token to one normalized address, including protocol, port an
   }
   assert.ok("error" in parseRelayInput("pi-remote://connect?url=pi-remote%3A%2F%2Fconnect%3Furl%3Da"));
   const pair = changeRelayAddress(initial, "typed", "https://relay.test/#pair=K7Q4MX2P");
-  assert.ok(pair.error && !pair.token && !pair.address.includes("K7Q4MX2P"));
+  assert.deepEqual(pair, { address: "wss://relay.test/", token: "", error: "", pairCode: "K7Q4MX2P" });
+  const same = changeRelayAddress(pair.address, "typed", "https://relay.test/#pair=K7Q4-MX2P");
+  assert.deepEqual(same, pair);
+  const explicit = changeRelayAddress(pair.address, "typed", "https://relay.test/#pair=K7Q4MX2P&t=explicit");
+  assert.deepEqual(explicit, { ...pair, token: "explicit" });
+  assert.deepEqual(changeRelayAddress(pair.address, "", "https://another.test/"),
+    { address: "https://another.test/", token: "", error: "" });
 });
 
 test("a pending socket, a second tab and a stale sign-out cannot misassociate or revive credentials", async () => {
@@ -1188,7 +1257,9 @@ test("a pending socket, a second tab and a stale sign-out cannot misassociate or
   oldTab.forget("A", true);
   const current = new LoginSession(store, a);
   assert.equal(current.viewer, "B");
-  assert.equal(current.admin, "B-admin");
+  assert.equal(current.admin, "");
+  assert.equal(second.admin, "B-admin");
+  assert.ok(!store.getItem(LOGIN_KEY).includes("B-admin"));
   assert.equal(current.url, b);
   assert.equal(current.signedOutElsewhere(store.getItem(SIGN_OUT_KEY)), false);
   assert.equal(first.signedOutElsewhere(store.getItem(SIGN_OUT_KEY)), true);
@@ -1220,11 +1291,11 @@ test("legacy credentials migrate only with a matching custom profile, and a page
   assert.equal(join.url, a);
   assert.equal(join.legacyIdentityUrl, b);
   const previous = new LoginSession(store, a);
-  assert.equal(previous.admin, "legacy-admin");
+  assert.equal(previous.admin, "");
   previous.accept(b, previous.viewer);
   assert.equal(store.getItem("pi_remote_viewer_token"), null);
   assert.equal(store.getItem("pi_remote_admin_token"), null);
-  assert.equal(new LoginSession(store, a).admin, "legacy-admin");
+  assert.equal(new LoginSession(store, a).admin, "");
   writeActiveRelayUrl(a, store);
   assert.equal(new LoginSession(store, a).viewer, "");
 });
@@ -1322,4 +1393,50 @@ test("Android hardening: FGS timeout, direct-fallback auto-dismiss, main-thread 
   assert.match(mobileFade, /top:\s*0;/);
   assert.doesNotMatch(mobileFade, /rgb\(0 0 0 \//);
   assert.match(mobileCss, /min-height:\s*48px;\s*height:\s*auto;\s*padding:\s*0 12px;/);
+});
+
+test("Android release signing rejects unrelated signers, wrong variants, debug flags and version drift", async () => {
+  const { expectedSigner, checkSigner, checkPackage } = await import("../scripts/sign-android.mjs");
+  const signer = expectedSigner(false);
+  const unrelated = "01".repeat(32);
+  assert.throws(() => expectedSigner(false, unrelated), /Unknown signer/);
+  assert.throws(() => expectedSigner(true, ""), /fingerprint/);
+  assert.equal(expectedSigner(true, unrelated), unrelated);
+  assert.equal(expectedSigner(false, signer.toUpperCase().match(/../g).join(":")), signer);
+  const line = "Signer #1 certificate SHA-256 digest: " + signer;
+  checkSigner(line, signer);
+  assert.throws(() => checkSigner(line, unrelated), /mismatch/);
+  assert.throws(() => checkSigner(line + "\n" + line.replace("#1","#2"),signer), /mismatch/);
+  const meta = "package: name='com.piremote.app' versionCode='20503' versionName='2.5.3'";
+  checkPackage(meta,"2.5.3",false);
+  checkPackage(meta.replace(".app'",".app.parallel'"),"2.5.3",true);
+  assert.throws(() => checkPackage(meta,"2.5.3",true));
+  assert.throws(() => checkPackage(meta,"2.5.4",false));
+  assert.throws(() => checkPackage(meta + "\napplication-debuggable","2.5.3",false));
+});
+
+test("live snippets skip incomplete trailing rows and never split a code point", () => {
+  assert.equal(extractLatestLiveSnippet("one\r\n 2. **Working** \r\n  - X\n \n > "), "Working");
+  assert.equal(extractLatestLiveSnippet("\n- Hi 🧭\n#\nx\n"), "Hi 🧭");
+  assert.equal(extractLatestLiveSnippet("123. \n***\n- x\n"), "");
+  assert.equal(extractLatestLiveSnippet("working\nOK🧭ABC", 4), "OK…");
+  assert.equal(extractLatestLiveSnippet("🧭ABC", 1), "…");
+  assert.equal(extractLatestLiveSnippet("🧭ABC", 0), "");
+  assert.equal(extractLatestLiveSnippet("🧭ABC", 3), "🧭…");
+  assert.equal(extractLatestLiveSnippet("👩‍💻 then test\n".repeat(10000) + "- finished\n x"), "finished");
+});
+
+test("activity text and chat titles preserve distinct layout and Unicode policies", async () => {
+  const { cleanSessionTitleText, truncateCodePoints } = await import("../ui/src/relay/titleText.ts");
+  for (const code of [...Array.from({ length: 32 }, (_, n) => n), 127]) {
+    const raw = "X" + String.fromCharCode(code) + "Y";
+    assert.equal(sanitizeCardText(raw, "fallback"), "X Y");
+    assert.equal(cleanSessionTitleText(raw), [9, 10, 13].includes(code) ? "X Y" : "XY");
+  }
+  const text = "🧭 中文\u0080保留\u009F";
+  assert.equal(cleanSessionTitleText(text), text);
+  assert.equal(sanitizeCardText(text, "fallback"), text);
+  assert.equal(sanitizeCardText("OK🧭ABC", "", 4), "OK…");
+  assert.equal(sanitizeCardText("🧭ABC", "", 1), "…");
+  assert.equal(truncateCodePoints("🧭".repeat(100_000), 80), "🧭".repeat(80));
 });

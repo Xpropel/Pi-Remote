@@ -1,0 +1,88 @@
+.session-policy {
+  display: grid;
+  min-width: 0;
+  gap: 12px;
+  margin: 20px 0;
+  padding: 16px;
+  border: 1px solid var(--st-divider);
+  border-radius: var(--st-radius-card, 14px);
+  background: var(--st-card-bg);
+  color: var(--st-text-1);
+  font-size: 14px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.session-policy h2, .session-policy legend, .session-policy strong { margin: 0; font-weight: 550; }
+.session-policy h2 { font-size: 16px; }
+.session-policy p, .session-policy small {
+  display: block;
+  margin: 0;
+  font-size: 13px;
+  color: var(--st-text-2);
+}
+.session-policy .policy-room { color: var(--st-text-2); }
+.session-policy [role="alert"] { color: var(--st-error); }
+.session-policy fieldset, .session-policy ul { margin: 0; padding: 0; min-width: 0; border: 0; list-style: none; }
+.session-policy fieldset label, .session-policy .policy-line {
+  display: flex;
+  align-items: center;
+  gap: 8px 12px;
+  min-width: 0;
+}
+.session-policy fieldset label { padding: 6px 0; }
+.session-policy fieldset label:has(input:not(:disabled)) { cursor: pointer; }
+.session-policy fieldset label:has(input:disabled:not(:checked)) { opacity: .6; }
+.session-policy input[type="radio"] {
+  flex: 0 0 auto;
+  width: 17px;
+  height: 17px;
+  appearance: auto;
+  accent-color: var(--st-text-1);
+}
+.session-policy .policy-line { justify-content: space-between; }
+.session-policy .policy-line > :first-child { min-width: 0; }
+.session-policy form.policy-line, .session-policy .policy-save { flex-wrap: wrap; }
+.session-policy input[type="text"] {
+  flex: 1 1 160px;
+  min-height: 36px;
+  min-width: 0;
+  padding: 6px 9px;
+  border: 1px solid var(--st-control-border);
+  border-radius: var(--st-radius-row, 8px);
+  background: var(--st-control-bg);
+  color: var(--st-text-1);
+}
+.session-policy .policy-current {
+  display: grid;
+  gap: 4px;
+  padding: 10px;
+  border-radius: var(--st-radius-row, 8px);
+  background: var(--st-tint-bg);
+}
+.session-policy .policy-rules > li + li { border-top: 1px solid var(--st-divider); }
+.session-policy .policy-rules > li { padding-block: 4px; }
+.session-policy code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.session-policy button:not([role="switch"]) {
+  min-height: 34px;
+  padding: 5px 10px;
+  border: 1px solid var(--st-control-border);
+  border-radius: var(--st-radius-row, 8px);
+  background: var(--st-raised-bg);
+  color: var(--st-text-1);
+  font-weight: 500;
+  white-space: normal;
+  cursor: pointer;
+}
+.session-policy button:not([role="switch"]):not(:disabled):hover { background-color: var(--st-tint-hover); }
+.session-policy button:not([role="switch"]):disabled { cursor: default; opacity: .55; }
+.session-policy .policy-save { justify-content: flex-end; }
+.session-policy .policy-save button[data-policy-save]:not(:disabled) {
+  background: var(--st-text-1);
+  color: var(--st-page-bg);
+}
+[data-pi-settings-mobile] .session-policy { margin: 12px 0; padding: 12px; }
+[data-pi-settings-mobile] .session-policy button:not([role="switch"]),
+[data-pi-settings-mobile] .session-policy input[type="text"],
+[data-pi-settings-mobile] .session-policy fieldset label { min-height: 44px; min-width: 0; }
+[data-pi-settings-mobile] .session-policy input[type="text"] { font-size: 16px; }
+[data-pi-settings-mobile] .session-policy .policy-rules button { min-width: 44px; }

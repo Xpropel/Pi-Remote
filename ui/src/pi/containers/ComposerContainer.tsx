@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type PointerEvent, type ReactNode } from "react"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type FocusEvent, type PointerEvent, type ReactNode } from "react"
 import { GhostIconButton } from "@/components/kit"
 import { Mic, MicOff, X } from "@/components/kit/icons"
 import { PiSpinner } from "@/components/pi/shared/PiSpinner"
@@ -24,21 +24,20 @@ import { PiSheet } from "@/components/pi/shared"
 import { usePiStatic } from "@/components/pi/shared/layers"
 import { C_EXPLAINER_ORANGE } from "@/components/pi/composer/styles"
 import { collectTranscriptFiles, mentionLabel, mergeMentionCandidates, viewedMentionFiles } from "@/chat/composer/mention"
-import { expandMentionText } from "@/chat/composer/mention"
 import { decodeTextFile, insertFileBlock, TEXT_FILE_MAX_BYTES } from "@/chat/composerTools"
-import { matchExactModel, matchResourceCommand, matchThinkingLevel, parseResourceCommands, parseSlashDetailed, resourceCommandText, resourceExecArgs, withoutSlash, type ResourceCommand } from "@/chat/slashParse"
+import { matchExactModel, matchResourceCommand, matchThinkingLevel, parseResourceCommands, parseSlashDetailed, resourceCommandText, withoutSlash, type ResourceCommand } from "@/chat/slashParse"
 import { frequentSlashNames, loadSlashUsage, noteSlashCommandUsed, SLASH_USAGE_EVENT, SLASH_USAGE_MAX_ENTRIES, SLASH_USAGE_STORAGE_KEY } from "@/chat/slashUsage"
 import { useNow } from "@/pi/hooks/useNow"
 import { usePiSettingsPrefs } from "@/pi/hooks/usePiSettingsPrefs"
 import { useVoiceDictation } from "@/pi/hooks/useVoiceDictation"
 import { isAndroidNative } from "@/platform/android"
+import { resolveSpeechLocale } from "@/platform/voice"
 import { hapticImpact, hapticSelection, hapticWarning } from "@/platform/haptics"
 import { useSettingsEffectiveBool } from "@/pi/settings/pages/settingsWriteHooks"
 import { rememberMobileSettingsPage, rememberSettingsPage } from "@/pi/settings/rememberPage"
 import { useTranscriptStick } from "@/pi/hooks/useTranscriptStick"
-import { changesOfSessionCached, createChangesCache } from "@/components/pi/composer/sessionChanges"
 import { mentionPathsIn } from "@/components/pi/composer/mentionInline"
-import { queueEditInvalidationOf, sharedSendNowLock } from "@/components/pi/composer/queueGuard"
+import { sharedSendNowLock } from "@/components/pi/composer/queueGuard"
 import { composerTriggerOf, slashMenuGroups } from "@/pi/model/composerInput"
 import { composerViewOf, PI_SLOW_ACK_MS } from "@/pi/model/composerView"
 import { modelContextWindowOf, modelExplainerOf } from "@/pi/model/models"
@@ -47,14 +46,13 @@ import { SLASH_BUILTINS_COPY } from "@/pi/model/slashBuiltins"
 import { slashBrowseGroupsOf, slashBuiltinRows, slashResourceOf } from "@/pi/model/slashMenu"
 import { toolWeightOf } from "@/pi/model/toolWeight"
 import { subagentsOf } from "@/pi/model/transcriptView"
-import { queueSectionsOf, queueSummary, trayItemsOf, type PiQueueSection, type PiTrayInput } from "@/pi/model/tray"
+import { queueSectionsOf, queueSummary, trayItemsOf, type PiQueueSection } from "@/pi/model/tray"
 import { compactionNumbersOf, compactionResultText } from "@/relay/compactionResult"
 import { normalizeSendImageMime, toolDisplayState } from "@/relay/transcript"
 import { contextReadout } from "@/relay/contextUsage"
-import { errorCode } from "@/relay/devices"
 import { onDraftPersistFailure, readDraftImages, saveDraftImages } from "@/relay/drafts"
 import { pageLinkView } from "@/relay/presence"
-import { canMutateRemoteQueueItem } from "@/relay/remoteQueue"
+import { useQueueEditor } from "./useQueueEditor"
 import type { ScheduleCreateInput } from "@/relay/schedule"
 import { ApprovalContainer } from "./ApprovalContainer"
 import { importImageFiles } from "./cImages"
@@ -246,7 +244,7 @@ function deviceOf(relay: Relay): { name: string; online: boolean; platform?: str
 }
 
 /** Three queue panel sections → PiQueuePanel remote / host / outbox */
-function queuePanelData(relay: Relay, sections: PiQueueSection[]) {
+function queuePanelData(sections: PiQueueSection[]) {
   const local = sections.find((s) => s.kind === "local")
   const host: { steering: CHostMessage[]; followUp: CHostMessage[] } = { steering: [], followUp: [] }
   for (const item of local?.kind === "local" ? local.items : []) {
@@ -262,110 +260,33 @@ function queuePanelData(relay: Relay, sections: PiQueueSection[]) {
           items: outboxSection.items,
         }
       : null
-  return { remote: relay.remoteQueue, host, outbox }
+  return { host, outbox }
 }
 
-type QueueEditing = { id: string; text: string; base: string | undefined; phase: "loading" | "ready" | "saving"; conflict?: boolean; note?: string | null }
-
-/**
- * Data and actions for queue panel (shared by desktop tray popover / phone half-sheet). Edit mirrors chat/composer/RemoteQueueCard.tsx:
- * fetch full text for truncated items first (read-only + note if fetch fails); save sends baseHash (optimistic concurrency); on queue_conflict keep draft,
- * show "Modified elsewhere", offer "Use mine" (overwrite with latest hash explicitly chosen by user) / "Use latest" (replace with latest text).
- */
+/** Queue actions shared by the desktop tray and phone sheet. */
 function useQueue(relay: Relay) {
   // Queue "Send now" interrupt / wait-for-tool: legacy key queueSend (read until P7 pref migration, see model/legacyStyle.ts)
   const legacy = useLegacyStyle()
-  // A late full-text or version read must not save a canceled edit, even
-  // if the same item is reopened before the original response arrives.
-  const editSequence = useRef(0)
-  useLayoutEffect(() => () => { editSequence.current += 1 }, [relay.roomId])
-  const [editing, setEditing] = useState<QueueEditing | null>(null)
+  const editor = useQueueEditor(relay)
   const linkOk = relay.authed && relay.browserOnline
   const deviceOnline = deviceOf(relay)?.online ?? true
-  const sections = queueSectionsOf(relay.remoteQueue.items, relay.queue, relay.outbox, linkOk, deviceOnline)
-  const data = queuePanelData(relay, sections)
+  const { remoteQueue, queue, outbox, schedules } = relay
+  // A streamed text delta does not change either queue. Retain the
+  // displayed rows, but always bind edit and send actions to this render.
+  const data = useMemo(() => {
+    const sections = queueSectionsOf(remoteQueue.items, queue, outbox, linkOk, deviceOnline)
+    const panel = queuePanelData(sections)
+    const armed = schedules.filter(s => s.state === "armed").length
+    const held = schedules.filter(s => s.state === "held").length
+    const review = (panel.outbox?.items.filter(item => item.status === "failed").length ?? 0) + held
+    const count = remoteQueue.items.filter(i => i.status === "pending").length +
+      queue.steering.length + queue.followUp.length + (panel.outbox?.items.length ?? 0) + armed + held
+    return { ...panel, remote: remoteQueue, count, armed, review }
+  }, [remoteQueue, queue, outbox, schedules, linkOk, deviceOnline])
   const fail = (error: unknown) => relay.notify(commandErrorText(error, t("Queue operation failed")), "bad")
-  const patch = (id: string, next: Partial<QueueEditing> | null) =>
-    setEditing((cur) => (!cur || cur.id !== id ? cur : next === null ? null : { ...cur, ...next }))
-  const fetchFull = (id: string) => relay.queueFetchFullText(id)
   // Per-id in-flight lock for "Send now" (UI perf M-6): rapid clicks send only one frame until previous resolves/fails.
   // F4: the in-transcript queued-bubble actions share this same lock instance.
   const sendNowLock = sharedSendNowLock
-  // Item left pending (injected / sent / failed / cancelled elsewhere): discard edit draft and notify explicitly,
-  // never let it silently vanish (UI perf M-6: editability was previously checked only when opening editor)
-  const editingId = editing?.id ?? null
-  const remoteItems = relay.remoteQueue.items
-  const notify = relay.notify
-  const editInvalid = editingId == null ? null : queueEditInvalidationOf(remoteItems, editingId)
-  useEffect(() => {
-    if (editingId == null || editInvalid == null) return
-    editSequence.current++
-    // External frame (remote_queue_state) → local edit state: must sync in effect; avoid firing notices during render
-    // eslint-disable-next-line react/set-state-in-effect
-    setEditing(null)
-    notify(editInvalid === "sent" ? t("This message has already been sent; the edited draft was not saved") : t("This message is no longer in the queue; the edited draft was not saved"), "warn")
-  }, [editingId, editInvalid, notify])
-  const beginEdit = (id: string) => {
-    const item = relay.remoteQueue.items.find((i) => i.id === id)
-    if (!item || !canMutateRemoteQueueItem(item)) {
-      relay.notify(t("This message is already being sent and can’t be edited"), "warn")
-      return
-    }
-    const sequence = ++editSequence.current
-    if (!item.truncated) {
-      setEditing({ id, text: item.text, base: item.textHash, phase: "ready" })
-      return
-    }
-    setEditing({ id, text: "", base: item.textHash, phase: "loading" })
-    fetchFull(id).then(
-      ({ text, textHash }) => {
-        if (sequence === editSequence.current) patch(id, { text, base: textHash ?? item.textHash, phase: "ready" })
-      },
-      (error: unknown) => {
-        if (sequence !== editSequence.current) return
-        patch(id, null)
-        relay.notify(errorCode(error) === "payload_too_large" ? t("Content is too long. View the full text on your computer") : t("Failed to fetch the full text. Click Edit again to retry"), "warn")
-      },
-    )
-  }
-  const save = (force?: string) => {
-    if (!editing || editing.phase !== "ready") return
-    const { id, text } = editing
-    if (!text.trim()) {
-      patch(id, { note: t("Queued message cannot be empty") })
-      return
-    }
-    const sequence = ++editSequence.current
-    patch(id, { phase: "saving", note: null, conflict: false })
-    relay.queueEdit(id, text.trim(), force ?? editing.base).then(
-      () => { if (sequence === editSequence.current) patch(id, null) },
-      (error: unknown) => {
-        if (sequence !== editSequence.current) return
-        if (errorCode(error) === "queue_conflict") {
-          patch(id, { phase: "ready", conflict: true, note: t("This message was just edited elsewhere") })
-        } else patch(id, { phase: "ready", note: commandErrorText(error, t("Failed to save")) })
-      },
-    )
-  }
-  const resolve = (choice: "mine" | "theirs") => {
-    if (!editing || editing.phase !== "ready") return
-    const id = editing.id
-    const sequence = ++editSequence.current
-    patch(id, { phase: "loading", note: null, conflict: false })
-    fetchFull(id).then(
-      ({ text, textHash }) => {
-        if (sequence !== editSequence.current) return
-        if (!textHash) {
-          patch(id, { phase: "ready", conflict: true, note: t("Failed to fetch the latest content") })
-        } else if (choice === "theirs") patch(id, { text, base: textHash, phase: "ready" })
-        else save(textHash)
-      },
-      (error: unknown) => {
-        if (sequence !== editSequence.current) return
-        patch(id, { phase: "ready", conflict: true, note: commandErrorText(error, t("Failed to fetch the latest content")) })
-      },
-    )
-  }
   return {
     ...data,
     // Schedule section (D-§3): current room schedule list + create/cancel; armed count joins panel count -- panel must open
@@ -378,21 +299,7 @@ function useQueue(relay: Relay) {
       ? (input: ScheduleCreateInput) => relay.createSchedule(input, relay.roomId)
       : undefined,
     scheduleSegment: (relay.sendMode === "follow_up" ? "follow_up" : "steer") as "steer" | "follow_up",
-    count:
-      relay.remoteQueue.items.filter((i) => i.status === "pending").length +
-      relay.queue.steering.length +
-      relay.queue.followUp.length +
-      (data.outbox?.items.length ?? 0) +
-      relay.schedules.filter((s) => s.state === "armed").length,
-    editing: editing ? { id: editing.id, text: editing.text, phase: editing.phase, conflict: editing.conflict, note: editing.note } : null,
-    beginEdit,
-    onEditChange: (text: string) => editing && patch(editing.id, { text, note: editing.conflict ? editing.note : null }),
-    onEditSave: () => save(),
-    onEditCancel: () => {
-      editSequence.current++
-      setEditing(null)
-    },
-    onEditResolve: resolve,
+    ...editor,
     onAction: (id: string, action: "send-now" | "edit" | "cancel") => {
       if (action === "cancel") void relay.queueCancel(id).catch(fail)
       // "Send now" follows "When sending queued message immediately" setting (legacy queueSend: interrupt / wait for current tool).
@@ -406,7 +313,7 @@ function useQueue(relay: Relay) {
             fail(error)
           },
         )
-      } else beginEdit(id)
+      } else editor.beginEdit(id)
     },
     onOutboxAction: (cid: string, action: "cancel" | "retry", reviewed?: boolean) => (action === "cancel" ? relay.outboxCancel(cid) : relay.outboxRetry(cid, reviewed)),
   }
@@ -457,25 +364,6 @@ function useSlashCommands(p: PiContainerProps, resources: ResourceCommand[]) {
     if (variant === "phone") act.openSheet({ id: C_IDS.model })
     else act.openMenu({ id: C_IDS.model })
   }
-  // A slash submission goes through runCommand, outside the normal send lock.
-  // Block a second Enter on that revision, but allow a newly composed message.
-  const submitting = useRef<ReturnType<typeof relay.captureDraft> | null>(null)
-  const submitMessage = async (name: string, send: () => Promise<unknown>, onAccepted: () => void) => {
-    if (submitting.current?.unchanged()) return
-    const draft = relay.captureDraft()
-    submitting.current = draft
-    try {
-      await send()
-      noteSlashCommandUsed(name)
-      if (!draft.active()) return
-      if (draft.unchanged()) relay.setDraft("")
-      onAccepted()
-    } catch (error) {
-      if (draft.active()) relay.notify(commandErrorText(error, t("Command execution failed")), "bad")
-    } finally {
-      if (submitting.current === draft) submitting.current = null
-    }
-  }
   const execResource = async (command: ResourceCommand, arg: string | null) => {
     if (!command.executable) {
       relay.notify(tpl`/${command.name} cannot be run from the web: ${command.description ? " · " + command.description : ""}`, "bad")
@@ -483,10 +371,14 @@ function useSlashCommands(p: PiContainerProps, resources: ResourceCommand[]) {
     }
     const text = resourceCommandText(command.name, arg)
     if (!text) return
-    await submitMessage(command.name,
-      () => relay.runCommand("prompt", resourceExecArgs(text, { busy: relay.busy, followUp: relay.sendMode === "follow_up" })),
-      () => relay.notify(tpl`Executed /${command.name}`),
-    )
+    const draft = relay.captureDraft()
+    await relay.sendText(text, undefined, {
+      intent: "resource",
+      onAccepted(dispatched) {
+        noteSlashCommandUsed(command.name)
+        if (dispatched && draft.active()) relay.notify(tpl`Submitted /${command.name}`)
+      },
+    })
   }
   const runRow = (row: SlashRow) => {
     const resource = slashResourceOf(resources, row.key)
@@ -616,12 +508,9 @@ function useSlashCommands(p: PiContainerProps, resources: ResourceCommand[]) {
         relay.notify(t("Usage: /follow <additional message>"), "warn")
         return true
       }
-      const attachedFiles = [...relay.pendingFiles]
-      const message = expandMentionText(arg, attachedFiles)
-      void submitMessage("/follow", () => relay.runCommand("follow_up", { message }), () => {
-        if (attachedFiles.length) relay.dropSentPendingFiles(attachedFiles)
-        relay.notify(t("Queued to run after this turn ends"))
-      })
+      // Attachments, local echo and terminal receipts follow the same path
+      // as Send. Preserve the explicit follow-up choice for this message.
+      void relay.sendText(arg, undefined, { intent: "follow", onAccepted: () => noteSlashCommandUsed("/follow") })
       return true
     }
     if (parsed.name === "compact") {
@@ -856,7 +745,7 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
   const { relay, ui, act, variant, keyboardOpen } = p
   const phone = variant === "phone"
   const isStatic = usePiStatic()
-  const now = useNow(1000)
+  const now = useNow(relay.retryAt || (!phone && ui.menu?.id === C_IDS.queue) ? 1000 : 0)
   const stick = useTranscriptStick()
   const branch = useGitBranch(relay)
   const resources = useSlashResources(relay)
@@ -864,6 +753,13 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
   const slash = useSlashCommands(p, resources)
   const attach = useAttach(p)
   const queue = useQueue(relay)
+  const { setDraftFocused } = relay
+  const onDraftFocus = (event: FocusEvent<HTMLDivElement>) => {
+    if (!isStatic && event.target.matches('[data-cw-id="pi-composer-input"]')) setDraftFocused(event.type === "focus")
+  }
+  useLayoutEffect(() => {
+    if (!isStatic) return () => setDraftFocused(false)
+  }, [isStatic, setDraftFocused])
   const openModelConfigure = () => {
     act.closeMenu()
     // Land on the settings model page; the desktop and mobile rememberers
@@ -901,9 +797,6 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
 
   /* ---------- tray ---------- */
   const items = relay.transcript.items
-  // Change count (keeps incremental cache contract; change stats are directly accessible in top floating bar)
-  const [changesCache] = useState(createChangesCache)
-  const changes = useMemo(() => changesOfSessionCached(items, changesCache), [items, changesCache])
   const liveOnline = linkOk && (device?.online ?? true)
   const liveKey = relay.transcript.liveKey
   const { agentState, busy } = relay
@@ -920,36 +813,30 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
   const menuId = ui.menu?.id
   const sheetId = ui.sheet?.id
   useQueueEditRequest(!phone && menuId === C_IDS.queue ? ui.menu?.arg : undefined, queue, () => act.openMenu({ id: C_IDS.queue }))
-  const armedScheduleCount = queue.schedules.filter((s) => s.state === "armed").length
-  const hasQueuePanelItems = queue.count > 0 || armedScheduleCount > 0 || Boolean(queue.editing)
-  const trayInput: PiTrayInput & { scheduled?: typeof queue.schedules } = {
-    taskProgress: relay.taskProgress,
-    taskList: liveOnline ? relay.taskList : [],
-    subagents: liveOnline && relay.busy ? activeSubagents : 0,
-    remoteQueue: relay.remoteQueue.items,
-    localQueue: relay.queue,
-    outbox: relay.outbox,
-    terminals: liveOnline ? relay.terminalItems : [],
-    changes,
-    scheduled: queue.schedules,
+  const hasQueuePanelItems = queue.count > 0 || Boolean(queue.editing)
+  const { taskProgress, taskList, remoteQueue, queue: localQueue, outbox, terminalItems, schedules } = relay
+  const deviceOnline = device?.online ?? true
+  const subagents = liveOnline && busy ? activeSubagents : 0
+  const pills = useMemo(() => trayItemsOf({
+    taskProgress,
+    taskList: liveOnline ? taskList : [],
+    subagents,
+    remoteQueue: remoteQueue.items,
+    localQueue,
+    outbox,
+    terminals: liveOnline ? terminalItems : [],
+    scheduled: schedules,
     linkOk,
-    deviceOnline: device?.online ?? true,
-  }
-  const tray: PiTrayItem[] = trayItemsOf(trayInput).map((item) => {
+    deviceOnline,
+  }), [taskProgress, taskList, liveOnline, subagents, remoteQueue, localQueue, outbox, terminalItems, schedules, linkOk, deviceOnline])
+  const tray: PiTrayItem[] = pills.map(item => {
     const active =
       item.kind === "tasks"
-        ? phone
-          ? sheetId === PI_UI_IDS.tasks
-          : menuId === PI_UI_IDS.tasks
+        ? (phone ? sheetId : menuId) === PI_UI_IDS.tasks
         : item.kind === "queue"
-          ? phone
-            ? sheetId === C_IDS.queue
-            : menuId === C_IDS.queue
-          : item.kind === "subagents"
-            ? false
-            : !phone && ui.pane === item.kind
-    const shown = item.kind === "changes" ? { ...item, label: "Changes" } : item
-    return active ? { ...shown, active: true } : shown
+          ? (phone ? sheetId : menuId) === C_IDS.queue
+          : item.kind === "terminal" && !phone && ui.pane === "terminal"
+    return active ? { ...item, active: true } : item
   })
   const hasTasksPill = tray.some((item) => item.kind === "tasks")
   useEffect(() => {
@@ -1081,14 +968,14 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
   const poolWanted = isStatic || draft.includes("@")
   const sessionRoom = relay.rooms.find((r) => r.id === roomId)
   const sessionLazy = relay.lazySession?.id === roomId ? relay.lazySession : null
-  const sessionCwd = sessionRoom?.cwd ?? sessionLazy?.cwd ?? ""
+  const sessionCwd = sessionLazy?.cwd ?? sessionRoom?.cwd ?? ""
   const sessionPlatform = relay.devices.find((d) => d.id === (sessionRoom?.deviceId ?? sessionLazy?.deviceId))?.platform ?? null
   const mentionPool = useMemo(
     () =>
       poolWanted
-        ? mentionPathsIn(mergeMentionCandidates(collectTranscriptFiles(items), viewedMentionFiles(roomId)).map((f) => f.path), sessionCwd, sessionPlatform)
+        ? mentionPathsIn(mergeMentionCandidates(collectTranscriptFiles(items), viewedMentionFiles(draftKey)).map((f) => f.path), sessionCwd, sessionPlatform)
         : EMPTY_MENTION_POOL,
-    [poolWanted, items, roomId, sessionCwd, sessionPlatform],
+    [poolWanted, items, draftKey, sessionCwd, sessionPlatform],
   )
   const slashGroups: SlashGroup[] = useMemo(() => slashBrowseGroupsOf(BUILTIN_ROWS, resources, usageOrder), [resources, usageOrder])
 
@@ -1130,28 +1017,26 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
     }
   }
 
-  const settingsPrefs = usePiSettingsPrefs({
-    pollMs: isStatic ? 0 : 1000,
-    storage: isStatic ? null : undefined,
-  })
+  const settingsPrefs = usePiSettingsPrefs({ storage: isStatic ? null : undefined })
+  // Use the same recognition language for the native mic, keyboard
+  // shortcut and relay. Display language changes must not switch it.
+  const voiceLanguage = useMemo(() => resolveSpeechLocale(settingsPrefs.dictationLanguage), [settingsPrefs.dictationLanguage])
   const dictationAllowed = !isStatic && !!roomId && settingsPrefs.speechToText && ui.blockedBy !== "approval" && state !== "S7"
   const dictation = useVoiceDictation({
+    roomId,
+    sessionId: relay.settingsSession?.id,
     enabled: dictationAllowed,
     draft,
     onDraftChange: relay.setDraft,
     shortcut: settingsPrefs.dictationShortcut,
-    language: settingsPrefs.language,
+    language: voiceLanguage,
     disabled: !roomId || ui.blockedBy === "approval" || state === "S7",
     overlayBlocked: !!ui.menu || !!ui.sheet || !!ui.dialog || ui.paletteOpen || ui.search !== null,
-    relayUrl: relay.relayUrl,
+    relayUrl: relay.transportUrl ?? relay.relayUrl,
     relayToken: relay.token,
     relayAuthed: relay.authed,
     onNotify: notify,
   })
-  const abortDictation = dictation.abort
-  useEffect(() => {
-    abortDictation()
-  }, [roomId, abortDictation])
 
   const voiceHoldRef = useRef<{ active: boolean; stopOnUp: boolean; downAt: number; startY: number; slideCancel: boolean }>({
     active: false,
@@ -1162,6 +1047,15 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
   })
   const [voiceSlideCancel, setVoiceSlideCancel] = useState(false)
   const [voiceHolding, setVoiceHolding] = useState(false)
+
+  useLayoutEffect(() => {
+    if (!dictationAllowed) return
+    return () => {
+      voiceHoldRef.current.active = false
+      setVoiceHolding(false)
+      setVoiceSlideCancel(false)
+    }
+  }, [dictationAllowed, roomId, relay.settingsSession?.id, dictation.mode])
 
   const onMicPointerDown = (event: PointerEvent<HTMLButtonElement>) => {
     event.preventDefault()
@@ -1320,6 +1214,8 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
         state={state}
         onDragOver={onDockDragOver}
         onDrop={onDockDrop}
+        onFocusCapture={onDraftFocus}
+        onBlurCapture={onDraftFocus}
         approval={<ApprovalContainer {...p} />}
         blockedBy={ui.blockedBy}
         draft={draft}
@@ -1342,6 +1238,7 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
         status={status}
         statusTrailing={phone ? undefined : extras?.statusTrailing}
         voiceBanner={relayVoiceBanner}
+        voiceLanguage={voiceLanguage}
         voiceSlot={
           !dictationAllowed ? (
             false
@@ -1487,11 +1384,10 @@ export function ComposerSheets(p: PiContainerProps) {
   const attach = useAttach(p)
   const queue = useQueue(relay)
   useQueueEditRequest(sheetId === C_IDS.queue ? ui.sheet?.arg : undefined, queue, () => act.openSheet({ id: C_IDS.queue }))
-  const now = useNow(1000)
+  const now = useNow(sheetId === C_IDS.queue ? 1000 : 0)
   const isStatic = usePiStatic()
   const modelData = useModelData(relay, sheetId === C_IDS.model)
-  const armedScheduleCount = queue.schedules.filter((s) => s.state === "armed").length
-  const hasQueuePanelItems = queue.count > 0 || armedScheduleCount > 0 || Boolean(queue.editing)
+  const hasQueuePanelItems = queue.count > 0 || Boolean(queue.editing)
   useEffect(() => {
     if (hasQueuePanelItems || isStatic) return
     if (sheetId === C_IDS.queue) act.closeSheet()
@@ -1556,7 +1452,7 @@ export function ComposerSheets(p: PiContainerProps) {
     sheet = (
       <PiSheet
         title={t("Queue")}
-        subtitle={queueSummary(queue.count, queue.outbox?.items.filter(item => item.status === "failed").length ?? 0, armedScheduleCount) || undefined}
+        subtitle={queueSummary(queue.count, queue.review, queue.armed) || undefined}
         size="half"
         bodyClassName="px-4"
         onOpenChange={onOpenChange}

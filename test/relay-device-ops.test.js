@@ -98,11 +98,11 @@ async function attachWindow(relay, device, caps) {
   const w = client(relay.localPort);
   await w.opened;
   w.send({
-    type: "auth", role: "local", token: LOCAL_TOKEN, proto: 4, caps,
+    type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5, caps,
     client: { kind: "attach", version: "4.0.0", platform: device.platform || "macos" },
   });
   await w.type("auth_result");
-  w.send({ type: "device_register", device });
+  w.send({ type: "device_register", device: { sessionAccess: "all", ...device } });
   await w.wait((f) => f.type === "room_list", 3000, "room_list after device_register");
   return w;
 }
@@ -111,7 +111,7 @@ async function attachWindow(relay, device, caps) {
 async function extensionRoom(relay, roomId, deviceId) {
   const c = client(relay.localPort);
   await c.opened;
-  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 4, caps: ["err.v4"], client: { kind: "extension", version: "4.0.0", platform: "macos" } });
+  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5, caps: ["err.v5"], client: { kind: "extension", version: "4.0.0", platform: "macos" } });
   await c.type("auth_result");
   c.send({ type: "room_register", room: { id: roomId, label: roomId, cwd: "/tmp", epoch: 1, instance: "inst-" + roomId, deviceId } });
   await c.type("room_registered");
@@ -121,7 +121,7 @@ async function extensionRoom(relay, roomId, deviceId) {
 async function viewer(relay) {
   const v = client(relay.viewerPort);
   await v.opened;
-  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 4, caps: ["err.v4"] });
+  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 5, caps: ["err.v5"] });
   const auth = await v.type("auth_result");
   assert.equal(auth.ok, true);
   return { v, auth };
@@ -147,7 +147,7 @@ test("device.ops registration: whitelist membership, read-only split, timeout ti
   for (const command of MUTATING_OPS) {
     assert.equal(commandTimeoutMs(command, {}), 15000, command + " only waits for the acceptance reply: 15s");
   }
-  assert.ok(typeof PROTOCOL.caps["device.ops"] === "string" && PROTOCOL.caps["device.ops"], "cap registered in protocol/v4.json");
+  assert.ok(typeof PROTOCOL.caps["device.ops"] === "string" && PROTOCOL.caps["device.ops"], "cap registered in protocol/v5.json");
   assert.ok(RELAY_CAPS.includes("device.ops"), "relay advertises device.ops (its routing/whitelist/timeouts are implemented)");
 });
 
@@ -155,7 +155,7 @@ test("device.ops routing without an active session: the whole group reaches atta
   const relay = await boot();
   t.after(() => relay.close());
   const DEV = "dev-ops-nosession";
-  const win = await attachWindow(relay, deviceOf(DEV), ["err.v4", "device.ops"]);
+  const win = await attachWindow(relay, deviceOf(DEV), ["err.v5", "device.ops"]);
   t.after(() => win.close());
   const { v } = await viewer(relay);
   t.after(() => v.close());
@@ -218,7 +218,7 @@ test("device.ops routing with an active session: still attach, never the room", 
   const relay = await boot();
   t.after(() => relay.close());
   const DEV = "dev-ops-session";
-  const win = await attachWindow(relay, deviceOf(DEV), ["err.v4", "device.ops"]);
+  const win = await attachWindow(relay, deviceOf(DEV), ["err.v5", "device.ops"]);
   t.after(() => win.close());
   const ext = await extensionRoom(relay, "room-ops-session", DEV);
   t.after(() => ext.close());
@@ -251,12 +251,17 @@ test("admin-only commands: when requireAdminForCommands is enabled, viewer token
   const relay = await boot(tmpDir(), { requireAdminForCommands: true });
   t.after(() => relay.close());
   const DEV = "dev-admin-gate";
-  const win = await attachWindow(relay, deviceOf(DEV), ["err.v4"]);
+  const win = await attachWindow(relay, deviceOf(DEV), ["err.v5"]);
   t.after(() => win.close());
   const { v } = await viewer(relay);
   t.after(() => v.close());
 
-  for (const command of ["settings_set", "upsert_mcp_server", "toggle_mcp_server", "delete_mcp_server", "upsert_model_provider", "delete_provider_model", "set_prevent_sleep"]) {
+  for (const command of ["get_mcp_servers", "upsert_mcp_server", "toggle_mcp_server", "delete_mcp_server", "settings_set", "get_models_config", "get_provider_auth", "fetch_provider_models",
+    "upsert_model_provider", "delete_model_provider", "upsert_provider_model", "upsert_provider_models", "delete_provider_model"]) {
+    v.send({ type: "command", id: "old", deviceId: DEV, command, args: {}, adminToken: ADMIN_TOKEN });
+    assert.equal((await v.type("ack", frame => frame.id === "old")).code, "unknown_command", command);
+  }
+  for (const command of ["harness_restart", "restart_host", "update_pi", "update_components", "set_prevent_sleep"]) {
     v.send({ type: "command", id: "deny-" + command, deviceId: DEV, command, args: {} });
     const ack = await v.type("ack", (f) => f.id === "deny-" + command);
     assert.equal(ack.ok, false, command);
@@ -265,21 +270,21 @@ test("admin-only commands: when requireAdminForCommands is enabled, viewer token
   await new Promise((resolve) => setTimeout(resolve, 100));
   assert.equal(win.frames.some((f) => f.type === "command"), false, "rejected admin commands must not reach attach");
 
-  v.send({ type: "command", id: "allow-mcp", deviceId: DEV, command: "upsert_mcp_server", args: {}, adminToken: ADMIN_TOKEN });
-  await v.type("command_accepted", (f) => f.id === "allow-mcp");
-  const forwarded = await win.type("command", (f) => f.command === "upsert_mcp_server");
+  v.send({ type: "command", id: "allow-power", deviceId: DEV, command: "set_prevent_sleep", args: { enabled: true }, adminToken: ADMIN_TOKEN });
+  await v.type("command_accepted", (f) => f.id === "allow-power");
+  const forwarded = await win.type("command", (f) => f.command === "set_prevent_sleep");
   assert.equal("adminToken" in forwarded, false, "adminToken is not forwarded to the host");
   win.send({ type: "command_result", id: forwarded.id, ok: true, data: { ok: true } });
-  const ok = await v.type("ack", (f) => f.id === "allow-mcp");
+  const ok = await v.type("ack", (f) => f.id === "allow-power");
   assert.equal(ok.ok, true);
 });
 
 test("device.ops cap passthrough: roster features carry the cap only when attach declares it", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
-  const withOps = await attachWindow(relay, deviceOf("dev-with-ops"), ["err.v4", "device.ops", "fs.browse"]);
+  const withOps = await attachWindow(relay, deviceOf("dev-with-ops"), ["err.v5", "device.ops", "fs.browse"]);
   t.after(() => withOps.close());
-  const withoutOps = await attachWindow(relay, deviceOf("dev-without-ops"), ["err.v4", "fs.browse"]);
+  const withoutOps = await attachWindow(relay, deviceOf("dev-without-ops"), ["err.v5", "fs.browse"]);
   t.after(() => withoutOps.close());
 
   const { auth } = await viewer(relay);

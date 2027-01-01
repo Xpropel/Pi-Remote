@@ -174,13 +174,14 @@ describe("P4 lane b source contracts", () => {
     assert.match(src, /export interface PiLightboxProps extends PiOverlayControl/)
   })
 
-  test("PiTranscript: interactive mode uses use-stick-to-bottom (instant when reduced motion), no nested phone scroll container", () => {
+  test("PiTranscript has one observer for content and viewport changes, with no nested phone scroller", () => {
     const hook = code(read("ui/src/pi/hooks/usePiStickToBottom.ts"))
-    assert.match(hook, /from "use-stick-to-bottom"/)
+    assert.equal((hook.match(/new ResizeObserver\(/g) ?? []).length, 1)
+    assert.match(hook, /\.observe\(content\)/)
     assert.match(hook, /usePiMotion\(\)/)
-    assert.match(hook, /resize: instant \? "instant" : undefined/)
+    assert.match(hook, /scrollBehavior === "auto"/)
     const src = code(read("ui/src/components/pi/conversation/PiTranscript.tsx"))
-    assert.match(src, /usePiStickToBottom\(\)/)
+    assert.match(src, /usePiStickToBottom\(follow\)/)
     assert.match(src, /usePiStatic\(props\.static\)/)
     assert.match(src, /closest<HTMLElement>\(phone \? "\[data-pi-scroller\]" : "\[data-cw-scroller\]"\)/)
     assert.match(src, /const PHONE_ROOT = "flow-root px-4 pt-1 pb-3"/)
@@ -212,7 +213,10 @@ describe("P4 lane b source contracts", () => {
     assert.match(read("ui/src/relay/transcript.ts"), /export const TRANSCRIPT_MAX_ITEMS = 10_000\b/)
     assert.match(read("ui/src/pi/dev/screens/_stress/stressData.ts"), /export const STRESS_ITEMS = 10_000\b/)
     for (const id of ["long-transcript", "code-langs", "approval-countdown"]) {
-      const src = read(`ui/src/pi/dev/screens/_stress/${id}.tsx`)
+      const src = read("ui/src/pi/dev/screens/_stress/_catalog.ts")
+      const component = read(`ui/src/pi/dev/screens/_stress/${id}.tsx`)
+      assert.match(component, /export default function Screen\(/)
+      assert.doesNotMatch(component, /export const piScreen/)
       assert.match(src, new RegExp(`id: "${id}",\\s*area: "b"`), id)
     }
   })

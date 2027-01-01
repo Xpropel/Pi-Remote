@@ -1,6 +1,6 @@
 import test, { describe } from "node:test"
 import assert from "node:assert/strict"
-import fs from "node:fs"
+import { calls, memberName, moduleSurface, nodes, sourceFile, ts } from "./helpers/ts-source.mjs"
 import { webcrypto } from "node:crypto"
 
 import { DEFERRED_EVENT_CAP } from "../ui/src/relay/relayTypes.ts"
@@ -8,14 +8,12 @@ import { decryptCtText, sealCtText, UNDECRYPTABLE_LABEL, UNDECRYPTABLE_TEXT } fr
 import {
   acceptPendingFiles,
   acceptPendingImages,
-  applySessionRenameToList,
   buildListedSession,
   capGrowingSet,
   clearConnectivity,
   clearNoticeCode,
   cwdLabel,
   filterSessionsMapByDeleted,
-  forkedSessionRow,
   hasNoticeCode,
   headerLine,
   isRecord,
@@ -25,7 +23,6 @@ import {
   resolveLazySessionWithCache,
   resultText,
   roomGroups,
-  sessionFileRow,
   upsertSortedSessionRow,
 } from "../ui/src/relay/relayHelpers.ts"
 import {
@@ -43,9 +40,7 @@ import {
   parseContentKeyGrantMsg,
   parseContentKeyRequestMsg,
   parseKeyMismatchFps,
-  parsePairCreateReply,
   parseRemovedTurnKeys,
-  parseRenameFileReply,
   parseSwitchCommandReply,
   patchRoomOffline,
   patchRoomWaiting,
@@ -68,7 +63,6 @@ import {
 } from "../ui/src/relay/shellTouchKeys.ts"
 
 const subtle = webcrypto.subtle
-const read = (p) => fs.readFileSync(new URL(`../${p}`, import.meta.url), "utf8")
 
 async function makeAesKey() {
   return subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"])
@@ -108,16 +102,6 @@ describe("relayHelpers pure utilities", () => {
     assert.match(lostMessageFor("navigate_tree"), /current branch/)
     assert.match(lostMessageFor("prompt"), /message may have been delivered/)
 
-    const row = sessionFileRow({ id: "s1", path: "/p/s1.jsonl", name: "alpha", cwd: "/p", updatedAt: 100 })
-    assert.equal(row?.id, "s1")
-    assert.equal(row?.name, "alpha")
-    assert.equal(sessionFileRow({ id: "", path: "/p" }), null)
-
-    const forked = forkedSessionRow({ deviceId: "d1", session: { id: "s2", path: "/p/s2.jsonl", cwd: "/p", name: "branch" } })
-    assert.equal(forked?.id, "s2")
-    assert.equal(forked?.deviceId, "d1")
-    assert.equal(forked?.title, "branch")
-
     assert.equal(isRecord({ a: 1 }), true)
     assert.equal(isRecord([]), false)
     assert.equal(isRecord(null), false)
@@ -138,10 +122,6 @@ describe("relayHelpers pure utilities", () => {
 
     const filtered = filterSessionsMapByDeleted({ d1: sorted }, new Map([["b", Date.now() + 60_000]]), "d1")
     assert.deepEqual(filtered.d1.map((x) => x.id), ["a"])
-
-    const renamed = applySessionRenameToList(sorted, "a", "/a", "renamed", "darwin", 999)
-    assert.equal(renamed.find((x) => x.id === "a")?.name, "renamed")
-    assert.equal(renamed.find((x) => x.id === "a")?.updatedAt, 999)
 
     const built = buildListedSession({ id: "a" }, sorted[1])
     assert.equal(built.path, "/a")
@@ -253,13 +233,15 @@ describe("relayFrameParsers pure frame normalizers", () => {
   })
 
   test("frame patchers, deferred queue capping, and reply parsers", () => {
-    const grant = parseContentKeyGrantMsg({ to: "t1", from: "fp1", boxPub: "bp1", accountId: "acc", nonce: "n1", ct: "c1" })
-    assert.deepEqual(grant, { to: "t1", from: "fp1", fromBoxPub: "bp1", accountId: "acc", blob: { nonce: "n1", ct: "c1" } })
-    assert.deepEqual(parseContentKeyRequestMsg({ from: "fp2", fromBoxPub: "pub", accountId: "" }, "default"), {
-      fromFp: "fp2",
-      fromBoxPub: "pub",
-      account: "default",
-    })
+    const sender = { from: "b".repeat(16), fromBoxPub: "bp1", accountId: "acc" }
+    const blob = { nonce: "n".repeat(16), ct: "c".repeat(64) }
+    const target = { to: "a".repeat(16), ...sender }
+    assert.deepEqual(parseContentKeyGrantMsg({ ...target, ...blob }), { ...target, blob })
+    assert.equal(parseContentKeyGrantMsg({ ...target, blob }), null)
+    assert.equal(parseContentKeyGrantMsg({ ...target, ...blob, purpose: "rotation" }), null)
+    assert.deepEqual(parseContentKeyRequestMsg(sender), { fromFp: sender.from, fromBoxPub: "bp1", account: "acc" })
+    assert.equal(parseContentKeyRequestMsg({ ...sender, accountId: "" }), null)
+    assert.equal(parseContentKeyRequestMsg({ ...sender, fromBoxPub: undefined, boxPub: "bp1" }), null)
     assert.deepEqual(parseKeyMismatchFps(["a", "b", 123]), ["a", "b"])
     assert.equal(parseKeyMismatchFps(["only-one"]), null)
 
@@ -280,7 +262,7 @@ describe("relayFrameParsers pure frame normalizers", () => {
       { roomId: "r2", at: 2000 },
     ])
 
-    const entry = { enc: true, keyInfo: null, status: null, keyWaiters: [], ackRequested: false, deferred: null, drainingDeferred: false }
+    const entry = { enc: true, keyInfo: null, status: null, keyWaiters: [], deferred: null, drainingDeferred: false }
     deferSnapshotInEntry(entry, { type: "snapshot", seq: 1 })
     const overflow = 25
     for (let i = 0; i < DEFERRED_EVENT_CAP + overflow; i++) deferEventInEntry(entry, { type: "room_event", seq: i })
@@ -298,8 +280,7 @@ describe("relayFrameParsers pure frame normalizers", () => {
       cwd: "/p",
       pendingSwitch: false,
       expectedRoomId: "r2",
-      expectedSessionFile: null,
-      knownRoomIds: new Set(["r1"]),
+      previous: [],
     })
     assert.equal(picked?.room.id, "r2")
 
@@ -309,8 +290,6 @@ describe("relayFrameParsers pure frame normalizers", () => {
       nextRoomId: "r2",
     })
     assert.equal(parseSwitchCommandReply({ cancelled: true })?.cancelled, true)
-    assert.equal(parseRenameFileReply({ name: "new-name", id: "s1" }, "fallback").actual, "new-name")
-    assert.equal(parsePairCreateReply({ code: "123456", expiresAt: 5000 })?.code, "123456")
     assert.equal(extractStreamErrorDetail({ errorMessage: "rate limited" }), "rate limited")
     assert.equal(normalizeExtNotifyLevel("error"), "error")
     assert.equal(normalizeExtNotifyLevel("unknown"), "info")
@@ -321,70 +300,65 @@ describe("relayFrameParsers pure frame normalizers", () => {
 })
 
 describe("E2EE PTY shell crypto roundtrip & strict chunk ordering", () => {
-  test("sealShellInputArgs seals control bytes, ANSI escapes, and UTF-8 with no plaintext data", async () => {
+  const room = "project-room"
+  const keys = { shellId: "sh_0123456789ab", inputId: "b".repeat(32) }
+  const part = { ...keys, seq: 42 }
+  function output(key, data, seq = part.seq) {
+    return sealCtText(key, JSON.stringify({ type: "shell.output", room, shellId: part.shellId, seq, data }), subtle)
+  }
+
+  test("shell inputs bind control bytes, ANSI escapes, and UTF-8 to their ordered destination", async () => {
     const rck = await makeAesKey()
-    const samples = ["ls -la\r", "\x03", "\x1b[A", "echo \u4f60\u597d \u{1F680}\n"]
-    for (const sample of samples) {
-      const args = await sealShellInputArgs(rck, "sh-1", sample, subtle)
+    for (const data of ["ls -la\r", "\x03", "\x1b[A", "echo 你好 🚀\n"]) {
+      const args = await sealShellInputArgs(rck, room, part, data, subtle)
       assert.ok(args)
-      assert.equal(args.shellId, "sh-1")
-      assert.equal(args.enc, 1)
-      assert.equal("data" in args, false, "must never include plaintext data field")
-      const opened = await decryptCtText(rck, args.ct, subtle)
-      assert.equal(opened, sample)
+      assert.deepEqual(args, { ...part, enc: 1, ct: args.ct })
+      assert.deepEqual(JSON.parse(await decryptCtText(rck, args.ct, subtle)), { type: "shell.input", room, ...part, data })
     }
-    // Fail-closed when key or shellId is missing
-    assert.equal(await sealShellInputArgs(null, "sh-1", "secret", subtle), null)
-    assert.equal(await sealShellInputArgs(rck, "", "secret", subtle), null)
+    assert.equal(await sealShellInputArgs(null, room, part, "secret", subtle), null)
+    for (const extra of [{ shellId: "" }, { inputId: "" }, { seq: -1 }]) {
+      assert.equal(await sealShellInputArgs(rck, room, { ...part, ...extra }, "secret", subtle), null)
+    }
   })
 
-  test("decryptShellOpenBuffer decrypts bufferEnc, allows empty encrypted buffer, and fails closed on bad key/ct", async () => {
+  test("the initial shell buffer binds the stream, including an empty terminal", async () => {
     const rck = await makeAesKey()
     const wrongRck = await makeAesKey()
-    const scrollback = "$ uname -a\r\nDarwin arm64\r\n"
-    const bufferEnc = await sealCtText(rck, scrollback, subtle)
-
-    const ok = await decryptShellOpenBuffer(rck, { enc: 1, bufferEnc }, subtle)
-    assert.deepEqual(ok, { ok: true, text: scrollback })
-
-    const emptyEnc = await decryptShellOpenBuffer(rck, { enc: 1, bufferEnc: "" }, subtle)
-    assert.deepEqual(emptyEnc, { ok: true, text: "" })
-
-    const noKey = await decryptShellOpenBuffer(null, { enc: 1, bufferEnc }, subtle)
-    assert.equal(noKey.ok, false)
-
-    const badKey = await decryptShellOpenBuffer(wrongRck, { enc: 1, bufferEnc }, subtle)
-    assert.equal(badKey.ok, false)
-
-    const plain = await decryptShellOpenBuffer(null, { buffer: "plain scrollback" }, subtle)
-    assert.deepEqual(plain, { ok: true, text: "plain scrollback" })
+    for (const data of ["", "$ uname -a\r\nDarwin arm64\r\n"]) {
+      const bufferEnc = await sealCtText(rck, JSON.stringify({ type: "shell.buffer", room, ...part, data }), subtle)
+      const res = { ...part, enc: 1, buffer: "", bufferEnc }
+      assert.deepEqual(await decryptShellOpenBuffer(rck, room, res, subtle), { ok: true, text: data })
+      for (const change of [{ inputId: "c".repeat(32) }, { buffer: "leak" }, { bufferEnc: "" }, { seq: 5 }]) {
+        assert.equal((await decryptShellOpenBuffer(rck, room, { ...res, ...change }, subtle)).ok, false)
+      }
+      assert.equal((await decryptShellOpenBuffer(rck, "other", res, subtle)).ok, false)
+      assert.equal((await decryptShellOpenBuffer(null, room, res, subtle)).ok, false)
+      assert.equal((await decryptShellOpenBuffer(wrongRck, room, res, subtle)).ok, false)
+    }
+    assert.deepEqual(await decryptShellOpenBuffer(null, room, { ...part, buffer: "plain" }, subtle), { ok: true, text: "plain" })
   })
 
-  test("decryptShellOutputEvent decrypts encrypted output, preserves seq, and drops corrupt frames", async () => {
+  test("encrypted output rejects a wrong room, input envelope, mixed text or changed sequence", async () => {
     const rck = await makeAesKey()
     const wrongRck = await makeAesKey()
-    const ct = await sealCtText(rck, "\x1b[32mPASS\x1b[0m\r\n", subtle)
-    const raw = { type: "shell_output", shellId: "sh-1", enc: 1, ct, seq: 42 }
-
+    const data = "\x1b[32mPASS\x1b[0m\r\n"
+    const raw = { type: "shell_output", shellId: part.shellId, enc: 1, ct: await output(rck, data), seq: part.seq }
+    const opened = await decryptShellOutputEvent(rck, room, raw, subtle)
     assert.equal(isEncryptedShellOutputEvent(raw), true)
-    const opened = await decryptShellOutputEvent(rck, raw, subtle)
     assert.equal(opened.drop, false)
     assert.equal(opened.failures, 0)
-    assert.equal(opened.event.data, "\x1b[32mPASS\x1b[0m\r\n")
-    assert.equal(opened.event.seq, 42)
-    assert.equal("ct" in opened.event, false)
-    assert.equal("enc" in opened.event, false)
-
-    const corrupt = await decryptShellOutputEvent(wrongRck, raw, subtle)
-    assert.equal(corrupt.drop, true)
-    assert.equal(corrupt.failures, 1)
-
-    const missingKey = await decryptShellOutputEvent(null, raw, subtle)
-    assert.equal(missingKey.drop, true)
-    assert.equal(missingKey.failures, 1)
-
+    assert.deepEqual(opened.event, { type: raw.type, shellId: part.shellId, data, seq: part.seq })
+    const input = await sealShellInputArgs(rck, room, part, data, subtle)
+    for (const [key, name, frame] of [
+      [wrongRck, room, raw], [null, room, raw], [rck, "other", raw],
+      [rck, room, { ...raw, data }], [rck, room, { ...raw, ct: input.ct }], [rck, room, { ...raw, seq: 77 }],
+    ]) {
+      const res = await decryptShellOutputEvent(key, name, frame, subtle)
+      assert.equal(res.drop, true)
+      assert.equal(res.failures, 1)
+    }
     const plain = { type: "shell_output", shellId: "sh-1", data: "hello", seq: 7 }
-    const pass = await decryptShellOutputEvent(rck, plain, subtle)
+    const pass = await decryptShellOutputEvent(null, room, plain, subtle)
     assert.equal(pass.event, plain)
     assert.equal(pass.drop, false)
   })
@@ -401,7 +375,7 @@ describe("E2EE PTY shell crypto roundtrip & strict chunk ordering", () => {
     const sealed = await Promise.all(
       chunks.map(async (c) => ({
         ...c,
-        raw: { type: "shell_output", shellId: "sh-1", enc: 1, ct: await sealCtText(rck, c.text, subtle), seq: c.seq },
+        raw: { type: "shell_output", shellId: part.shellId, enc: 1, ct: await output(rck, c.text, c.seq), seq: c.seq },
       })),
     )
 
@@ -409,7 +383,7 @@ describe("E2EE PTY shell crypto roundtrip & strict chunk ordering", () => {
     const tasks = sealed.map((item) =>
       chain.enqueue("room-a", async () => {
         await new Promise((r) => setTimeout(r, item.delayMs))
-        const res = await decryptShellOutputEvent(rck, item.raw, subtle)
+        const res = await decryptShellOutputEvent(rck, room, item.raw, subtle)
         if (!res.drop) delivered.push({ seq: res.event.seq, data: res.event.data })
       }),
     )
@@ -474,11 +448,9 @@ describe("Mobile PTY touch accessory bar key sequences & sticky Ctrl", () => {
 })
 
 describe("Modularization, export parity, E2EE shell wiring, and Vite 8 polish", () => {
-  test("useRelay.ts is modularized (>1,500 lines cut) and re-exports every previous public symbol", () => {
-    const src = read("ui/src/relay/useRelay.ts")
-    const lineCount = src.split("\n").length
-    assert.ok(lineCount < 5100, `expected useRelay.ts < 5100 lines (down from 6535), got ${lineCount}`)
-
+  test("useRelay delegates to focused modules and preserves its type and value exports", () => {
+    const relay = sourceFile("ui/src/relay/useRelay.ts")
+    const { imports, exports } = moduleSurface(relay)
     for (const mod of [
       "./relayTypes",
       "./relayHelpers",
@@ -486,7 +458,9 @@ describe("Modularization, export parity, E2EE shell wiring, and Vite 8 polish", 
       "./relaySocketHelpers",
       "./useRelayCrypto",
       "./useRelayShellCrypto",
-      "./useRelayUsage",
+      "./data/queryClient.ts",
+      "./data/sessionLibrary.ts",
+      "./relayActions.ts",
       "./useRelayTranscriptBatch",
       "./useRelaySwitchSync",
       "./useRelayDialogsAndSchedules",
@@ -497,7 +471,7 @@ describe("Modularization, export parity, E2EE shell wiring, and Vite 8 polish", 
       "./useRelayOutbox",
       "./useRelayRemoteQueue",
     ]) {
-      assert.ok(src.includes(`from "${mod}"`), `useRelay.ts should import ${mod}`)
+      assert.ok(imports.has(mod), `useRelay must depend on ${mod}`)
     }
 
     for (const sym of [
@@ -512,9 +486,10 @@ describe("Modularization, export parity, E2EE shell wiring, and Vite 8 polish", 
       "TurnEnd",
       "ShellStreamEvent",
       "Relay",
+    ]) assert.equal(exports.get(sym), "type", sym)
+    for (const sym of [
       "composerGate",
       "cwdLabel",
-      "forkedSessionRow",
       "headerLine",
       "roomGroups",
       "rosterActive",
@@ -523,48 +498,75 @@ describe("Modularization, export parity, E2EE shell wiring, and Vite 8 polish", 
       "lastAssistantMessageFailed",
       "lastAssistantMessageStopped",
       "useRelay",
-    ]) {
-      assert.match(src, new RegExp(`export\\b[^\\n]*\\b${sym}\\b`), `useRelay.ts must still export ${sym}`)
-    }
-    assert.match(src, /decryptShellOutputEvent\(key, rawEvent\)/)
-    assert.match(src, /encryptShellInput/)
-    assert.match(src, /decryptShellText/)
+    ]) assert.equal(exports.get(sym), "value", sym)
+    assert.ok(calls(relay, "decryptShellOutputEvent").some(call =>
+      call.arguments.map(memberName).join(",") === "key,roomId,rawEvent"))
+    const fields = nodes(relay, ts.isShorthandPropertyAssignment).map(field => field.name.text)
+    for (const field of ["encryptShellInput", "decryptShellText"]) assert.ok(fields.includes(field), field)
   })
+
+  function jsxValue(file, name, expected) {
+    const found = nodes(file, ts.isJsxAttribute).some(attribute => {
+      if (attribute.name.text !== name || !attribute.initializer) return false
+      if (ts.isStringLiteral(attribute.initializer)) return attribute.initializer.text === expected
+      return ts.isJsxExpression(attribute.initializer) && memberName(attribute.initializer.expression) === expected
+    })
+    assert.ok(found, `Expected ${name} to use ${expected}`)
+  }
 
   test("PiShellPane and PaneContainer wire E2EE shell, mobile touch bar, and i18n t() calls", () => {
-    const pane = read("ui/src/components/pi/conversation/PiShellPane.tsx")
-    assert.match(pane, /data-cw-id="pi-shell-touch-bar"/)
-    assert.match(pane, /data-cw-id="pi-shell-key-ctrl"/)
-    assert.match(pane, /data-cw-id="pi-shell-key-paste"/)
-    assert.match(pane, /aria-pressed=\{ctrlArmed\}/)
-    assert.match(pane, /onPointerDown=\{preventBlur\}/)
-    assert.match(pane, /e\.preventDefault\(\)/)
-    assert.match(pane, /roomEncrypted \? \{ enc: 1 \} : \{\}/)
-    assert.match(pane, /res\.bufferEnc/)
-    assert.match(pane, /runCommand\("shell_input", \{ shellId: sid, enc: 1, ct \}\)/)
-    assert.match(pane, /navigator\.clipboard\?\.readText/)
-    assert.match(pane, /paste/i)
-    // User-facing strings are wrapped in t() under English-first i18n
+    const pane = sourceFile("ui/src/components/pi/conversation/PiShellPane.tsx")
+    for (const id of ["pi-shell-touch-bar", "pi-shell-key-ctrl", "pi-shell-key-paste"]) jsxValue(pane, "data-cw-id", id)
+    jsxValue(pane, "aria-pressed", "ctrlArmed")
+    jsxValue(pane, "onPointerDown", "preventBlur")
+    const prevent = nodes(pane, ts.isVariableDeclaration).find(decl => memberName(decl.name) === "preventBlur")
+    assert.ok(prevent && calls(prevent, "e.preventDefault").length)
+
+    const commands = calls(pane, "runCommand")
+    const open = commands.find(call => call.arguments[0]?.text === "shell_open")
+    assert.ok(open && nodes(open, ts.isConditionalExpression).some(node =>
+      memberName(node.condition) === "roomEncrypted" && ts.isObjectLiteralExpression(node.whenFalse) &&
+      !node.whenFalse.properties.length && ts.isObjectLiteralExpression(node.whenTrue) &&
+      node.whenTrue.properties.some(field => field.name?.text === "enc" && field.initializer?.text === "1")))
+    assert.ok(calls(pane, "decryptor").some(call => ts.isAwaitExpression(call.parent) &&
+      call.arguments.map(memberName).join(",") === "roomId,res"))
+    assert.ok(nodes(pane, ts.isNewExpression).some(node => memberName(node.expression) === "ShellInputQueue"))
+    assert.ok(commands.some(call => call.arguments[0]?.text === "shell_input" &&
+      memberName(call.arguments[1]) === "args" && memberName(call.arguments[2]) === "roomId"))
+    assert.ok(nodes(pane, ts.isPropertyAccessExpression).some(prop =>
+      prop.questionDotToken && memberName(prop) === "navigator.clipboard.readText"))
+    assert.ok(nodes(pane, ts.isCallExpression).some(call => call.expression.name?.text === "paste"))
+    const translated = new Set(calls(pane, "t").map(call => call.arguments[0]?.text))
     for (const label of ["Session not loaded", "Device offline", "Starting shell…", "Send Ctrl+C", "Clear terminal", "Restart shell"]) {
-      assert.equal(pane.includes(`t("${label}")`), true, `UI string should be wrapped in t(): ${label}`)
+      assert.ok(translated.has(label), `UI string should be wrapped in t(): ${label}`)
     }
 
-    const container = read("ui/src/pi/containers/PaneContainer.tsx")
-    assert.match(container, /roomEncrypted=\{roomEncrypted\}/)
-    assert.match(container, /encryptShellInput=\{relay\.encryptShellInput\}/)
-    assert.match(container, /decryptShellText=\{relay\.decryptShellText\}/)
-    assert.match(container, /!roomEncrypted \|\| relay\.roomCryptoStatus === "ready"/)
+    const container = sourceFile("ui/src/pi/containers/PaneContainer.tsx")
+    jsxValue(container, "roomEncrypted", "roomEncrypted")
+    jsxValue(container, "encryptShellInput", "relay.encryptShellInput")
+    jsxValue(container, "decryptShellText", "relay.decryptShellText")
+    assert.ok(calls(container, "shellAccessOf").some(call => {
+      const binding = call.parent.name
+      if (!binding || !ts.isObjectBindingPattern(binding)) return false
+      const names = new Map(binding.elements.map(field => [field.propertyName?.text, field.name.text]))
+      return names.get("available") === "showShell" && names.get("encrypted") === "roomEncrypted"
+    }))
+    const phone = sourceFile("ui/src/pi/containers/PhoneApp.tsx")
+    assert.ok(calls(phone, "shellAccessOf").some(call => memberName(call.arguments[0]) === "relay" &&
+      call.parent.name?.text === "available" && call.parent.parent.name?.text === "showShell"))
   })
 
-  test("Vite 8 config uses import.meta.dirname and codeSplitting, and usePiShortcuts removes ineffective dynamic import", () => {
-    const viteCfg = read("ui/vite.config.ts")
-    assert.match(viteCfg, /import\.meta\.dirname/)
-    assert.equal(viteCfg.includes("__dirname"), false)
-    assert.match(viteCfg, /codeSplitting:\s*\{\s*groups:\s*VENDOR_GROUPS\s*\}/)
-    assert.equal(viteCfg.includes("advancedChunks"), false)
-
-    const shortcuts = read("ui/src/pi/hooks/usePiShortcuts.ts")
-    assert.equal(shortcuts.includes("import(\"@/pi/containers/NewSessionContainer\")"), false)
+  test("Vite uses import.meta.dirname and vendor groups without loading the session container on shortcut use", () => {
+    const config = sourceFile("ui/vite.config.ts")
+    assert.ok(nodes(config, ts.isPropertyAccessExpression).some(prop => memberName(prop) === "import.meta.dirname"))
+    const identifiers = new Set(nodes(config, ts.isIdentifier).map(identifier => identifier.text))
+    assert.ok(!identifiers.has("__dirname") && !identifiers.has("advancedChunks"))
+    assert.ok(nodes(config, ts.isPropertyAssignment).some(prop =>
+      prop.name.text === "codeSplitting" && ts.isObjectLiteralExpression(prop.initializer) &&
+      prop.initializer.properties.some(field => field.name?.text === "groups" && memberName(field.initializer) === "VENDOR_GROUPS")))
+    const shortcuts = sourceFile("ui/src/pi/hooks/usePiShortcuts.ts")
+    const dynamic = nodes(shortcuts, ts.isCallExpression).filter(call => call.expression.kind === ts.SyntaxKind.ImportKeyword)
+    assert.ok(!dynamic.some(call => call.arguments[0]?.text === "@/pi/containers/NewSessionContainer"))
   })
 })
 
@@ -572,9 +574,43 @@ test("automatic session replacements must come from the original device even whe
   const input = {
     list: [{id:"other",cwd:"/work",deviceId:"other",online:true}],
     deviceId:"original",devices:[],currentRoomId:"old",cwd:"/work",
-    pendingSwitch:false,expectedRoomId:null,expectedSessionFile:null,knownRoomIds:new Set(["old"]),
+    pendingSwitch:false,expectedRoomId:null,previous:[],
   }
   assert.deepEqual(pickAutoSwitchRoom(input),{kind:"none"})
   const next={id:"new",cwd:"/work",deviceId:"original",online:true}
   assert.deepEqual(pickAutoSwitchRoom({...input,list:[...input.list,next]}),{kind:"switch",room:next})
+})
+
+test("automatic session replacement needs one newly live peer or the precise command result", () => {
+  const host = { cwd: "/work", deviceId: "computer", online: true }
+  const next = { ...host, id: "next" }
+  const second = { ...host, id: "second" }
+  const base = { currentRoomId: "active", cwd: "/work", deviceId: "computer", devices: [],
+    list: [next], pendingSwitch: false, expectedRoomId: null, previous: [] }
+  for (const list of [[next, second], [second, next]]) {
+    assert.deepEqual(pickAutoSwitchRoom({ ...base, list }), { kind: "ambiguous" })
+    assert.deepEqual(pickAutoSwitchRoom({ ...base, list, pendingSwitch: true }), { kind: "wait-offline" })
+    assert.deepEqual(pickAutoSwitchRoom({ ...base, list, pendingSwitch: true, expectedRoomId: "next" }), { kind: "switch", room: next })
+  }
+  assert.deepEqual(pickAutoSwitchRoom({ ...base, previous: [next] }), { kind: "existing" })
+  assert.deepEqual(pickAutoSwitchRoom({ ...base, previous: [{ ...next, online: false }] }), { kind: "switch", room: next })
+  assert.deepEqual(pickAutoSwitchRoom({ ...base, pendingSwitch: true }), { kind: "wait-offline" })
+  assert.deepEqual(pickAutoSwitchRoom({ ...base, expectedRoomId: "other" }), { kind: "wait-offline" })
+})
+
+test("interactive shell visibility follows one unambiguous live copy and its protection status", async () => {
+  const { shellAccessOf } = await import("../ui/src/pi/model/shellAccess.ts")
+  const sealed = { id: "chat", deviceId: "laptop", enc: true }
+  const plain = { id: "chat", deviceId: "desktop", enc: false }
+  const session = { rooms: [plain, sealed], roomId: "chat", selectedDeviceId: "laptop" }
+  assert.deepEqual(shellAccessOf(session), { available: false, encrypted: true })
+  assert.deepEqual(shellAccessOf({ ...session, roomCryptoStatus: "ready" }), { available: true, encrypted: true })
+  assert.equal(shellAccessOf({ ...session, roomCryptoStatus: "waiting" }).available, false)
+  assert.deepEqual(shellAccessOf({ ...session, selectedDeviceId: "desktop" }), { available: true, encrypted: false })
+  for (const selectedDeviceId of ["missing", null]) {
+    assert.equal(shellAccessOf({ ...session, selectedDeviceId }).available, false)
+  }
+  assert.equal(shellAccessOf({ ...session, rooms: [{ ...sealed, enc: undefined }] }).available, false)
+  assert.equal(shellAccessOf({ ...session, rooms: [{ ...sealed, previewOnly: true }], roomCryptoStatus: "ready" }).available, false)
+  assert.equal(shellAccessOf({ ...session, lazySession: plain }).available, false)
 })

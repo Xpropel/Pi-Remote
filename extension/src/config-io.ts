@@ -10,12 +10,12 @@ import * as crypto from "node:crypto";
 
 const PROFILE_FILE_LIMIT = 1024 * 1024;
 
-function profileIoError(ErrorType, message, error = null) {
+function profileIoError(ErrorType, message, error = { code: "" }) {
   const code = error && typeof error.code === "string" && /^[A-Z0-9_]+$/.test(error.code) ? error.code : "";
   return new ErrorType("internal", message + (code ? " (" + code + ")" : ""));
 }
 
-function profileBytes(file, label, io, ErrorType) {
+function profileBytes(file, label, io, ErrorType, limit) {
   let st;
   try {
     st = io.lstatSync(file);
@@ -24,16 +24,33 @@ function profileBytes(file, label, io, ErrorType) {
     throw profileIoError(ErrorType, "Failed to read " + label, e);
   }
   if (st.isSymbolicLink()) throw profileIoError(ErrorType, label + " is a symlink; write bridge skipped writing to avoid replacing the link (convert to a regular file or edit manually)");
-  if (!st.isFile()) throw profileIoError(ErrorType, label + " is not a regular file; write bridge skipped writing");
-  if (st.size > PROFILE_FILE_LIMIT) throw profileIoError(ErrorType, label + " is too large (" + st.size + " bytes); write bridge skipped writing");
-  let bytes;
+  if (!st.isFile() || st.nlink !== 1) throw profileIoError(ErrorType, label + " is not a regular file; write bridge skipped writing");
+  if (st.size > limit) throw profileIoError(ErrorType, label + " is too large (" + st.size + " bytes); write bridge skipped writing");
+  // Read the file we inspected, with a fixed memory bound even if Pi
+  // replaces or extends it between the initial lstat and the last byte.
+  const changed = () => new ErrorType("revision_conflict", "Configuration changed. Read it again before editing.");
+  const match = current => current.isFile() && current.nlink === 1 && current.dev === st.dev && current.ino === st.ino &&
+    current.size === st.size && current.ctimeMs === st.ctimeMs && current.mtimeMs === st.mtimeMs;
+  let fd;
   try {
-    bytes = io.readFileSync(file);
+    const flags = io.constants.O_RDONLY | (io.constants.O_NOFOLLOW || 0) | (io.constants.O_NONBLOCK || 0);
+    fd = io.openSync(file, flags);
+    if (!match(io.fstatSync(fd))) throw changed();
+    const bytes = Buffer.allocUnsafe(st.size);
+    for (let offset = 0; offset < bytes.length;) {
+      const read = io.readSync(fd, bytes, offset, bytes.length - offset, offset);
+      if (!read) throw changed();
+      offset += read;
+    }
+    if (!match(io.fstatSync(fd)) || !match(io.lstatSync(file))) throw changed();
+    return bytes;
   } catch (e) {
+    if (e instanceof ErrorType) throw e;
+    if (e?.code === "ENOENT" || e?.code === "ELOOP") throw changed();
     throw profileIoError(ErrorType, "Failed to read " + label, e);
+  } finally {
+    if (fd !== undefined) { try { io.closeSync(fd); } catch {} }
   }
-  if (bytes.length > PROFILE_FILE_LIMIT) throw profileIoError(ErrorType, label + " is too large (" + bytes.length + " bytes); write bridge skipped writing");
-  return bytes;
 }
 
 function profileDocument(bytes, label, ErrorType) {
@@ -51,8 +68,8 @@ function profileDocument(bytes, label, ErrorType) {
   return { data, existed: true };
 }
 
-export function readProfileDocument(file, label, io, ErrorType) {
-  const bytes = profileBytes(file, label === "settings.json" ? "settings file" : label, io, ErrorType);
+export function readProfileDocument(file, label, io, ErrorType, limit = PROFILE_FILE_LIMIT) {
+  const bytes = profileBytes(file, label === "settings.json" ? "settings file" : label, io, ErrorType, limit);
   return profileDocument(bytes, label, ErrorType);
 }
 
@@ -67,14 +84,13 @@ function ownsProfileLock(lock, io) {
   } catch { return false; }
 }
 
-function acquireProfileLock(file, io, ErrorType, start) {
+function acquireProfileLock(file, io, ErrorType) {
   const name = file + ".lock";
-  const busy = () => profileIoError(ErrorType, "Pi configuration is being edited. Try saving again.");
+  const busy = () => new ErrorType("busy", "Pi configuration is being edited. Try saving again.");
   try {
     io.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   } catch (e) { throw profileIoError(ErrorType, "Failed to create settings directory", e); }
-  const timer = new Int32Array(new SharedArrayBuffer(4));
-  for (;;) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     try {
       io.mkdirSync(name, { mode: 0o700 });
       const st = io.lstatSync(name);
@@ -84,7 +100,6 @@ function acquireProfileLock(file, io, ErrorType, start) {
       if (e?.code !== "EEXIST") throw profileIoError(ErrorType, "Could not lock the Pi configuration", e);
       // Use the longest stale period used by Pi's own auth writer. Always
       // recheck identity. Never follow a link or recursively remove content.
-      if (performance.now() - start >= 300) throw busy();
       try {
         const st = io.lstatSync(name);
         if (!st.isDirectory()) throw busy();
@@ -96,9 +111,11 @@ function acquireProfileLock(file, io, ErrorType, start) {
         if (err?.code === "ENOENT") continue;
         throw busy();
       }
-      Atomics.wait(timer, 0, 0, 4 + (process.pid % 5));
+      // Never freeze the attach or Pi event loop while an external editor holds a lock.
+      throw busy();
     }
   }
+  throw busy();
 }
 
 function stageProfileFile(file, bytes, io, ErrorType) {
@@ -133,21 +150,23 @@ function syncProfileDirectory(file, io) {
   } finally { if (fd !== undefined) io.closeSync(fd); }
 }
 
-function publishProfileFiles(originals, updates, locks, io, ErrorType) {
+function publishProfileFiles(originals, updates, locks, io, ErrorType, validate, limit) {
   const staged = new Map();
-  const published = [];
+  const published = Array(0);
   const verify = (file, expected) => {
-    if (!ownsProfileLock(locks.get(file), io)) throw profileIoError(ErrorType, "Pi configuration is being edited. Try saving again.");
-    const bytes = profileBytes(file, "configuration file", io, ErrorType);
+    if (!ownsProfileLock(locks.get(file), io)) throw new ErrorType("busy", "Pi configuration is being edited. Try saving again.");
+    const bytes = profileBytes(file, "configuration file", io, ErrorType, limit);
     if (bytes === null ? expected !== null : !expected || !bytes.equals(expected)) {
-      throw profileIoError(ErrorType, "Configuration changed during this edit. Reload it and try again.");
+      throw new ErrorType("revision_conflict", "Configuration changed during this edit. Reload it and try again.");
     }
   };
   try {
+    validate();
     for (const [file, bytes] of updates) staged.set(file, stageProfileFile(file, bytes, io, ErrorType));
     for (const [file, bytes] of originals) verify(file, bytes);
     for (const [file, tmp] of staged) {
       if (published.length) verify(file, originals.get(file));
+      validate();
       io.renameSync(tmp, file);
       staged.delete(file);
       published.push(file);
@@ -186,16 +205,15 @@ function publishProfileFiles(originals, updates, locks, io, ErrorType) {
 
 /** Lock before reading, in one order for all callers. Stage every output
  * before publishing any. Paths and raw bytes must stay inside the host. */
-export function editProfileFiles(files, io, ErrorType, change) {
+export function editProfileFiles(files, io, ErrorType, change, validate = () => {}, limit = PROFILE_FILE_LIMIT) {
   const locks = new Map();
   const originals = new Map();
   const updates = new Map();
   try {
-    const start = performance.now();
-    for (const file of [...new Set(files)].sort()) locks.set(file, acquireProfileLock(file, io, ErrorType, start));
+    for (const file of [...new Set(files)].sort()) locks.set(file, acquireProfileLock(file, io, ErrorType));
     const read = (file, label) => {
       if (!locks.has(file)) throw profileIoError(ErrorType, "Configuration file is not locked");
-      if (!originals.has(file)) originals.set(file, profileBytes(file, label === "settings.json" ? "settings file" : label, io, ErrorType));
+      if (!originals.has(file)) originals.set(file, profileBytes(file, label === "settings.json" ? "settings file" : label, io, ErrorType, limit));
       const doc = profileDocument(originals.get(file), label, ErrorType);
       checkProfileShape(doc.data, label, ErrorType);
       return doc;
@@ -203,13 +221,13 @@ export function editProfileFiles(files, io, ErrorType, change) {
     const write = (file, data) => {
       if (!originals.has(file)) read(file, "configuration file");
       const bytes = Buffer.from(JSON.stringify(data, null, 2) + "\n");
-      if (bytes.length > PROFILE_FILE_LIMIT) throw profileIoError(ErrorType, "Configuration would exceed the 1 MiB file limit.");
+      if (bytes.length > limit) throw profileIoError(ErrorType, "Configuration would exceed the " + (limit / 1048576) + " MiB file limit.");
       updates.set(file, bytes);
       return { bytes: bytes.length };
     };
     const result = change({ read, write });
     if (result && typeof result.then === "function") throw profileIoError(ErrorType, "Configuration change must be synchronous");
-    if (updates.size) publishProfileFiles(originals, updates, locks, io, ErrorType);
+    if (updates.size) publishProfileFiles(originals, updates, locks, io, ErrorType, validate, limit);
     return result;
   } finally {
     for (const lock of [...locks.values()].reverse()) {
@@ -241,8 +259,7 @@ export function checkRuntimePatch(flat, env, ErrorType) {
  * which project the user's terminal was in when it started Pi. */
 export function profileDirectories(raw, platform, home, base) {
   const api = platform === "win32" ? path.win32 : path.posix;
-  const seen = new Set();
-  const directories = [];
+  const directories = new Map();
   for (const part of String(raw || "").split(";")) {
     const item = part.trim();
     if (!item || /[\x00-\x1f\x7f]/.test(item)) continue;
@@ -252,9 +269,38 @@ export function profileDirectories(raw, platform, home, base) {
     // value. Never turn a literal semicolon in the base into two roots.
     if (!absolute || absolute.includes(";")) continue;
     const key = platform === "win32" || platform === "darwin" ? absolute.toLowerCase() : absolute;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    directories.push(absolute);
+    if (!directories.has(key)) directories.set(key, absolute);
   }
-  return directories;
+  return [...directories.values()];
+}
+
+/** The access decision is independent of folder browser configuration.
+ * Resolve only trusted, pinned project paths. An unverified session header
+ * must never trigger a network drive lookup or resolve an arbitrary link. */
+export function sessionProjectKey(raw, platform) {
+  if (typeof raw !== "string" || !raw || raw !== raw.trim() || /[;\x00-\x1f\x7f]/.test(raw)) return "";
+  if (platform === "win32") {
+    const text = raw.replace(/\//g, "\\");
+    if (!/^(?:[a-z]:\\|\\\\[^\\]+\\[^\\]+)/i.test(text) || /["&|<>^%?*]/.test(text) ||
+        text.split("\\").some(segment => segment.endsWith(".") || segment.endsWith(" "))) return "";
+    return path.win32.normalize(text).replace(/\\+$/, "").toLowerCase();
+  }
+  if (!raw.startsWith("/") || raw.split("/").some(segment => segment === "." || segment === "..")) return "";
+  const value = path.posix.normalize(raw).replace(/\/+$/, "") || "/";
+  return platform === "darwin" && /^\/(?:tmp|var|etc)(?:$|\/)/.test(value) ? "/private" + value : value;
+}
+
+export function pinnedSessionProjects(projects, platform, io) {
+  const allowed = new Map();
+  if (!Array.isArray(projects)) return allowed;
+  for (const project of projects) {
+    const key = sessionProjectKey(project, platform);
+    if (!key || allowed.has(key)) continue;
+    if (platform !== process.platform) { allowed.set(key, project); continue; }
+    try {
+      const real = io.realpathSync.native(project);
+      if (sessionProjectKey(real, platform) === key && io.lstatSync(real).isDirectory()) allowed.set(key, real);
+    } catch {}
+  }
+  return allowed;
 }

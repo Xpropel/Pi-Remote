@@ -3,16 +3,14 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
-const os = require("node:os");
+const { temporaryDirectories } = require("./helpers/temp-dirs.js");
 const path = require("node:path");
 const { RoomStore, hashOf, cleanCid } = require("../relay/store.js");
 const { Rooms } = require("../relay/rooms.js");
 
 const LIMITS = { limit: 10000, maxBytes: 64 * 1024 * 1024 };
 
-function tmpDir() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), "pi-remote-store-"));
-}
+const tmpDir = temporaryDirectories("pi-remote-store-");
 /** These tests assert transcript content on disk; persistence is off by default, so enable it explicitly here. */
 function openStore(dir = tmpDir()) {
   return new RoomStore(dir, { persist: true });
@@ -156,14 +154,18 @@ test("appendMessages: appends only when anchor matches; skips live messages alre
   const s = openStore();
   const u1 = user("u1", 1), a1 = asst("a1", 2), u2 = user("u2", 3), a2 = asst("a2", 4), u3 = user("u3", 5);
   s.seedOrMerge("r1", [u1, a1]);
-  assert.equal(s.appendMessages("r1", { count: 2, hash: "nope" }, [u2]).ok, false);
-  assert.equal(s.appendMessages("r1", { count: 3, hash: hashOf(a1) }, [u2]).ok, false, "count exceeds stored messages");
-  const ok = s.appendMessages("r1", { count: 2, hash: hashOf(a1) }, [u2]);
+  assert.equal(s.appendMessages("r1", { rev: s.info("r1").rev, count: 2, hash: "nope" }, [u2]).ok, false);
+  assert.equal(s.appendMessages("r1", { rev: s.info("r1").rev, count: 3, hash: hashOf(a1) }, [u2]).ok, false, "count exceeds stored messages");
+  const ok = s.appendMessages("r1", { rev: s.info("r1").rev, count: 2, hash: hashOf(a1) }, [u2]);
   assert.equal(ok.ok, true);
   assert.equal(ok.merged, 1);
   // a2 arrived live after the extension queried count=3: uploaded [a2, u3] skips existing a2 and appends only u3
   s.record("r1", end(a2));
-  const overlap = s.appendMessages("r1", { count: 3, hash: hashOf(u2) }, [a2, u3]);
+  const stale = s.appendMessages("r1", { rev: "different", count: 3, hash: hashOf(u2) }, [a2, u3]);
+  assert.deepEqual(stale, { ok: false, reason: "history_conflict" });
+  const wrongBase = s.appendMessages("r1", { rev: s.info("r1").rev, count: 3, hash: hashOf(u1) }, [a2, u3]);
+  assert.equal(wrongBase.ok, false, "the overlapping records do not prove the previous boundary");
+  const overlap = s.appendMessages("r1", { rev: s.info("r1").rev, count: 3, hash: hashOf(u2) }, [a2, u3]);
   assert.equal(overlap.ok, true);
   assert.equal(overlap.merged, 1);
   assert.deepEqual(texts(s.snapshot("r1", LIMITS)), ["user:u1", "assistant:a1", "user:u2", "assistant:a2", "user:u3"]);
@@ -203,12 +205,12 @@ test("remote echo with cid: snapshot preserves cid; failure drops only matching 
   assert.deepEqual(cids(openStore(dir).snapshot("r1", LIMITS)), ["c-2"], "both cid and drop record persist on disk");
 });
 
-test("multiple echoes with same text: user message supersedes oldest FIFO even without drop line; legacy failure without cid drops latest", () => {
+test("an explicit match survives a missing drop line and old unkeyed records still settle", () => {
   const dir = tmpDir();
   const s = openStore(dir);
   s.record("r1", { type: "remote_message", text: "ok", at: 1, cid: "a" });
   s.record("r1", { type: "remote_message", text: "ok", at: 2, cid: "b" });
-  s.record("r1", end(user("ok", 3)));
+  s.record("r1", { ...end(user("ok", 3)), cid: "a" });
   const remotes = (snap) => snap.items.map((x) => JSON.parse(x)).filter((m) => m.remote).map((m) => m.cid);
   assert.deepEqual(remotes(s.snapshot("r1", LIMITS)), ["b"], "earlier a entered pi while queued b stays");
   s.flushAll();
@@ -268,9 +270,9 @@ test("appendMessages verifies full tail-window overlap, not just the last hash",
   const cWrong = { role: "custom", customType: "remote-bash", content: [{ type: "text", text: "Ran `pwd`" }], timestamp: 4 };
   const u3 = user("u3", 5);
   s.seedOrMerge("r1", [u1, c1, u2]);
-  const bad = s.appendMessages("r1", { count: 1, hash: hashOf(u1) }, [cWrong, u2, u3]);
+  const bad = s.appendMessages("r1", { rev: s.info("r1").rev, count: 1, hash: hashOf(u1) }, [cWrong, u2, u3]);
   assert.equal(bad.ok, false);
-  const good = s.appendMessages("r1", { count: 1, hash: hashOf(u1) }, [c1, u2, u3]);
+  const good = s.appendMessages("r1", { rev: s.info("r1").rev, count: 1, hash: hashOf(u1) }, [c1, u2, u3]);
   assert.equal(good.ok, true);
   assert.equal(good.merged, 1);
   assert.deepEqual(texts(s.snapshot("r1", LIMITS)), ["user:u1", "custom:Ran `ls`", "user:u2", "user:u3"]);
@@ -597,21 +599,42 @@ function seedCheckpointRoom(dir, { count = 400 } = {}) {
   return { s, ptr };
 }
 
-test("checkpoint: old file writes a backfill checkpoint after first full scan (small live rooms skip to avoid write amplification)", () => {
+test("checkpoint: reading a small conversation preserves its file, age and directory", () => {
   const dir = tmpDir();
   const a = openStore(dir);
   a.record("r1", end(user("old", 1)));
   a.flushAll();
   assert.equal(fs.existsSync(path.join(dir, "r1.ckpt.json")), false, "small live files should not checkpoint every 200ms");
 
-  // Reopen = first full scan of old file: backfill a checkpoint even when small so next restart reads only tail
+  // An optional restart index could otherwise be larger than this
+  // entire conversation and make every read look like new activity.
+  const file = path.join(dir, "r1.jsonl");
+  const before = fs.readFileSync(file);
+  const when = new Date(1750000000000);
+  fs.utimesSync(file, when, when);
   const b = openStore(dir);
   assert.equal(b.info("r1").msgCount, 1);
-  assert.ok(readPointer(dir).off > 0, "must backfill checkpoint after full scan");
+  assert.equal(fs.statSync(file).mtimeMs, +when);
+  assert.deepEqual(fs.readFileSync(file), before);
+  assert.deepEqual(fs.readdirSync(dir), ["r1.jsonl"]);
 
   const c = openStore(dir);
   assert.deepEqual(texts(c.snapshot("r1", LIMITS)), ["user:old"]);
   assert.deepEqual(c.info("r1"), b.info("r1"));
+});
+
+test("checkpoint: a full synchronous scan still backfills a substantial transcript or an explicit low threshold", () => {
+  for (const [bytes, options] of [[128 * 1024, {}], [16, { ckptMinBytes: 1 }]]) {
+    const dir = tmpDir();
+    const a = openStore(dir);
+    const input = user("x".repeat(bytes));
+    a.record("r1", end(input));
+    a.flushAll();
+    const b = new RoomStore(dir, { persist: true, prewarm: false, ...options });
+    assert.equal(b.info("r1").msgCount, 1);
+    assert.ok(readPointer(dir).off > 0);
+    assert.deepEqual(openStore(dir).recent("r1").messages, [input]);
+  }
 });
 
 test("checkpoint: restart reads only tail; info/snapshot/tailHashes/pendingRemotes match full scan", () => {
@@ -1420,7 +1443,7 @@ test("R-4: seed/append queue during indexing and replay against real anchor once
   // syncScanMaxBytes: 0 -> any non-empty file enters async path on first open
   const s = new RoomStore(dir, { persist: true, prewarm: false, syncScanMaxBytes: 0 });
   assert.equal(s.info("s1").indexing, true);
-  const app = s.appendMessages("s1", { count: anchor.msgCount, hash: anchor.lastHash }, [asst("m4", 4)]);
+  const app = s.appendMessages("s1", { rev: anchor.rev, count: anchor.msgCount, hash: anchor.lastHash }, [asst("m4", 4)]);
   assert.equal(app.ok, true, "append reports ok provisionally while indexing (real anchor check deferred to replay)");
   assert.equal(app.merged, 0, "does not falsely report merged count while indexing");
   const seed = s.seedOrMerge("s1", [user("m1", 1), asst("m2", 2), user("m3", 3), asst("m4", 4)]);
@@ -1567,4 +1590,75 @@ test("evictIdle: store-only room stays 6h by file last activity time and is evic
   // Eviction safety premises unchanged: the file stays on disk and a later
   // open rebuilds the index from it.
   assert.equal(s.info("stale").seq, 2, "evicted room reopens from its file");
+});
+
+for (const encrypted of [false, true]) {
+  test(`${encrypted ? "sealed" : "plain"} identical sends use exact delivery records after restart and cold indexing`, async () => {
+    const dir = tmpDir();
+    const s = openStore(dir);
+    const room = "same";
+    const h = "d".repeat(64);
+    const fresh = () => crypto.randomBytes(40).toString("base64");
+    const semantic = (text, timestamp) => encrypted
+      ? { role: "user", enc: 1, h, ct: fresh(), echoH: h } : user(text, timestamp);
+    const echo = (cid, at) => s.record(room, { type: "remote_message", at, cid,
+      ...(encrypted ? { enc: 1, ct: fresh(), h } : { text: "same text" }) });
+    const check = (store, cids, count) => {
+      const items = store.snapshot(room, LIMITS).items.map(row => JSON.parse(row));
+      assert.deepEqual(items.filter(row => row.remote).map(row => row.cid), cids);
+      const messages = items.filter(row => !row.remote);
+      assert.equal(messages.length, count);
+      for (const msg of messages) {
+        for (const key of ["cid", "echoRef", "delivery", "echoH"]) assert.equal(Object.hasOwn(msg, key), false);
+      }
+    };
+    echo("first", 1);
+    echo("second", 2);
+    echo("third", 3);
+    // A local Pi entry and a separate expanded command match the same
+    // text or h. Neither was sent from one of those three requests.
+    s.record(room, end(semantic("same text", 4)));
+    s.record(room, { ...end(semantic("same text", 5)), cid: "command" });
+    check(s, ["first", "second", "third"], 2);
+    const proof = { enc: 1, ct: fresh() };
+    s.record(room, { ...end(semantic("expanded text", 6)), cid: "second", ...(encrypted && { delivery: proof }) });
+    check(s, ["first", "third"], 3);
+    s.flushAll();
+    const disk = fs.readFileSync(path.join(dir, "same.jsonl"), "utf8");
+    assert.equal(disk.includes(proof.ct), false);
+    const lines = disk.trim().split("\n").map(line => JSON.parse(line));
+    assert.deepEqual(lines.filter(row => row.k === "msg").map(row => row.echoRef), [0, 0, 2]);
+    // Rebuild without any checkpoint or trailing drop line. The final
+    // message line must stand on its own even after a process exit.
+    const coldDir = tmpDir();
+    fs.writeFileSync(path.join(coldDir, "same.jsonl"),
+      lines.filter(row => row.k !== "drop").map(row => JSON.stringify(row)).join("\n") + "\n");
+    const cold = new RoomStore(coldDir, { persist: true, prewarm: false, syncScanMaxBytes: 0 });
+    cold.snapshot(room, LIMITS);
+    await cold.whenIndexed(room);
+    check(cold, ["first", "third"], 3);
+    for (const type of ["remote_message_canceled", "remote_message_failed", "remote_message_delivered"]) {
+      cold.record(room, { type, cid: "second" });
+      check(cold, ["first", "third"], 3);
+    }
+    cold.record(room, { type: "remote_message_canceled", cid: "third" });
+    check(cold, ["first"], 3);
+    cold.record(room, { type: "remote_message_delivered", cid: "first" });
+    check(cold, [], 3);
+    cold.flushAll();
+    check(openStore(coldDir), [], 3);
+  });
+}
+
+test("a previously written transcript without echo metadata recovers its original FIFO choice", () => {
+  const dir = tmpDir();
+  const lines = [
+    { k: "meta", seq: 0, rev: "original" },
+    { k: "remote", seq: 1, text: "older", cid: "a", at: 1000 },
+    { k: "remote", seq: 2, text: "older", cid: "b", at: 2000 },
+    { k: "msg", seq: 3, m: user("older", 3000) },
+  ];
+  fs.writeFileSync(path.join(dir, "old.jsonl"), lines.map(row => JSON.stringify(row)).join("\n") + "\n");
+  const snapshot = openStore(dir).snapshot("old", LIMITS).items.map(line => JSON.parse(line));
+  assert.deepEqual(snapshot.map(row => row.cid ?? null), ["b", null]);
 });

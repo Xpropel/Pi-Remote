@@ -11,12 +11,13 @@ import { desktopAddressOf } from "@/pi/model/phoneRoute"
 export function usePiAddressSync(relay: PiAppProps["relay"]): void {
   const isStatic = usePiStatic()
   const roomId = relay.roomId
-  const deviceId = relay.rooms.find((r) => r.id === roomId)?.deviceId ?? relay.lazySession?.deviceId ?? relay.selectedDeviceId ?? undefined
+  const deviceId = relay.lazySession?.deviceId ?? relay.rooms.find((r) => r.id === roomId)?.deviceId ?? relay.selectedDeviceId ?? undefined
   const lastRoomRef = useRef<string | null>(null)
   useEffect(() => {
     if (isStatic) return
-    const moved = lastRoomRef.current !== null && lastRoomRef.current !== roomId
-    lastRoomRef.current = roomId
+    const owner = roomId ? JSON.stringify([deviceId, roomId]) : ""
+    const moved = lastRoomRef.current !== null && lastRoomRef.current !== owner
+    lastRoomRef.current = owner
     const url = desktopAddressOf(window.location, roomId, deviceId, moved)
     if (url != null) window.history.replaceState(window.history.state, "", url)
   }, [isStatic, roomId, deviceId])

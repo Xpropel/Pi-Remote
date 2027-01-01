@@ -358,7 +358,7 @@ test("setup --local: 0600 config.json, 3 distinct tokens, loopback .env matching
   assert.equal(cfg.localPort, 7001);
   assert.equal(cfg.viewerPort, 7002);
   assert.equal(cfg.localHost, "127.0.0.1");
-  assert.equal(cfg.viewerHost, "0.0.0.0");
+  assert.equal(cfg.viewerHost, "127.0.0.1");
   assert.equal(cfg.serverName, "test-host");
   assert.equal(cfg.tunnel.mode, "quick");
   const tokens = [cfg.localToken, cfg.viewerToken, cfg.adminToken];
@@ -477,22 +477,22 @@ for (const first of ["pairing code", "tunnel"]) {
       fakeKeeper._origin = "https://abc-def.trycloudflare.com/";
       originCb();
     };
-    const showsLan = () => outLines.some(l => l.includes("http://192.168.1.10:7002/#pair=ABCD1234"));
-    const showsTunnel = () => outLines.some(l => l.includes("https://abc-def.trycloudflare.com/#pair=ABCD1234"));
+    const showsLan = () => outLines.some(l => l.includes("http://192.168.1.10:7002/#pair=" + ws.sent.find(f => f.type === "pair_request").code));
+    const showsTunnel = () => outLines.some(l => l.includes("https://abc-def.trycloudflare.com/#pair=" + ws.sent.find(f => f.type === "pair_request").code));
     try {
       await until(() => ws.sent.find(f => f.type === "pair_request"), "pair_request sent");
       if (first === "tunnel") publishTunnel();
-      ws.push({ type: "pair_request_result", code: "ABCD1234", expiresAt: Date.now() + 600000, checkDigits: "42" });
+      ws.push({ type: "pair_request_result", proto: 5, ok: true, serverTime: Date.now(), code: ws.sent.find(f => f.type === "pair_request").code, expiresAt: Date.now() + 600000, checkDigits: "42" });
       assert.equal(showsLan(), first === "pairing code");
       assert.equal(showsTunnel(), first === "tunnel");
       if (first === "pairing code") publishTunnel();
       assert.ok(showsTunnel(), "the tunnel address must use the same code");
       assert.equal(ws.sent.filter(f => f.type === "pair_request").length, 1);
-      ws.push({ type: "pair_result", ok: true, deviceId: "dev-1", deviceToken: "dev-token-1234567890" });
+      ws.push({ type: "pair_result", proto: 5, accountId: "admin", ok: true, deviceId: "dev-1", keyRegistered: true });
       assert.equal(await linkPromise, 0);
       const envText = fs.readFileSync(envPath, "utf8");
       assert.match(envText, /PI_REMOTE_DEVICE_ID=dev-1/);
-      assert.match(envText, /PI_REMOTE_DEVICE_TOKEN=dev-token-1234567890/);
+      assert.match(envText, /PI_REMOTE_DEVICE_KEY_FILE=/);
     } finally {
       // A failed assertion must not leave a ten-minute link attempt alive.
       ws.close();
@@ -622,7 +622,13 @@ test("doctor reports serverless mode and flags tunnel targeting the local channe
     root,
     platform: "linux",
     writeOut: (l) => rows.push(l),
-    healthProbe: async () => true,
+    inspectRelay: async (config, options) => {
+      assert.equal(options.root, root);
+      assert.equal(config.localPort, 7001);
+      assert.equal(config.viewerPort, 7002);
+      return { local: "verified", viewer: "verified", state: "ready", webReady: true, lanReady: false,
+        storage: { state: "pending", reads: 0, writes: 2, transcripts: 1, observedSeconds: 10 } };
+    },
     resolveCloudflared: async () => {
       throw new Error("not installed");
     },
@@ -632,6 +638,7 @@ test("doctor reports serverless mode and flags tunnel targeting the local channe
   const text = rows.join("\n");
   assert.match(text, /Serverless mode/);
   assert.match(text, /Local relay.*Device and viewer listeners verified/);
+  assert.match(text, /Relay storage.*2 metadata writes, 1 transcript\..*before restarting/);
   assert.match(text, /cloudflared/);
   assert.match(text, /Tunnel target anomaly/);
 });
@@ -665,6 +672,25 @@ test("keeper checks both channels of a real relay, rejects another install and p
     const results = await Promise.all(Array.from({ length: 12 }, () => keeper.ensureRelay()));
     assert(results.every(r => r.healthy && r.webReady && !r.owned));
     assert.equal(attempts, 0);
+
+    // A damaged registration is specific to this running installation.
+    // The two local checks agree without disclosing any identity or file.
+    first.index.issueDeviceToken("admin", "test-private-device", "test-private-record");
+    const credential = first.index._tokensFile("admin");
+    const original = fs.readFileSync(credential);
+    fs.appendFileSync(credential, "{partial");
+    assert.throws(() => first.index.deviceTokens("admin"));
+    const failed = await inspectRelay(config, { root });
+    assert.equal(failed.state, "ready");
+    assert.equal(failed.credentialsPending, true);
+    assert.equal(failed.metadataPending, true);
+    assert.ok(!JSON.stringify(failed).includes("test-private"));
+    const health = await (await fetch("http://127.0.0.1:" + config.viewerPort + "/healthz")).json();
+    assert.ok(!Object.hasOwn(health, "credentialsPending"));
+    fs.writeFileSync(credential, original);
+    first.index.credentials.retry();
+    assert.equal((await inspectRelay(config, { root })).credentialsPending, undefined);
+
     fs.writeFileSync(entry, "");
     assert.equal((await inspectRelay(config, { root })).webReady, false);
     fs.rmSync(entry);

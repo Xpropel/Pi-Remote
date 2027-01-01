@@ -172,12 +172,13 @@ export function sidebarGroupsWithOverlay(input: PiSidebarGroupsInput): PiSidebar
     for (const session of group.sessions) {
       const isArchived = archiveSet.has(session.key) || session.archived
       if (archiveView) {
-        if (isArchived) sessions.push({ ...session, pinned: false, archived: true })
+        if (isArchived) sessions.push(session.archived && !session.pinned ? session : { ...session, pinned: false, archived: true })
         continue
       }
       if (isArchived) continue
-      if (pinIndex.has(session.key) || session.pinned) pinnedSessions.push({ ...session, pinned: true, archived: false })
-      else sessions.push({ ...session, pinned: false })
+      if (pinIndex.has(session.key) || session.pinned) {
+        pinnedSessions.push(session.pinned && !session.archived ? session : { ...session, pinned: true, archived: false })
+      } else sessions.push(session)
     }
     if (archiveView && sessions.length === 0) continue
     const collapsed =

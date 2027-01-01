@@ -112,10 +112,12 @@ During development: run `npm run dev`, then open `http://localhost:<port>/galler
 | `#/pi` | Index: lists links per screen, viewport, and theme grouped by area; dev screens are labeled "dev screen" |
 | `#/pi/<id>?vp=1440x900\|390x844&theme=light\|dark` | A design screen. The stage sits flush at top-left (0,0) at the exact viewport size; static, used for L1 screenshots |
 | `#/play/<id>?vp=...&theme=...` | Interactive version of the same components (Radix, focus, Esc layering), excluded from screenshot diffing. `#/play/overlays` is the overlay-primitive self-test page |
+| `#/pi/usage-activity?vp=420x844&fixture=realistic&metric=messages&view=weekly` | Usage preview in an isolated responsive viewport. Supports `reason` and `overrides=0`. |
 | `#/live/<id>?vp=...&theme=...[&interactive]` | Real container tree + fake relay (`fixtures/live/<id>.ts`), taking the same branch as `PiApp`, used for L2 screenshots. Interactive when `interactive` is set |
 | `vp=device` (`#/play`, `#/live`) | Device mode: no fixed stage is drawn; `PiRoot` runs in product mode filling the window, for Chrome device emulation |
 
-- Adding a screen: in `src/pi/dev/screens/<a|b|c>/<id>.tsx`, write `export const piScreen: PiScreenMeta = { id, area, title, themes?, keyboard?, states?, notes? }`, and default-export a component taking `{ viewport, theme }` (`viewport` is layout `"desktop" | "phone"`). `id` must match the filename. The registry auto-registers screens via `import.meta.glob("./screens/**/*.tsx")`.
+- To add a screen, create `src/pi/dev/screens/<a|b|c>/<id>.tsx` with a default component that accepts `PiScreenProps`. Use `viewport` for the layout (`"desktop"` or `"phone"`), `theme` for colors and `keyboard` for the phone keyboard overlay.
+- Add `{ id, area, title, themes?, keyboard?, states?, notes? }` to the same directory’s `_catalog.ts`. The registry matches each entry to its filename and reports missing components, missing entries and duplicate IDs. Prefix shared helper filenames with `_`.
 - Screenshot scripts read the screen manifest from `window.__PI_GALLERY__`. Stage readiness is signaled by `[data-pi-stage="<id>"][data-pi-ready]`.
 - Build as a single file openable directly via `file://` (JS inlined into `gallery.html`):
   ```bash
@@ -134,7 +136,8 @@ cd ui
 npm run dev -- --port 5173 --strictPort         # dev server; product page /, gallery /gallery.html#/pi
 VITE_RELAY_URL=ws://127.0.0.1:7002 npm run dev  # connect to local relay (npm run relay at repo root)
 npx tsc -b                                       # type check (tsconfig.app.json already sets noEmit)
-npm run lint                                     # oxlint, must report 0 errors
+npm run lint                                     # fail on warnings, errors, or unused lint directives
+npm run check:browser                            # typecheck Playwright tests, fixtures and configs
 npm run build                                    # tsc -b + vite build -> ../web/ (directory served by relay)
 npm run build -- --outDir dist/build-check --emptyOutDir                    # check build only without touching ../web/
 PI_GALLERY=1 npx vite build --base ./ --outDir dist/gallery --emptyOutDir   # single-file gallery build

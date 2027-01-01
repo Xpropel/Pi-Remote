@@ -187,15 +187,39 @@ export function isTerminalToolName(value: unknown): boolean {
   return name === "bash" || name === "powershell"
 }
 
-const ANSI_OSC = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g
-const ANSI_DCS = /\u001b[P^_][\s\S]*?\u001b\\/g
-const ANSI_CSI =
-  /[\u001b\u009b][[\]()#;?]*(?:(?:(?:[a-zA-Z\d]*(?:;[-a-zA-Z\d/#&.:=?%@~_]+)*)?\u0007)|(?:(?:\d{1,4}(?:[;:]\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]))/g
+// Terminal control sequences are intentional protocol markers. Keep the
+// control bytes named so the terminators and printable parameters are distinct.
+const ESC = "\x1b"
+const BEL = "\x07"
+const CSI = "\x9b"
+const ST = ESC + "\\"
+const ANSI_OSC = new RegExp(String.raw`${ESC}\][^${BEL}${ESC}]*(?:${BEL}|${ESC}\\)`, "g")
+const stringStart = new RegExp(`${ESC}[P^_]`, "g")
+const bellCommand = String.raw`[a-zA-Z\d]*(?:;[-a-zA-Z\d/#&.:=?%@~_]+)*${BEL}`
+const parameters = String.raw`(?:\d{1,4}(?:[;:]\d{0,4})*)?`
+const finalByte = String.raw`[\dA-PR-TZcf-nq-uy=><~]`
+const ANSI_CSI = new RegExp(String.raw`[${ESC}${CSI}][[\]()#;?]*(?:${bellCommand}|${parameters}${finalByte})`, "g")
+
+// DCS, PM and APC terminate at ST. A partial output chunk can contain many
+// starts and no terminator. Stop after one failed search of the remaining text.
+function stripControlStrings(text: string): string {
+  let from = 0
+  let out = ""
+  for (const match of text.matchAll(stringStart)) {
+    if (match.index < from) continue
+    const end = text.indexOf(ST, match.index + 2)
+    if (end < 0) break
+    out += text.slice(from, match.index)
+    from = end + ST.length
+  }
+  return from ? out + text.slice(from) : text
+}
 
 /** Strip ANSI escapes (CSI / OSC / DCS); applied only to capsule display text. */
 export function stripAnsi(text: string): string {
   if (!text) return ""
-  return text.replace(ANSI_OSC, "").replace(ANSI_DCS, "").replace(ANSI_CSI, "")
+  if (!text.includes(ESC)) return text.includes(CSI) ? text.replace(ANSI_CSI, "") : text
+  return stripControlStrings(text.replace(ANSI_OSC, "")).replace(ANSI_CSI, "")
 }
 
 /** `\r` line overwrite: keep only the last non-empty segment per physical line (progress-bar output). */
@@ -223,11 +247,18 @@ export type TerminalTail = { text: string; lines: string[]; truncated: boolean }
 /** Display tail: max 200 lines; returns retained lines and truncation flag. */
 export function tailTerminalOutput(text: string, limit = TERMINAL_TAIL_LINES): TerminalTail {
   const normalized = normalizeTerminalOutput(text)
-  const all = normalized.split("\n")
-  while (all.length && all[all.length - 1] === "") all.pop()
-  const truncated = all.length > limit
-  const lines = truncated ? all.slice(-limit) : all
-  return { text: lines.join("\n"), lines, truncated }
+  // Find the visible window from the end before allocating an array. A
+  // multi-megabyte command result should not create one string per old line.
+  let end = normalized.length
+  while (end > 0 && normalized[end - 1] === "\n") end--
+  if (!end || limit < 1) return { text: "", lines: [], truncated: end > 0 }
+  let boundary = end
+  for (let n = 0; n < limit; n++) {
+    boundary = boundary > 0 ? normalized.lastIndexOf("\n", boundary - 1) : -1
+    if (boundary < 0) break
+  }
+  const tail = normalized.slice(boundary + 1, end)
+  return { text: tail, lines: tail.split("\n"), truncated: boundary >= 0 }
 }
 
 /** Command from tool args: command for bash, also accepts cmd/script; non-empty string only. */

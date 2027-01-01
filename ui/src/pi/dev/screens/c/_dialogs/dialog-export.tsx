@@ -1,15 +1,6 @@
-import type { PiScreenMeta, PiScreenProps } from "@/pi/dev/registry"
+import type { PiScreenProps } from "@/pi/dev/registry"
 import { PiExportDialog } from "@/components/pi/composer"
 import { DIALOG_SESSION_TITLE, DialogStage } from "./_frame"
-
-export const piScreen: PiScreenMeta = {
-  id: "dialog-export",
-  area: "c",
-  title: "Export session (G12, dev screen)",
-  themes: ["light", "dark"],
-  states: ["Loaded session (export_session, text only)", "Export truncated (full char count)", "Over 512KB (read failed · reason)", "Nothing to export yet"],
-  notes: "Added in P5 lane c, layout inferred (design §2 H: text preview + copy / download .txt, <=512KB, 560px). Shows unloaded-session export (adds format segmented control). Mock text. Excluded from 80 screenshot diffs.",
-}
 
 const TEXT = [
   "# Fix composer jump when mobile keyboard closes",

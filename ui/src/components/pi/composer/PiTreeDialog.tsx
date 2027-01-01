@@ -1,3 +1,5 @@
+import { TREE_QUERY_MAX } from "@/relay/branchTree"
+import { PiBranchPager, PiBranchRows, type BranchPager } from "./PiBranchPage"
 import { MenuSearch } from "@/components/kit"
 import { PiDialog, usePiStatic } from "@/components/pi/shared"
 import { cn } from "@/lib/utils"
@@ -12,6 +14,7 @@ export interface PiTreeNode {
   id: string
   label: string
   depth: number
+  subtitle?: string
   /** Current leaf (bold, trailing "Current leaf") */
   current: boolean
 }
@@ -19,6 +22,7 @@ export interface PiTreeNode {
 export interface PiTreeDialogProps extends PiFamilyDialogProps {
   /** Nodes already filtered by category / search */
   nodes?: PiTreeNode[]
+  pager?: BranchPager
   /** Tree itself is empty (not empty after filtering) */
   treeEmpty?: boolean
   phase?: PiDialogPhase
@@ -57,6 +61,7 @@ export function PiTreeDialog({
   returnFocus,
   subtitle,
   nodes = [],
+  pager,
   treeEmpty,
   phase = "ready",
   loadError,
@@ -75,7 +80,7 @@ export function PiTreeDialog({
   const isStatic = usePiStatic(staticProp)
   const phone = viewport === "phone"
   const v = phone ? "phone" : "desktop"
-  const ready = phase === "ready" && !treeEmpty
+  const controls = !treeEmpty && (isStatic || !!onQueryChange)
   return (
     <PiDialog
       title={t("Session tree")}
@@ -86,9 +91,10 @@ export function PiTreeDialog({
       open={open}
       onOpenChange={onOpenChange}
       returnFocus={returnFocus}
+      footer={pager && pager.total > pager.count && <PiBranchPager phone={phone} pager={pager} disabled={!!pendingId} />}
     >
       <div data-slot="pi-tree-dialog" className="flex flex-col gap-3 pt-1">
-        {ready && (
+        {controls && (
           <>
             <div className="flex flex-col gap-1.5">
               <span className={cn("text-(length:--cw-text-sm)", C_SECONDARY)}>{t("Navigation method")}</span>
@@ -98,24 +104,35 @@ export function PiTreeDialog({
                 options={JUMP_OPTIONS}
                 value={jumpMode}
                 className={phone ? "w-full" : "w-[240px]"}
-                onValueChange={isStatic ? undefined : (value) => onJumpModeChange?.(value as "direct" | "summarize")}
+                onValueChange={isStatic || pendingId ? undefined : (value) => onJumpModeChange?.(value as "direct" | "summarize")}
               />
               {jumpMode === "summarize" && <PiDialogNote variant={v}>{t("Summarizing takes a while; won’t navigate if it fails.")}</PiDialogNote>}
             </div>
-            <PiSegments
-              variant={v}
-              label={t("Session tree filters")}
-              options={[...filterOptions]}
-              value={filter}
-              className="w-full"
-              onValueChange={isStatic ? undefined : onFilterChange}
-            />
+            {phone && !isStatic ? (
+              <select
+                aria-label={t("Session tree filters")}
+                className="h-11 min-w-0 rounded-(--cw-radius-card) border border-solid border-(--cw-border) bg-transparent px-3 text-[16px]"
+                value={filter} disabled={!!pendingId} onChange={event => onFilterChange?.(event.currentTarget.value)}
+              >
+                {filterOptions.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+              </select>
+            ) : (
+              <PiSegments
+                variant={v}
+                label={t("Session tree filters")}
+                options={[...filterOptions]}
+                value={filter}
+                className="w-full"
+                onValueChange={isStatic || pendingId ? undefined : onFilterChange}
+              />
+            )}
             <div className="rounded-(--cw-radius-card) border border-solid border-(--cw-border)">
               <MenuSearch
                 placeholder={t("Search bookmarks, previews, types, roles, or IDs")}
                 aria-label={t("Search session tree")}
                 value={query}
-                readOnly={isStatic}
+                readOnly={isStatic || !!pendingId}
+                maxLength={TREE_QUERY_MAX}
                 onValueChange={isStatic ? undefined : onQueryChange}
                 // Phone: 44px tall, 16px font (prevents iOS focus zoom, §4.2 rule 8)
                 className={phone ? "h-11 text-[16px]" : undefined}
@@ -126,18 +143,19 @@ export function PiTreeDialog({
         <PiDialogStatus
           variant={v}
           phase={phase}
+          refreshOnly
           error={loadError}
           onRetry={onRetry}
           empty={phase === "ready" && nodes.length === 0 ? (treeEmpty ? t("No navigable nodes in this session yet") : t("No matching nodes")) : null}
         >
-          <div role="list" aria-label={t("Session tree node")} className="-mx-2 flex flex-col">
+          <PiBranchRows label={t("Session tree node")} pager={pager}>
             {nodes.map((n) => (
               <div role="listitem" key={`${n.id}-${n.depth}`}>
                 <PiDialogListRow
                   variant={v}
                   title={n.label}
-                  subtitle={n.id}
-                  indent={n.depth}
+                  subtitle={n.subtitle ?? n.id}
+                  indent={phone ? Math.min(n.depth, 3) : n.depth}
                   current={n.current}
                   mark={pendingId === n.id ? (jumpMode === "summarize" ? t("Summarize and navigate…") : t("Navigating…")) : n.current ? t("Current leaf") : undefined}
                   disabled={!!pendingId}
@@ -145,7 +163,7 @@ export function PiTreeDialog({
                 />
               </div>
             ))}
-          </div>
+          </PiBranchRows>
         </PiDialogStatus>
         <PiDialogError>{error}</PiDialogError>
       </div>

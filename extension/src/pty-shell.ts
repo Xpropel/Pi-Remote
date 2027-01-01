@@ -2,7 +2,8 @@ import * as fs from "node:fs";
 import * as crypto from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 import { spawn, spawnSync } from "node:child_process";
-import { RemoteError } from "./constants";
+import { PROTOCOL, RemoteError } from "./constants";
+import { confirmedRoomKey, roomRequiresSealing } from "./room-commands";
 import { decryptTextCt, encryptTextCt } from "./crypto";
 import { log } from "./diag";
 
@@ -19,6 +20,8 @@ export interface ActiveShellState {
   proc: any;
   buffer: string;
   outputSeq: number;
+  inputStreams: Map<string, number>;
+  writing: boolean;
   closed: boolean;
   coalesceText: string;
   coalesceTimer: any;
@@ -26,7 +29,7 @@ export interface ActiveShellState {
 }
 
 export const SHELL_BUFFER_MAX = 64 * 1024;
-export const SHELL_INPUT_MAX_CHARS = 65536;
+export const SHELL_INPUT_MAX_CHARS = PROTOCOL.limits.shellInputChars;
 
 export const PY_PTY_SCRIPT = [
   "import os, sys, pty, fcntl, termios, struct, select, signal, time, subprocess",
@@ -388,6 +391,31 @@ export function bridgeCloseActiveShell(bridge: any, reason = "closed") {
   log("Closing interactive shell:", s.id, reason);
 }
 
+/** A reused terminal can be open in several windows. Each open gets
+ *  its own sequence. Never carry input to another shell or replay a
+ *  chunk after an ambiguous disconnect. Old handles fail closed. */
+function openShellStream(state: ActiveShellState, key: Buffer | null, reused: boolean) {
+  const inputId = crypto.randomBytes(16).toString("hex");
+  while (state.inputStreams.size >= 32) {
+    const oldest = state.inputStreams.keys().next().value;
+    if (!oldest) break;
+    state.inputStreams.delete(oldest);
+  }
+  state.inputStreams.set(inputId, 1);
+  const { id: shellId, outputSeq: seq } = state;
+  const result = {
+    shellId, inputId, seq, pty: state.pty, shell: state.shell, cwd: state.cwd, cols: state.cols, rows: state.rows, reused,
+  };
+  return key ? {
+    ...result, enc: 1, buffer: "",
+    bufferEnc: encryptTextCt(key, JSON.stringify({ type: "shell.buffer", room: state.roomId, shellId, inputId, seq, data: state.buffer })),
+  } : { ...result, buffer: state.buffer };
+}
+
+function currentShellKey(bridge: any, roomId: string): Buffer | null {
+  try { return confirmedRoomKey(bridge, roomId); } catch { return null; }
+}
+
 export function bridgeCmdShellOpen(bridge: any, args: any) {
   if (!bridge.roomId) throw new RemoteError("not_ready", "No active session room");
   // Interactive PTY shell is enabled by default for convenience; disable with PI_REMOTE_ALLOW_SHELL=0/false/off/no or PI_REMOTE_DISABLE_SHELL=1
@@ -395,14 +423,12 @@ export function bridgeCmdShellOpen(bridge: any, args: any) {
   if (process.env.PI_REMOTE_DISABLE_SHELL === "1" || /^(0|false|off|no)$/i.test(allowShellRaw)) {
     throw new RemoteError("unsupported", "Interactive shell is disabled on this host (remove PI_REMOTE_ALLOW_SHELL=0 / PI_REMOTE_DISABLE_SHELL=1 and restart pi)");
   }
-  const roomEncrypted = bridge.isRoomEncrypted(bridge.roomId);
-  let enc: any = null;
-  if (roomEncrypted) {
-    enc = bridge.encEntry(bridge.roomId);
-    if (!enc || args?.enc !== 1) {
-      throw new RemoteError("unsupported", "Encrypted rooms do not support plaintext interactive shell");
-    }
+  const roomEncrypted = roomRequiresSealing(bridge, bridge.roomId);
+  const key = roomEncrypted ? currentShellKey(bridge, bridge.roomId) : null;
+  if (roomEncrypted && (!key || args?.enc !== 1)) {
+    throw new RemoteError("unsupported", "Encrypted rooms do not support plaintext interactive shell");
   }
+  if (!roomEncrypted && args?.enc !== undefined) throw new RemoteError("crypto_required");
   const cols = bridge.clampShellSize(args?.cols, 10, 500, 80);
   const rows = bridge.clampShellSize(args?.rows, 4, 200, 24);
   const reset = !!args?.reset;
@@ -410,32 +436,7 @@ export function bridgeCmdShellOpen(bridge: any, args: any) {
   if (!reset && existing && !existing.closed && existing.roomId === bridge.roomId && !!existing.encrypted === roomEncrypted) {
     existing.flush();
     if (existing.cols !== cols || existing.rows !== rows) bridge.resizeShellProc(existing, cols, rows);
-    if (roomEncrypted && enc) {
-      return {
-        shellId: existing.id,
-        pty: existing.pty,
-        shell: existing.shell,
-        cwd: existing.cwd,
-        cols: existing.cols,
-        rows: existing.rows,
-        buffer: "",
-        enc: 1,
-        bufferEnc: existing.buffer ? encryptTextCt(enc.rck, existing.buffer) : "",
-        seq: existing.outputSeq,
-        reused: true,
-      };
-    }
-    return {
-      shellId: existing.id,
-      pty: existing.pty,
-      shell: existing.shell,
-      cwd: existing.cwd,
-      cols: existing.cols,
-      rows: existing.rows,
-      buffer: existing.buffer,
-      seq: existing.outputSeq,
-      reused: true,
-    };
+    return openShellStream(existing, key, true);
   }
   bridge.closeActiveShell(reset ? "reset" : "replaced");
 
@@ -472,6 +473,8 @@ export function bridgeCmdShellOpen(bridge: any, args: any) {
     proc,
     buffer: "",
     outputSeq: 0,
+    inputStreams: new Map(),
+    writing: false,
     closed: false,
     coalesceText: "",
     coalesceTimer: null,
@@ -493,8 +496,8 @@ export function bridgeCmdShellOpen(bridge: any, args: any) {
         if (bridge.activeShell === state) bridge.closeActiveShell("room_encrypted");
         return;
       }
-      const curEnc = bridge.encEntry(state.roomId);
-      if (!curEnc) {
+      const current = currentShellKey(bridge, state.roomId);
+      if (!current) {
         // Room has no usable RCK (e.g. key_stale): never emit plaintext.
         return;
       }
@@ -509,7 +512,9 @@ export function bridgeCmdShellOpen(bridge: any, args: any) {
               shellId: state.id,
               seq: state.outputSeq,
               enc: 1,
-              ct: encryptTextCt(curEnc.rck, chunk),
+              ct: encryptTextCt(current, JSON.stringify({
+                type: "shell.output", room: state.roomId, shellId: state.id, seq: state.outputSeq, data: chunk,
+              })),
             },
           },
           { essential: false },
@@ -534,7 +539,8 @@ export function bridgeCmdShellOpen(bridge: any, args: any) {
     }
     state.buffer += text;
     if (state.buffer.length > SHELL_BUFFER_MAX) {
-      state.buffer = state.buffer.slice(-SHELL_BUFFER_MAX);
+      const start = state.buffer.length - SHELL_BUFFER_MAX;
+      state.buffer = state.buffer.slice(start + (/[\uDC00-\uDFFF]/.test(state.buffer[start]) ? 1 : 0));
     }
     state.coalesceText += text;
     if (state.coalesceText.length >= 16384) flush();
@@ -581,66 +587,69 @@ export function bridgeCmdShellOpen(bridge: any, args: any) {
     finalize(-1, null);
   });
 
-  if (roomEncrypted) {
-    return {
-      shellId: state.id,
-      pty: state.pty,
-      shell: state.shell,
-      cwd: state.cwd,
-      cols: state.cols,
-      rows: state.rows,
-      buffer: "",
-      enc: 1,
-      bufferEnc: "",
-      seq: state.outputSeq,
-      reused: false,
-    };
-  }
-  return {
-    shellId: state.id,
-    pty: state.pty,
-    shell: state.shell,
-    cwd: state.cwd,
-    cols: state.cols,
-    rows: state.rows,
-    buffer: "",
-    seq: state.outputSeq,
-    reused: false,
-  };
+  return openShellStream(state, key, false);
 }
 
 export function bridgeCmdShellInput(bridge: any, args: any) {
-  const s = bridge.activeShell;
-  const sid = typeof args?.shellId === "string" ? args.shellId : "";
-  if (!s || s.closed || (sid && sid !== s.id)) {
+  const state: ActiveShellState | null = bridge.activeShell;
+  if (!state || state.closed || state.roomId !== bridge.roomId || args?.shellId !== state.id) {
     throw new RemoteError("not_found", "No active shell session");
   }
-  const roomEnc = bridge.isRoomEncrypted(s.roomId) || bridge.isRoomEncrypted(bridge.roomId);
-  let data: string;
-  if (s.encrypted || roomEnc) {
-    if (!s.encrypted) {
+  const { shellId, inputId, seq } = args;
+  const needsKey = state.encrypted || roomRequiresSealing(bridge, state.roomId);
+  let data: unknown;
+  if (needsKey) {
+    if (!state.encrypted) {
       bridge.closeActiveShell("room_encrypted");
       throw new RemoteError("unsupported", "Encrypted rooms do not support plaintext interactive shell");
     }
-    const enc = bridge.encEntry(s.roomId);
-    if (!enc || args?.enc !== 1 || typeof args?.ct !== "string") {
+    const key = currentShellKey(bridge, state.roomId);
+    if (!key || args.enc !== 1 || typeof args.ct !== "string" || args.data !== undefined) {
       throw new RemoteError("unsupported", "Encrypted shell requires encrypted input");
     }
-    const plain = decryptTextCt(enc.rck, args.ct);
-    if (plain === null) {
-      throw new RemoteError("bad_args", "Failed to decrypt shell input");
-    }
-    data = plain;
+    const invalid = () => new RemoteError("bad_args", "Failed to decrypt shell input");
+    if (args.ct.length > PROTOCOL.limits.shellPacketCtMax || Object.keys(args).length !== 5) throw invalid();
+    const raw = decryptTextCt(key, args.ct);
+    if (!raw) throw invalid();
+    let body: any;
+    try { body = JSON.parse(raw); } catch { throw invalid(); }
+    if (body?.type !== "shell.input" || body.room !== state.roomId || body.shellId !== shellId ||
+        body.inputId !== inputId || body.seq !== seq || Object.keys(body).length !== 6) throw invalid();
+    data = body.data;
   } else {
-    data = typeof args?.data === "string" ? args.data : "";
+    if (args.enc !== undefined || Object.keys(args).length !== 4) throw new RemoteError("bad_args");
+    data = args.data;
   }
-  if (!data) return { ok: true };
+  if (typeof data !== "string" || !data) throw new RemoteError("bad_args");
   if (data.length > SHELL_INPUT_MAX_CHARS) throw new RemoteError("bad_args", "Shell input exceeds maximum chunk size");
-  if (!s.proc || !s.proc.stdin || s.proc.stdin.destroyed || !s.proc.stdin.writable) {
-    throw new RemoteError("not_found", "Shell stdin is closed");
-  }
-  s.proc.stdin.write(data);
-  return { ok: true };
+  if (!Number.isSafeInteger(seq) || seq < 1 || typeof inputId !== "string" ||
+      state.inputStreams.get(inputId) !== seq) throw new RemoteError("session_switched");
+  const stdin = state.proc?.stdin;
+  if (!stdin || stdin.destroyed || !stdin.writable) throw new RemoteError("not_found", "Shell stdin is closed");
+  if (state.writing) throw new RemoteError("busy");
+  const accepted = { ok: true, shellId, inputId, seq };
+  state.inputStreams.set(inputId, seq + 1);
+  // Node accepts the bytes even when write returns false. Don't enqueue
+  // more while its pipe is blocked, and never retry those same bytes.
+  if (stdin.write(data)) return accepted;
+  state.writing = true;
+  return new Promise((resolve, reject) => {
+    const release = () => {
+      state.writing = false;
+      stdin.off("drain", drain);
+      stdin.off("close", closed);
+      stdin.off("error", closed);
+    };
+    const closed = () => { release(); reject(new RemoteError("result_unknown")); };
+    const drain = () => {
+      if (state.closed || bridge.activeShell !== state) return closed();
+      release();
+      resolve(accepted);
+    };
+    stdin.once("drain", drain);
+    stdin.once("close", closed);
+    stdin.once("error", closed);
+  });
 }
 
 export function bridgeCmdShellResize(bridge: any, args: any) {

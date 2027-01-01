@@ -9,6 +9,7 @@ import {
   createOutboxLoginGuard,
   OUTBOX_STORAGE_KEY,
   reconcileOutbox,
+  sameOutbox,
   createOutboxCancellationGuard,
   createOutboxReceipts,
   newOutboxOwner,
@@ -18,7 +19,7 @@ import {
   type OutboxState,
 } from "../pi/model/outbox.ts"
 import { CANCELED, discardLoginQueue, hasQueuedWork, noteQueuedWork, retiring, retryDiscardedQueues } from "./outboxCleanup.ts"
-import { QUEUE_SIGNAL, pendingSettlements, transactOutbox } from "./outboxDatabase.ts"
+import { QUEUE_SIGNAL, outboxConnection, pendingSettlements, queueRefresh, transactOutbox } from "./outboxDatabase.ts"
 import { roomDeviceId, rosterActive, type Device, type RoomInfo } from "./devices.ts"
 import { newDedupeKey, outboxStorage, safeStore } from "./relayHelpers.ts"
 import { newCid } from "./protocol.ts"
@@ -67,6 +68,7 @@ export function useRelayOutbox(args: UseRelayOutboxArgs) {
   }), [loginId])
   const [outboxState, setOutboxState] = useState<OutboxState>(EMPTY_OUTBOX)
   const [repairs] = useState(pendingSettlements)
+  const [connection] = useState(outboxConnection)
   const timer = useRef<number | null>(null)
   const attempts = useRef(0)
   const cancelRetry = useCallback(() => {
@@ -100,24 +102,31 @@ export function useRelayOutbox(args: UseRelayOutboxArgs) {
     cancelRetry()
     repairs.clear()
     activeLogin.current = ""
+    connection.close()
     pendingOutboxCancels.clear()
     // New sessions receive a new id, even if durable cleanup is blocked.
     void discardLoginQueue(loginId, relayId)
     outboxRef.current = EMPTY_OUTBOX
     setOutboxState(EMPTY_OUTBOX)
-  }, [loginId, relayId, pendingOutboxCancels, receipts, cancelRetry, repairs])
+  }, [loginId, relayId, pendingOutboxCancels, receipts, cancelRetry, repairs, connection])
 
-  const commitShared = useCallback(async function commit(action: OutboxAction | null, current?: () => boolean, migrate = false): Promise<OutboxState | null> {
+  const commitShared = useCallback(async function commit(action: OutboxAction | null, current?: () => boolean, mode?: "migrate" | "refresh"): Promise<OutboxState | null> {
     const started = generation.current
     const valid = () => !!loginId && activeLogin.current === loginId && started === generation.current && !retiring(loginId)
     if (!valid()) return null
+    const migrate = mode === "migrate"
     const pending = repairs.snapshot()
-    const result = await transactOutbox(loginId, relayId, () => valid() && (!current || current()), before => {
+    const passive = mode === "refresh" && !action && !pending.length
+    const result = await transactOutbox(loginId, relayId, () => valid() && (!current || current()), passive ? "read" : before => {
       let state = before
       for (const settlement of pending) state = reconcileOutbox(state, settlement, receipts)
       return reconcileOutbox(state, action, receipts)
-    }, migrate ? login.open() : null)
+    }, migrate ? login.open() : null, connection)
     if (!valid()) return null
+    // A receipt can arrive before a peer publishes its queued entry.
+    // If it applies, reconcile against the newest record inside a fresh
+    // write transaction. A passive read never writes its snapshot back.
+    if (passive && result && receipts.reconcile(result.state) !== result.state) return commit(null)
     if (!result) {
       // Explicit sends and retries need a new user action. A failed
       // cancellation already has a separate marker across tabs.
@@ -130,7 +139,7 @@ export function useRelayOutbox(args: UseRelayOutboxArgs) {
         // network write or reuse the snapshot read before a failed claim.
         timer.current = window.setTimeout(() => {
           timer.current = null
-          if (valid()) void commit({ type: "recover", now: Date.now(), error: recoveryMessage }, undefined, authedRef.current)
+          if (valid()) void commit({ type: "recover", now: Date.now(), error: recoveryMessage }, undefined, authedRef.current ? "migrate" : undefined)
         }, Math.min(15_000, 250 * 2 ** Math.min(count - 1, 6)))
       }
       return null
@@ -145,6 +154,7 @@ export function useRelayOutbox(args: UseRelayOutboxArgs) {
       changed()
     }
     if (migrate) loadingQueue.current = false
+    if (passive && sameOutbox(outboxRef.current, result.state)) return outboxRef.current
     // Other tabs can cancel or replace a failed queue entry while this
     // tab is reviewing its retry. Remove only obsolete local failures,
     // never a direct send or a bubble that a late receipt already settled.
@@ -158,24 +168,27 @@ export function useRelayOutbox(args: UseRelayOutboxArgs) {
     outboxRef.current = result.state
     setOutboxState(result.state)
     return result.state
-  }, [loginId, login, relayId, receipts, changed, setNotice, cancelRetry, repairs, recoveryMessage, authedRef, roomRef, dispatch])
+  }, [loginId, login, relayId, connection, receipts, changed, setNotice, cancelRetry, repairs, recoveryMessage, authedRef, roomRef, dispatch])
 
   useEffect(() => {
     activeLogin.current = loginId
+    window.addEventListener("pagehide", connection.close)
     return () => {
+      window.removeEventListener("pagehide", connection.close)
+      connection.close()
       activeLogin.current = ""
       generation.current = Symbol()
       cancelRetry()
       repairs.clear()
     }
-  }, [loginId, relayId, cancelRetry, repairs])
+  }, [loginId, relayId, cancelRetry, repairs, connection])
 
   useEffect(() => {
     if (!authed || !loginId) return
     void retryDiscardedQueues(loginId, relayId)
     let active = true
     loadingQueue.current = true
-    void commitShared({ type: "recover", now: Date.now(), error: recoveryMessage }, undefined, true).then(result => {
+    void commitShared({ type: "recover", now: Date.now(), error: recoveryMessage }, undefined, "migrate").then(result => {
       if (active && !result) loadingQueue.current = hasQueuedWork(loginId)
     })
     return () => { active = false }
@@ -195,11 +208,11 @@ export function useRelayOutbox(args: UseRelayOutboxArgs) {
 
   useEffect(() => {
     if (!loginId) return
-    const refresh = () => { void commitShared(null) }
+    const { refresh, close } = queueRefresh(() => commitShared(null, undefined, "refresh"))
     const onStorage = (event: StorageEvent) => {
       if (event.key === null || event.key === QUEUE_SIGNAL) refresh()
       if (authed && event.newValue && (event.key === OUTBOX_STORAGE_KEY || event.key === OUTBOX_DISCARD_KEY)) {
-        void commitShared(null, undefined, true)
+        void commitShared(null, undefined, "migrate")
       }
     }
     const up = () => { setBrowserOnline(true); refresh() }
@@ -220,6 +233,7 @@ export function useRelayOutbox(args: UseRelayOutboxArgs) {
     window.addEventListener("pageshow", visible)
     document.addEventListener("visibilitychange", visible)
     return () => {
+      close()
       window.removeEventListener("storage", onStorage)
       window.removeEventListener("online", up)
       window.removeEventListener("offline", down)

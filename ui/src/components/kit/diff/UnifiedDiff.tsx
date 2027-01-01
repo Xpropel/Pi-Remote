@@ -5,6 +5,7 @@ import { DIFF_CODE_TEXT, subId } from "./shared"
 import { tokenizeLines, type SyntaxLang, type SyntaxLine } from "./syntax"
 import { SyntaxTokens } from "./SyntaxHighlight"
 import type { DiffLine, DiffLineKind, DiffRow } from "./types"
+import { DiffSections } from "./DiffSections"
 import { UnmodifiedLinesBar } from "./UnmodifiedLinesBar"
 
 export interface UnifiedDiffProps extends Omit<ComponentPropsWithoutRef<"div">, "children"> {
@@ -62,6 +63,29 @@ export function UnifiedDiff({
   ...rest
 }: UnifiedDiffProps) {
   const tokens = useMemo(() => tokenizeRows(rows, lang), [rows, lang])
+  const render = (row: DiffRow, i: number) =>
+    row.kind === "fold" ? (
+      <UnmodifiedLinesBar
+        key={i}
+        count={row.count}
+        label={row.label}
+        variant={row.variant}
+        handle={row.handle}
+        forced={row.forced}
+        className={row.className}
+        data-cw-id={subId(rest, `fold-${i}`)}
+      />
+    ) : (
+      <DiffLineRow
+        key={i}
+        line={row}
+        tokens={tokens[i] ?? []}
+        lineNumbers={lineNumbers}
+        hoverMarker={hoverMarker}
+        wrap={wrap}
+        id={subId(rest, `line-${i}`)}
+      />
+    )
   return (
     <div
       data-slot="unified-diff"
@@ -70,30 +94,9 @@ export function UnifiedDiff({
       className={cn(DIFF_CODE_TEXT, "text-[color:var(--cw-pi-stream-fg,var(--cw-text))]", className)}
       {...rest}
     >
-      {rows.map((row, i) =>
-        row.kind === "fold" ? (
-          <UnmodifiedLinesBar
-            key={i}
-            count={row.count}
-            label={row.label}
-            variant={row.variant}
-            handle={row.handle}
-            forced={row.forced}
-            className={row.className}
-            data-cw-id={subId(rest, `fold-${i}`)}
-          />
-        ) : (
-          <DiffLineRow
-            key={i}
-            line={row}
-            tokens={tokens[i] ?? []}
-            lineNumbers={lineNumbers}
-            hoverMarker={hoverMarker}
-            wrap={wrap}
-            id={subId(rest, `line-${i}`)}
-          />
-        ),
-      )}
+      {rows.length > 512 && wrap && !hoverMarker && typeof IntersectionObserver !== "undefined"
+        ? <DiffSections rows={rows} lineNumbers={lineNumbers} render={render} />
+        : rows.map(render)}
     </div>
   )
 }

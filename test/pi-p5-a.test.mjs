@@ -4,14 +4,15 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { attentionItemsOf } from "../ui/src/relay/attention.ts"
-import { attributeSessionsAcrossDevices, mergeDeviceSessions, parseRooms } from "../ui/src/relay/devices.ts"
+import { mergeDeviceSessions, parseRooms } from "../ui/src/relay/devices.ts"
 import { paletteSessionsOf } from "../ui/src/pi/model/palette.ts"
 import { searchSessions } from "../ui/src/shell/searchModel.ts"
 import { bootViewOf, listLoadingOf, relayHostOf, connectingText } from "../ui/src/pi/model/boot.ts"
 import { cacheHitOf, gitBranchOf, gitBranchText, sessionModelLine } from "../ui/src/pi/model/sessionInfo.ts"
 import { sessionMenuOf, sessionMenuCountText, sessionMenuCrossDeviceOf, sessionMenuSubtitleOf, sessionDeleteRouteOf, PI_MENU_REASON } from "../ui/src/pi/model/sessionMenu.ts"
 import { highlightMatch, highlightPartOf } from "../ui/src/pi/model/highlightMatch.ts"
-import { sidebarSessionsOf, attentionWithOfflineDevices, otherAttentionCount, sessionCountsOf } from "../ui/src/pi/model/sidebarSource.ts"
+import { attentionTitledBySessions, sidebarRowForKey, sidebarSessionsOf, attentionWithOfflineDevices, otherAttentionCount, sessionCountsOf } from "../ui/src/pi/model/sidebarSource.ts"
+import { inboxViewOf, openInboxEntry } from "../ui/src/pi/model/inboxView.ts"
 import { sidebarGroups } from "../ui/src/pi/model/sidebarGroups.ts"
 import { liveRelayOf } from "../ui/src/pi/dev/fixtures/derive.ts"
 import { MOCK_NOW } from "../ui/src/pi/dev/fixtures/types.ts"
@@ -188,6 +189,11 @@ test("highlightMatch: case-insensitive, preserves original casing; returns null 
   assert.equal(highlightPartOf("a.b(c)", ".b("), ".b(", "metacharacters match literally")
 })
 
+test("highlightMatch preserves original file names around a longer lowercase expansion", () => {
+  assert.deepEqual(highlightMatch("İstanbul 📑 Index.ts 🐈", "index.ts"), { before: "İstanbul 📑 ", match: "Index.ts", after: " 🐈" })
+  assert.deepEqual(highlightMatch("notesİ📑", "İ"), { before: "notes", match: "İ", after: "📑" })
+})
+
 test("session-search: title match across all devices hits r-s1 and r-s10 with highlighted \"keyboard\"", async () => {
   const r = await load("session-search")
   const sessions = sidebarSessionsOf(r.devices, r.rooms, r.sessionsByDevice)
@@ -212,8 +218,8 @@ function menuInput(r, rowId, patch = {}) {
     deviceMode: r.deviceMode,
     deviceOnline: !!device?.online,
     onSelectedDevice: row.deviceId === r.selectedDeviceId,
-    // Matches SessionMenuContainer (P9 B): running -> device (session.purge+session.files) -> same-cwd online room -> reason
-    deleteRoute: sessionDeleteRouteOf(row, r.rooms, r.roomId, device, false),
+    // Device file access is independent of the current room.
+    deleteRoute: sessionDeleteRouteOf(row, r.rooms, device),
     ...patch,
   }
 }
@@ -245,15 +251,15 @@ test("sessionMenuOf: current session cannot be deleted or reopened; busy disable
   assert.equal(down.items.tree.reason, PI_MENU_REASON.hostDown)
 })
 
-test("sessionMenuOf: unloaded sessions use file commands (online, path, selected device); other/offline devices give distinct reasons", async () => {
+test("sessionMenuOf: unloaded sessions use file commands (online, selected device); other/offline devices give distinct reasons", async () => {
   const r = await load("session-menu")
   const s12 = sessionMenuOf(menuInput(r, "s12"))
   assert.equal(s12.items.open.disabled, false, "enable session")
-  assert.deepEqual(disabledKeys(s12), ["clone", "tree", "compact"], "rename/fork/export use file commands; delete targets same-cwd current room r-s1")
-  assert.deepEqual(menuInput(r, "s12").deleteRoute, { running: false, via: "room", roomId: "r-s1" })
+  assert.deepEqual(disabledKeys(s12), ["clone", "tree", "compact"], "rename/fork/export use file commands; delete targets the device")
+  assert.deepEqual(menuInput(r, "s12").deleteRoute, { running: false, via: "device" })
   const s7 = sessionMenuOf(menuInput(r, "s7"))
   assert.equal(s7.items.rename.reason, PI_MENU_REASON.otherDevice, "Mac Studio is not the selected device")
-  assert.equal(s7.items.delete.reason, PI_MENU_REASON.deleteNoRoom, "no online room in infra dir on Mac Studio")
+  assert.equal(s7.items.delete.reason, PI_MENU_REASON.otherDevice, "deletion cannot follow an unselected computer")
   const s8 = sessionMenuOf(menuInput(r, "r-s8"))
   assert.equal(s8.items.open.reason, PI_MENU_REASON.deviceOffline)
   assert.equal(s8.items.rename.reason, PI_MENU_REASON.deviceOffline)
@@ -304,7 +310,7 @@ test("sessionInfo: cache hit 87%, model line, get_git_branch reply (G11: { branc
   assert.equal(gitBranchOf("main"), null)
 })
 
-/* ---------------- B-1 cross-device attribution ---------------- */
+/* ---------------- Independent session copies on different computers ---------------- */
 
 const B1_FILE = "/home/x/.pi/agent/sessions/--workA--/2026-11-04T10-00-00.000Z_sess-b1.jsonl"
 function b1Device(id, name) {
@@ -314,75 +320,120 @@ function b1Entry(id, path, cwd = "/workA") {
   return { id, name: "DEEPSEED B1", firstMessage: "", path, cwd, messageCount: 4, sizeBytes: 10, updatedAt: 800, active: false, online: false }
 }
 
-test("B-1: session claimed by two devices keeps only the live-room device row (shadow row removed)", () => {
-  const devA = b1Device("dev-a", "UI Test Host A")
-  const devB = b1Device("dev-b", "UI Test Host B")
+test("a single live edit keeps unrelated rows, owning computer and the original authority", async () => {
+  const { prepareDeviceSessions } = await import("../ui/src/relay/devices.ts")
+  const device = { ...b1Device("studio", "Studio"), accessRevision: "first" }
+  const files = [b1Entry("from-disk", "/workA/old.jsonl"), b1Entry("other", "/workA/other.jsonl")]
+  const rooms = Array.from({ length: 250 }, (_, i) => ({
+    id: "s" + i, name: "Report " + i, deviceId: device.id, online: true, cwd: "/workA", createdAt: i + 1,
+  }))
+  const project = prepareDeviceSessions(device, files)
+  const before = project(rooms)
+  const next = project([rooms[1], { ...rooms[0], name: "Renamed" }, ...rooms.slice(2)])
+  assert.equal(next[0], before[1])
+  assert.equal(next[1].title, "Renamed")
+  assert.equal(before[0].title, "Report 0")
+  assert.ok(next.slice(2).every((row, i) => row === before[i + 2]))
+  assert.ok(next.every(row => row.deviceId === device.id && row.accessRevision === "first"))
+  const scoped = sidebarSessionsOf([device], rooms, { studio: files }, { deviceId: device.id, rows: next })
+  assert.ok(scoped.every((row, i) => row === next[i]))
+  const renewed = prepareDeviceSessions({ ...device, accessRevision: "replacement" }, files)(rooms)
+  assert.ok(renewed.every((row, i) => row !== before[i] && row.accessRevision === "replacement"))
+  assert.ok(before.every(row => row.accessRevision === "first"))
+})
+
+test("alias ambiguity, live title collisions and replacements are recomputed for unchanged rooms", async () => {
+  const { prepareDeviceSessions } = await import("../ui/src/relay/devices.ts")
+  const device = b1Device("studio", "Studio")
+  const file = { ...b1Entry("disk", B1_FILE), active: true, online: true, name: "From file" }
+  const a = { id: "live-a", deviceId: device.id, online: true, cwd: "/workA", createdAt: 1000 }
+  const b = { ...a, id: "live-b", createdAt: 2000 }
+  const project = prepareDeviceSessions(device, [file])
+  const [alone] = project([a])
+  assert.equal(alone.title, "From file")
+  const together = project([a, b])
+  assert.equal(together.length, 3)
+  assert.ok(together[0].title.startsWith("workA · "))
+  assert.notEqual(together[0].title, together[1].title)
+  assert.equal(together[0].path, undefined)
+  assert.equal(alone.title, "From file")
+  assert.deepEqual(project([a]), [alone])
+  assert.equal(project([{ ...a, clearedAt: 3 }])[0].path, undefined)
+  assert.equal(project([{ ...a, previewOnly: true }])[0].openable, false)
+})
+
+test("building a directory visits each live room a bounded number of times regardless of device count", () => {
+  const devices = Array.from({ length: 40 }, (_, i) => b1Device("pc-" + i, "Host " + i))
+  let reads = 0
+  const rooms = devices.map((device, index) => ({
+    get deviceId() { reads++; return device.id },
+    id: "shared", name: "Note " + index, online: true, cwd: "/workA",
+  }))
+  const list = sidebarSessionsOf(devices, rooms, {})
+  assert.deepEqual(list.map(r => [r.deviceId, r.title]), devices.map((d, i) => [d.id, "Note " + i]))
+  assert.ok(reads <= 4 * rooms.length, `read device ID ${reads} times for ${rooms.length} rooms`)
+})
+
+test("a copied Pi ID is selectable on each computer and only the actual process is openable", () => {
+  const devices = [b1Device("dev-a", "Studio"), b1Device("dev-b", "Laptop")]
   const room = { id: "sess-b1", label: null, cwd: "/workA", online: true, busy: false, viewers: 1, lastActivity: 900, deviceId: "dev-a" }
-  const sessionsByDevice = {
-    "dev-a": [b1Entry("sess-b1", B1_FILE)],
-    // Device B's session scan also sees the shared file, plus its own exclusive entry.
-    "dev-b": [b1Entry("sess-b1", B1_FILE), b1Entry("sess-b-only", "/home/x/.pi/agent/sessions/--workB--/2026-11-04T09-00-00.000Z_sess-b-only.jsonl", "/workB")],
+  const files = {
+    "dev-a": [{ ...b1Entry("sess-b1", B1_FILE), name: "Studio report" }],
+    "dev-b": [{ ...b1Entry("sess-b1", B1_FILE), name: "Laptop report" }, b1Entry("other", "/home/x/other.jsonl")],
   }
-  const rows = sidebarSessionsOf([devA, devB], [room], sessionsByDevice)
-  const claimed = rows.filter((r) => r.id === "sess-b1")
-  assert.equal(claimed.length, 1, "same session keeps only one row")
-  assert.equal(claimed[0].deviceId, "dev-a", "belongs to device A holding the live room")
-  assert.equal(claimed[0].openable, true, "retained row is the live row itself")
-  assert.equal(rows.find((r) => r.id === "sess-b-only").deviceId, "dev-b", "session exclusive to B is unaffected")
-  assert.equal(rows.length, 2)
-})
-
-test("B-1: live room id written as file path matches the other device's entry via embedded filename id", () => {
-  const devA = b1Device("dev-a", "UI Test Host A")
-  const devB = b1Device("dev-b", "UI Test Host B")
-  const room = { id: B1_FILE, label: null, cwd: "/workA", online: true, busy: false, viewers: 1, lastActivity: 900, deviceId: "dev-a" }
-  const rows = sidebarSessionsOf([devA, devB], [room], { "dev-a": [], "dev-b": [b1Entry("sess-b1", B1_FILE)] })
-  assert.equal(rows.length, 1, "B's stored row is removed, leaving only A's live row")
-  assert.equal(rows[0].deviceId, "dev-a")
-  assert.equal(rows[0].openable, true)
-})
-
-test("B-1: when both devices only have stored rows, input device order deterministically picks owner", () => {
-  const devA = b1Device("dev-a", "UI Test Host A")
-  const devB = b1Device("dev-b", "UI Test Host B")
-  const sessionsByDevice = { "dev-a": [b1Entry("sess-b1", B1_FILE)], "dev-b": [b1Entry("sess-b1", B1_FILE)] }
-  const ab = sidebarSessionsOf([devA, devB], [], sessionsByDevice)
-  assert.equal(ab.length, 1)
-  assert.equal(ab[0].deviceId, "dev-a")
-  const ba = sidebarSessionsOf([devB, devA], [], sessionsByDevice)
-  assert.equal(ba.length, 1)
-  assert.equal(ba[0].deviceId, "dev-b")
-})
-
-test("B-1: attributeSessionsAcrossDevices resolves only cross-device collisions; same-device and uncontested rows stay intact", () => {
-  const row = (id, deviceId, extra = {}) => ({ id, title: id, cwd: "/w", online: false, busy: false, viewers: 0, messageCount: 0, updatedAt: 0, openable: false, deviceId, ...extra })
-  const rows = [
-    row("sess-x", "dev-b", { path: "/s/2026_x_sess-x.jsonl" }), // stored row appears first
-    row("sess-x", "dev-a", { online: true, openable: true }), // live row appears later and still wins
-    row("sess-y", "dev-a"),
-    row("sess-y", "dev-a", { path: "/s/2026_y_sess-y.jsonl" }), // same device, same key: keep both (per-device merge owns deduplication)
-    row("sess-z", "dev-b"),
-  ]
-  const out = attributeSessionsAcrossDevices(rows)
-  assert.deepEqual(
-    out.map((r) => `${r.deviceId}:${r.id}`),
-    ["dev-a:sess-x", "dev-a:sess-y", "dev-a:sess-y", "dev-b:sess-z"],
-  )
-})
-
-test("B-1: command palette matches sidebar — same session appears once under live device", () => {
-  const devA = b1Device("dev-a", "UI Test Host A")
-  const devB = b1Device("dev-b", "UI Test Host B")
-  const room = { id: "sess-b1", label: null, cwd: "/workA", online: true, busy: false, viewers: 1, lastActivity: 900, deviceId: "dev-a" }
-  const sessions = paletteSessionsOf({
-    devices: [devA, devB],
-    rooms: [room],
-    sessionsByDevice: { "dev-a": [b1Entry("sess-b1", B1_FILE)], "dev-b": [b1Entry("sess-b1", B1_FILE)] },
-    attention: [],
-    currentRoomId: "",
+  const rows = sidebarSessionsOf(devices, [room], files)
+  assert.deepEqual(rows.map(r => [r.deviceId, r.id, r.openable]), [
+    ["dev-a", "sess-b1", true], ["dev-b", "sess-b1", false], ["dev-b", "other", false],
+  ])
+  assert.equal(sidebarRowForKey(devices, [room], files, "sess-b1"), null)
+  assert.equal(sidebarRowForKey(devices, [room], files, "other").deviceId, "dev-b")
+  assert.equal(sidebarRowForKey(devices, [room], files, "dev-b::sess-b1").title, "Laptop report")
+  const choices = paletteSessionsOf({
+    devices, rooms: [room], sessionsByDevice: files, currentRoomId: "sess-b1", currentDeviceId: "dev-b",
+    attention: [{ roomId: "sess-b1", kind: "waiting", deviceId: "dev-a" }], query: "report",
   })
-  const claimed = sessions.filter((s) => s.id === "sess-b1")
-  assert.equal(claimed.length, 1)
-  assert.equal(claimed[0].deviceId, "dev-a")
-  assert.equal(claimed[0].group, "UI Test Host A/workA")
+  assert.deepEqual(choices.map(r => [r.deviceId, r.title, r.group]), [
+    ["dev-b", "Laptop report", "Laptop/workA"], ["dev-a", "Studio report", "Studio/workA"],
+  ])
+  assert.equal(choices[1].marker, "waiting")
+  assert.notEqual(choices[0].marker, "waiting")
+})
+
+test("the device order never changes the owner of a stored copy or its keyboard shortcut", () => {
+  const a = b1Device("a", "One")
+  const b = b1Device("b::office", "Two")
+  const files = { [a.id]: [b1Entry("same", B1_FILE)], [b.id]: [b1Entry("same", B1_FILE)] }
+  for (const devices of [[a, b], [b, a]]) {
+    const rows = sidebarSessionsOf(devices, [], files)
+    assert.deepEqual(rows.map(r => r.deviceId), devices.map(d => d.id))
+    assert.deepEqual(sidebarRowForKey(devices, [], files, "b::office::same"), rows.find(r => r.deviceId === b.id))
+  }
+})
+
+test("an unloaded preview does not hide another computer's waiting dialog, title, folder or navigation", () => {
+  const devices = [b1Device("a", "One"), b1Device("b", "Two")]
+  const rooms = [
+    { id: "same", deviceId: "b", previewOnly: true, name: "Copy", online: true, cwd: "/copy" },
+    { id: "same", deviceId: "a", name: "Report", online: true, cwd: "/workA" },
+  ]
+  const entries = [{ key: "dialog:same:d", roomId: "same", deviceId: "a", kind: "waiting", subkind: "dialog", at: 20 }]
+  const sessions = sidebarSessionsOf(devices, rooms, {})
+  const snapshot = { currentRoomId: "same", rooms, selectedDevice: devices[1], dialogs: [], inbox: entries }
+  const attention = attentionTitledBySessions(attentionItemsOf(snapshot), sessions)
+  assert.deepEqual(attention.map(item => [item.deviceId, item.title]), [["a", "Report"]])
+  assert.equal(otherAttentionCount(attention, "same", "b"), 1)
+  const [section] = inboxViewOf({ entries, rooms, sessions, devices, now: 25 })
+  assert.equal(section.rows[0].title, "Report")
+  assert.match(section.rows[0].detail, /^workA/)
+  const calls = []
+  const relay = {
+    rooms, sessionDirectory: { devices, sessions }, selectedDeviceId: "b", roomId: "same",
+    selectDevice: id => calls.push(["device", id]),
+    selectRoom: (id, expected) => calls.push(["room", id, expected.deviceId]),
+    selectListedSession: row => calls.push(["file", row.id, row.deviceId]),
+  }
+  openInboxEntry(relay, entries[0])
+  assert.deepEqual(calls, [["device", "a"], ["room", "same", "a"]])
+  openInboxEntry(relay, { ...entries[0], deviceId: "third" })
+  assert.equal(calls.length, 2, "stale ledger entries cannot send a user into another computer")
 })

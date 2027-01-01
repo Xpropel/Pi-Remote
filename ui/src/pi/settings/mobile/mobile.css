@@ -17,8 +17,11 @@
   --sm-safe-bottom: 30px;
   --sm-usage-clay: #d97757;
 
+  /* Keep the page, its pinned search and its dialogs inside the visual
+     viewport when Android overlays the keyboard on the layout viewport. */
   position: fixed;
-  inset: 0;
+  inset: var(--kv-top, 0px) 0 auto;
+  height: var(--app-height, 100%);
   z-index: var(--cw-pi-z-popover);
   display: flex;
   flex-direction: column;
@@ -958,6 +961,17 @@
   grid-column: 1 / -1;
 }
 
+/* Let the two half-width cards share label, value and caption rows.
+   Older WebViews retain the wrapping column layout. */
+@supports (grid-template-rows: subgrid) {
+  [data-pi-settings-mobile] .sm-stats--bento > .sm-stat:is(:nth-child(2), :nth-child(3)) {
+    display: grid;
+    grid-row: span 3;
+    grid-template-rows: subgrid;
+    align-items: start;
+  }
+}
+
 [data-pi-settings-mobile] .sm-stat-hero-body {
   display: flex;
   align-items: flex-end;
@@ -965,8 +979,12 @@
   gap: 12px;
 }
 
+[data-pi-settings-mobile] .sm-stat-hero-body > div {
+  min-width: 0;
+}
+
 [data-pi-settings-mobile] .sm-stat-sparkline {
-  width: 112px;
+  width: min(42%, 112px);
   height: 36px;
   flex: none;
   overflow: visible;
@@ -990,6 +1008,7 @@
 
 [data-pi-settings-mobile] .sm-stat-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
   gap: 6px;
@@ -998,15 +1017,22 @@
   line-height: 1.3;
 }
 
-[data-pi-settings-mobile] .sm-stat-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+[data-pi-settings-mobile] .sm-stat-label,
+[data-pi-settings-mobile] .sm-stat-aside {
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+
+[data-pi-settings-mobile] .sm-stat-value {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 3px;
 }
 
 [data-pi-settings-mobile] .sm-stat-number {
-  display: inline-flex;
-  align-items: baseline;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   color: var(--st-text-1);
   font-size: 26px;
   font-weight: 650;
@@ -1020,20 +1046,20 @@
 }
 
 [data-pi-settings-mobile] .sm-stat-unit {
-  margin-left: 3px;
   color: var(--st-text-3);
   font-size: 12.5px;
   font-weight: 500;
 }
 
 [data-pi-settings-mobile] .sm-stat-aside {
-  color: var(--st-text-4);
+  color: var(--st-text-3);
   font-size: 12px;
+  line-height: 1.3;
   font-variant-numeric: tabular-nums;
 }
 
 [data-pi-settings-mobile] .sm-delta {
-  flex: none;
+  overflow-wrap: anywhere;
   font-size: 12px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
@@ -1164,6 +1190,11 @@
 }
 
 [data-pi-settings-mobile] .sm-heat-cell {
+  appearance: none;
+  padding: 0;
+  border: 0;
+  width: 100%;
+  min-width: 0;
   flex: 1;
   min-height: 0;
   border-radius: 2px;
@@ -1198,6 +1229,70 @@
 [data-pi-settings-mobile] .sm-heat-cell[data-hot] {
   border-radius: 2px;
   corner-shape: squircle;
+}
+
+[data-pi-settings-mobile] .sm-heat-cell[aria-pressed="true"],
+[data-pi-settings-mobile] .sm-heat-cell:focus-visible {
+  outline: 1.5px solid var(--st-text-1);
+  outline-offset: 1px;
+}
+
+[data-pi-settings-mobile] .sm-heat-detail {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) 44px;
+  align-items: stretch;
+  margin-top: 8px;
+}
+
+[data-pi-settings-mobile] .sm-heat-detail button {
+  display: grid;
+  place-items: center;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  appearance: none;
+  background: transparent;
+  color: var(--st-accent);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+[data-pi-settings-mobile] .sm-heat-detail button:disabled {
+  color: var(--st-text-3);
+}
+
+[data-pi-settings-mobile] .sm-heat-detail button:disabled svg {
+  opacity: .35;
+}
+
+[data-pi-settings-mobile] .sm-heat-detail button:active:not(:disabled) {
+  background: var(--st-tile-bg);
+}
+
+[data-pi-settings-mobile] .sm-heat-counts,
+[data-pi-settings-mobile] .sm-week-caption {
+  display: block;
+  color: var(--st-text-2);
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: center;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+[data-pi-settings-mobile] .usage-day-counts {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) minmax(0, .85fr);
+  gap: 8px;
+  color: var(--st-text-3);
+}
+
+[data-pi-settings-mobile] .usage-day-counts b {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--st-text-1);
 }
 
 [data-pi-settings-mobile] .sm-heat-foot {
@@ -1261,7 +1356,7 @@
 
 [data-pi-settings-mobile] .sm-week-label {
   flex: none;
-  width: 44px;
+  width: 96px;
   color: var(--st-text-4);
   font-variant-numeric: tabular-nums;
 }
@@ -1283,7 +1378,8 @@
 
 [data-pi-settings-mobile] .sm-week-value {
   flex: none;
-  width: 52px;
+  width: 68px;
+  overflow-wrap: anywhere;
   color: var(--st-text-3);
   text-align: right;
   font-variant-numeric: tabular-nums;
@@ -2451,8 +2547,9 @@
 /* ---------------- Config dialogs (mobile adaptation) ---------------- */
 
 [data-pi-settings-mobile] .settings-modal-backdrop {
-  position: fixed;
+  position: absolute;
   inset: 0;
+  container: settings-dialog / size;
   z-index: calc(var(--cw-pi-z-raised, 30) + 20);
   display: flex;
   align-items: flex-end;
@@ -2468,7 +2565,7 @@
   display: flex;
   flex-direction: column;
   width: min(500px, 100%);
-  max-height: min(88vh, 720px);
+  max-height: min(88vh, 720px, 100%);
   overflow: hidden;
   border: 1px solid var(--st-card-border);
   border-radius: var(--st-radius-card);
@@ -2490,6 +2587,7 @@
 [data-pi-settings-mobile] .settings-modal-titles {
   flex: 1;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 [data-pi-settings-mobile] .settings-modal-title {
@@ -2512,8 +2610,8 @@
   align-items: center;
   justify-content: center;
   flex: none;
-  width: 36px;
-  height: 36px;
+  width: var(--sm-touch);
+  height: var(--sm-touch);
   border: 0;
   border-radius: 10px;
   corner-shape: squircle;
@@ -2534,6 +2632,7 @@
   gap: 14px;
   padding: 16px;
   overflow-y: auto;
+  scroll-padding-block: 6px;
   overscroll-behavior: contain;
 }
 
@@ -2634,21 +2733,25 @@
 [data-pi-settings-mobile] .settings-modal-foot {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 8px;
-  padding: 12px 16px;
+  padding: 10px 12px;
   border-top: 1px solid var(--st-divider);
 }
 
 [data-pi-settings-mobile] .settings-modal-spacer {
-  flex: 1;
+  display: none;
 }
 
 [data-pi-settings-mobile] .settings-modal-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 40px;
-  padding: 0 14px;
+  min-height: var(--sm-touch);
+  min-width: var(--sm-touch);
+  height: auto;
+  padding: 3px 10px;
   border: 1px solid var(--st-control-border);
   border-radius: var(--st-radius-control);
   corner-shape: squircle;
@@ -2656,8 +2759,10 @@
   color: var(--st-text-1);
   font-size: 14px;
   font-weight: 500;
-  line-height: 1;
-  white-space: nowrap;
+  line-height: 1.25;
+  white-space: normal;
+  text-align: center;
+  overflow-wrap: anywhere;
 }
 
 [data-pi-settings-mobile] .settings-modal-btn:disabled {
@@ -2668,6 +2773,39 @@
   border-color: transparent;
   background: var(--st-switch-on);
   color: var(--st-switch-knob-on);
+}
+
+[data-pi-settings-mobile] .settings-modal-btn--danger:has(+ .settings-modal-spacer) {
+  /* Let a leading confirmation wrap without pushing Save off the edge. */
+  flex: 1 1 var(--sm-touch);
+  max-width: max-content;
+  margin-inline-end: auto;
+}
+
+@media (max-width: 460px) {
+  /* Speech settings have two extra actions. Keep Cancel and Save paired. */
+  [data-pi-settings-mobile] .settings-modal-foot:has(> button:nth-of-type(4)) {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* The visual viewport shrinks as the keyboard opens, even if the layout
+   viewport stays the same size. Leave room for the focused field. */
+@container settings-dialog (max-height: 340px) {
+  [data-pi-settings-mobile] .settings-modal-head { padding: 4px 12px }
+  [data-pi-settings-mobile] .settings-modal-titles {
+    max-height: var(--sm-touch);
+    overflow-y: auto;
+  }
+  [data-pi-settings-mobile] .settings-modal-body { padding-block: 8px }
+  [data-pi-settings-mobile] .settings-modal-feedback {
+    max-height: 25cqh;
+    padding: 5px 8px;
+    font-size: 12.5px;
+    line-height: 1.3;
+  }
+  [data-pi-settings-mobile] .settings-modal-foot { padding-block: 6px }
 }
 
 [data-pi-settings-mobile] .settings-modal-btn--danger {
@@ -3144,6 +3282,7 @@
 
 [data-pi-settings-mobile] .sm-main {
   padding-top: calc(var(--sm-topbar-h) + env(safe-area-inset-top, 0px) + 6px);
+  scroll-padding-top: calc(var(--sm-topbar-h) + env(safe-area-inset-top, 0px) + 6px);
 }
 
 [data-pi-settings-mobile] .sm-page {

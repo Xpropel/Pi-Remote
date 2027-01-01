@@ -36,18 +36,25 @@ const { LOG_DIR, DEFAULT_CONFIG, loadConfig, normalizeAccount } = require("./con
 const { RELAY_VERSION, send } = require("./wire");
 const { PAIR_FAIL_WINDOW_MS, requestSource } = require("./pairing");
 const { commandTimeoutMs, pruneDedupe } = require("./commands");
-const { normalizePlatform, normPath, cwdAllowed, cleanProjects, buildDeviceList } = require("./devices");
+const { normalizePlatform, normPath, cwdAllowed, cleanProjects, buildDeviceList, deviceCounts } = require("./devices");
 const { Rooms, shrinkImagesDeep } = require("./rooms");
-const { ackTrackerOf } = require("./acktrack");
+const { createAckTracker } = require("./acktrack");
+const { ContentKeys } = require("./contentKeys");
 const { MultiAccountCleanup } = require("./sessionCleanup");
 const { purgeSessions } = require("./purge");
 const { InboxStore } = require("./inbox");
 const { DeliveryReceipts } = require("./receipts");
+const { StorageMonitor, storageBacklog } = require("./storageStatus");
 const { ScheduleStore, ScheduleEngine } = require("./schedule");
 const { startLocalServer } = require("./local");
 const { recentViewerPressure } = require("./viewerFlow");
 const { startViewerServer } = require("./viewer");
 const { UsageBroker } = require("./usage");
+const { HostRequests } = require("./api/host");
+const { Operations } = require("./api/operations");
+const { ArchiveCache } = require("./sessionArchive");
+const { sharedTarget, localPolicy } = require("./accessChange");
+const { CatalogImports } = require("./catalogImports");
 const { EphemeralFileCache } = require("./fileCache");
 
 // Both directories are writable state. A separately configured accountsDir
@@ -99,7 +106,10 @@ function closeHttpServer(server) {
  */
 function startRelay(overrides = {}, onFatalChannel) {
   let dataDirLock = null;
-  let store;
+  /** @type {AccountIndex | undefined} */
+  let startupIndex;
+  /** @type {import("./store").Store | undefined} */
+  let startupStore;
   try {
     const config = { ...DEFAULT_CONFIG, ...overrides };
     require("./access").validateAccess(config);
@@ -128,19 +138,29 @@ function startRelay(overrides = {}, onFatalChannel) {
     const rooms = new Rooms(config);
     const devices = new Map();
     const index = new AccountIndex(config.accountsDir);
-    rooms.sessionLookup = (accountId, deviceId, sessionId) => {
-      try { return index.getSession(accountId, deviceId, sessionId); } catch { return null; }
+    startupIndex = index;
+    index.checkCredentials(normalizeAccount(config.accountId));
+    const localSharing = localPolicy(index, config);
+    rooms.sharedTarget = entry => sharedTarget(index, rooms, entry);
+    rooms.sessionPolicy = (accountId, deviceId) => index.sessionPolicy(accountId, deviceId);
+    // A scheduling decision needs the exact session generation. Only
+    // optional roster previews may fall back to an empty response.
+    rooms.sessionLookup = (accountId, deviceId, sessionId) => index.getSession(accountId, deviceId, sessionId);
+    rooms.sessionBatchLookup = (accountId, deviceId, ids) => {
+      try { return index.sessionCatalog(accountId, deviceId).readMany(ids); } catch { return new Map(); }
     };
+    rooms.deviceCounts = () => deviceCounts(index, devices, normalizeAccount(config.accountId));
     rooms.deviceSnapshot = (accountId) => {
       if (accountId === undefined) return buildDeviceList(index, devices, rooms, normalizeAccount(config.accountId));
       if (typeof accountId !== "string" || !accountId) return [];
       return buildDeviceList(index, devices, rooms, accountId);
     };
+    rooms.deviceProtectsFiles = deviceId => devices.get(deviceId)?.requiresSealedContent === true;
     rooms.deviceAccountOf = (deviceId) => (deviceId && devices.get(deviceId)?.accountId) || "";
     rooms.deviceConns = () => [...devices.values()].map((deviceRecord) => deviceRecord.conn).filter(Boolean);
     const activeDir = personalDataDir(config, index);
     if (activeDir !== config.dataDir) dataDirLock.push(...acquireDataDirLock(activeDir));
-    store = new RoomStore(activeDir, {
+    const store = new RoomStore(activeDir, {
       accountsDir: config.accountsDir,
       cacheSize: config.cacheSize,
       cacheTotalMaxBytes: config.cacheTotalMaxBytes,
@@ -151,9 +171,12 @@ function startRelay(overrides = {}, onFatalChannel) {
       cacheMaxBytes: config.cacheMaxBytes,
       flushIntervalMs: config.flushIntervalMs,
       persist: !!config.persistTranscripts,
+      prewarm: config.prewarm,
       maxRoomFileBytes: config.persistMaxRoomBytes,
     });
-    rooms.cleanup = new MultiAccountCleanup(config.accountsDir, normalizeAccount(config.accountId));
+    startupStore = store;
+    const cleanup = new MultiAccountCleanup(config.accountsDir, normalizeAccount(config.accountId));
+    rooms.cleanup = cleanup;
     rooms.bindStore(store);
     // Inbox ledger (design D section 1): stored under accountsDir as per-account inbox.json, metadata only;
     // prime all accounts so the first room_list after restart includes each account's restored unread entries.
@@ -167,21 +190,30 @@ function startRelay(overrides = {}, onFatalChannel) {
       if (rooms.cleanup.unavailable) return undefined;
       try {
         const row = index.getSession(entry.accountId, entry.deviceId, entry.roomId);
+        if (row?.deleted) return true;
         const at = entry.createdAt ?? entry.at;
-        return row?.deleted === true || (row?.clearedAt > 0 && Number.isFinite(at) && at < row.clearedAt);
+        const clearedAt = row?.clearedAt ?? 0;
+        return clearedAt > 0 && Number.isFinite(at) && at < clearedAt;
       } catch { return undefined; }
     };
-    rooms.receipts = new DeliveryReceipts(config.accountsDir, {
+    const receipts = new DeliveryReceipts(config.accountsDir, {
       isDeleted, deferSweep: true,
       onStateChange: (roomId, table) => {
         if (!rooms.shuttingDown && rooms.peek(roomId)?.finalFrames === table) rooms.broadcastRoomList();
       },
       onSaved: (roomId, table, acks) => rooms.acknowledgeReceipts(roomId, table, acks),
     });
-    const inboxStore = new InboxStore(config.accountsDir, { isDeleted });
+    rooms.receipts = receipts;
+    const inboxStore = new InboxStore(config.accountsDir, {
+      isDeleted: entry => {
+        const gone = isDeleted(entry);
+        if (gone !== false) return gone;
+        try { return !rooms.sharedTarget(entry).shared; } catch { return undefined; }
+      },
+    });
     inboxStore.primeAll();
     rooms.bindInbox(inboxStore);
-    const scheduleStore = new ScheduleStore(config.accountsDir, { isDeleted });
+    const scheduleStore = new ScheduleStore(config.accountsDir, { isDeleted, access: rooms.sharedTarget });
     scheduleStore.primeAll();
     const scheduleEngine = new ScheduleEngine({
       store: scheduleStore,
@@ -220,16 +252,39 @@ function startRelay(overrides = {}, onFatalChannel) {
     } catch {
       relayId = require("node:crypto").randomBytes(16).toString("hex");
     }
+    /** @type {ReturnType<typeof startViewerServer> | null} */
+    let viewer = null;
+    const metadata = () => ({
+      inbox: inboxStore,
+      preferences: viewer?.prefsStore,
+      receipts,
+      credentials: index.credentials,
+      schedules: scheduleStore,
+      cleanup,
+    });
+    const storage = new StorageMonitor(() => storageBacklog(metadata(), store.retryingRooms));
+    const host = new HostRequests({ config, devices, index });
+    const usageBroker = new UsageBroker({ index, devices, host });
+    // Both channels and the room list must consult a single tracker.
+    const ackTracker = createAckTracker();
     const relayContext = {
       relayId,
+      localPolicy: localSharing,
       index,
       devices,
       viewerPressure: () => recentViewerPressure(rooms.viewerBudget),
+      deviceListUnavailable: () => rooms.deviceCounts().unavailable,
       cachePressure: () => store.cachePressure(),
       pairCodes: new Map(),
       pairFailures: new Map(),
       startedAt: Date.now(),
-      usage: null,
+      storageStatus: () => storage.sample(),
+      credentialsPending: () => index.credentials.readPending,
+      ackTracker,
+      contentKeys: new ContentKeys(index, config, ackTracker),
+      host,
+      usage: usageBroker,
+      operations: new Operations(config.accountsDir),
       fileCache,
       instance: require("node:crypto").randomUUID(),
       ready: false,
@@ -238,26 +293,21 @@ function startRelay(overrides = {}, onFatalChannel) {
       viewerPort: 0,
       broadcastControllers: null,
     };
-    // Phase 4 T-1: room_list encReason derivation reads the account ackFp
-    // consensus from the same tracker the local/viewer channels reconcile on.
-    rooms.ackFpLookup = (accountId) => ackTrackerOf(relayContext).knownAckFp(accountId);
-    const usageBroker = new UsageBroker({ config, index, devices, rooms });
-    relayContext.usage = usageBroker;
+    rooms.ackFpLookup = accountId => ackTracker.knownAckFp(accountId);
+    rooms.archiveCache = new ArchiveCache();
+    rooms.catalogImports = new CatalogImports();
 
     return new Promise((resolve, reject) => {
       let pending = 2;
       let settled = false;
       let metadataTimer = null;
-      const metadata = () => ({
-        inbox: inboxStore,
-        preferences: viewer?.prefsStore,
-        receipts: rooms.receipts,
-        schedules: scheduleStore,
-        cleanup: { writePending: rooms.cleanup.dirty, readPending: rooms.cleanup.unavailable },
-      });
-      const unsaved = () => Object.entries(metadata()).filter(([, table]) => table?.writePending).map(([name]) => name);
-      relayContext.metadataPending = () => Object.values(metadata()).some(table => table?.readPending || table?.writePending);
+      const unsaved = () => Object.entries(metadata()).filter(([, table]) => table?.storageBacklog.writes).map(([name]) => name);
       const retryMetadata = () => {
+        storage.sample();
+        if (index.credentials.retry() && !rooms.shuttingDown) {
+          relayContext.contentKeys.resume(normalizeAccount(config.accountId));
+          rooms.broadcastRoomList();
+        }
         if (inboxStore.retryWrites()) {
           for (const room of rooms.map.values()) {
             if (room.online && inboxStore.restoredWaitingKeys(room.accountId, room.id).size) rooms.syncInboxDialogs(room);
@@ -267,10 +317,10 @@ function startRelay(overrides = {}, onFatalChannel) {
         rooms.receipts.retry((roomId, table, recovered) => rooms.recoveredReceipts(roomId, table, recovered));
         retryRemoved();
         viewer?.prefsStore.retryWrites();
+        storage.sample();
       };
       let evictTimer = null;
       let localWss = null;
-      let viewer = null;
       let localPort = 0;
       let viewerPort = 0;
 
@@ -295,11 +345,15 @@ function startRelay(overrides = {}, onFatalChannel) {
         });
         await Promise.all([
           viewer?.dispatches?.drain(),
+          rooms.catalogImports.close(),
           rooms.receipts.stopSweeping(),
           closeChannel(localWss), closeChannel(viewer?.wss),
           viewer?.lan.close(),
           closeHttpServer(localWss?.httpServer), closeHttpServer(viewer?.server),
         ]);
+        relayContext.host.close();
+        relayContext.operations.close();
+        rooms.archiveCache.clear();
         usageBroker.dispose();
         fileCache.dispose();
         rooms.dispose();
@@ -440,8 +494,9 @@ function startRelay(overrides = {}, onFatalChannel) {
       }
     });
   } catch (startError) {
-    return Promise.resolve(store?.close()).catch(error => log("Store cleanup failed:", error.message)).then(() => {
-      releaseDataDirLock(dataDirLock);
+    return Promise.resolve(startupStore?.close()).catch(error => log("Store cleanup failed:", error.message)).then(() => {
+      try { startupIndex?.release(); }
+      finally { releaseDataDirLock(dataDirLock); }
       throw startError;
     });
   }

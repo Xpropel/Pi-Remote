@@ -1,6 +1,6 @@
 /**
  * Pure helpers for `piRemote` runtime settings (`launcher`, `idleTimeoutMinutes`,
- * plus read-only `idleKillAt` / `managed` from room-level `get_settings`).
+ * plus read-only `idleKillAt` / `managed` from room-level `get_state`).
  *
  * Kept separate from `SETTINGS_WRITE_KEYS` because `piRemote.*` writes apply live
  * with `restartRequired: false` and must not enter the pending-restart overlay.
@@ -39,25 +39,18 @@ export function isValidIdleTimeoutMinutes(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= PI_REMOTE_IDLE_MAX_MINUTES
 }
 
-/**
- * Extract `settings.piRemote` from a `get_settings` reply (room-level or device-level fallback).
- * Returns null when the host omits `piRemote` (older extension / attach).
- */
-export function parsePiRemoteSettings(raw: unknown): PiRemoteSettings | null {
+/** Settings and live process state have separate owners. Runtime fields
+ * are meaningful only for an explicitly selected, connected room. */
+export function parsePiRemoteSettings(raw: unknown, roomState?: unknown): PiRemoteSettings | null {
   const doc = settingsDocumentOf(raw)
   const src = doc.piRemote
-  if (!isObject(src)) return null
-  const idleTimeoutMinutes = isValidIdleTimeoutMinutes(src.idleTimeoutMinutes)
-    ? src.idleTimeoutMinutes
-    : PI_REMOTE_IDLE_DEFAULT_MINUTES
-  const launcher: PiRemoteLauncher = isPiRemoteLauncher(src.launcher) ? src.launcher : "hidden"
-  const idleKillAt =
-    typeof src.idleKillAt === "number" && Number.isFinite(src.idleKillAt) && src.idleKillAt > 0
-      ? src.idleKillAt
-      : null
-  const managed = typeof src.managed === "boolean" ? src.managed : null
+  if (!isObject(src) || !isPiRemoteLauncher(src.launcher) || !isValidIdleTimeoutMinutes(src.idleTimeoutMinutes)) return null
+  const runtime = isObject(roomState) && isObject(roomState.piRemote) ? roomState.piRemote : null
+  const managed = typeof runtime?.managed === "boolean" ? runtime.managed : null
+  const idleKillAt = managed === true && typeof runtime?.idleKillAt === "number" &&
+    Number.isSafeInteger(runtime.idleKillAt) && runtime.idleKillAt > 0 ? runtime.idleKillAt : null
   return {
-    idleTimeoutMinutes, launcher, idleKillAt, managed,
+    idleTimeoutMinutes: src.idleTimeoutMinutes, launcher: src.launcher, idleKillAt, managed,
     ...(src.idleTimeoutLocked === true ? { idleTimeoutLocked: true } : {}),
     ...(src.launcherLocked === true ? { launcherLocked: true } : {}),
   }

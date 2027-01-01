@@ -1,11 +1,12 @@
 # Session Registry: Server-Side Index Layer Design
 
+> This note records the original index design. Current relay storage can retain transcripts according to the operator’s storage settings. See [personal protocol 5](../protocol/relay-sync.md) and [the data API](personal-data-api.md) for current behavior.
+
 > Index file layout is documented in `DOC/10-relay-backend.md` and `DOC/71-protocol-v4.md` (`accounts/admin` layout: `data/accounts/index.jsonl`, `data/accounts/admin/devices.jsonl`, `data/accounts/admin/sessions/<device>.jsonl`).
 
 > This document designs the **session management component**: the server stores only a three-tier `"account -> device -> session manifest"` index (KB-scale)
 > and **no longer stores any chat transcripts**; the single copy of conversation content lives on the local device.
-> The device and connection model is specified in `DOC/device-harness.md`, and transport details remain in `readyUI/data-interface.md`;
-> new frames are merged into that contract as they land.
+> The original device and connection model is described in `DOC/device-harness.md`. The corresponding frames are archived in `readyUI/data-interface.md`.
 
 ## 1. Why Change (Cost)
 
@@ -141,7 +142,7 @@ Device-level command allowlist (phase 1): `switch_session` / `new_session` / `fo
 **Error code enum** (added to contract for frontend branching):
 `no_device` (device never registered) / `device_offline` (registered but disconnected) / `device_no_active_session` / `session_not_found` (`sessionId` absent from manifest) / `manifest_stale` (dropped due to older `updatedAt`, log only).
 
-**`session_list` pagination/truncation**: when session count > `maxSessionsListed` (default 200, ordered by `updatedAt` descending), set `truncated:true` and let the frontend show `"Showing only the 200 most recent"`; device-side `full` frames truncate the same way (push newest first).
+**Session library paging.** Older viewers read the newest `maxSessionsListed` rows by default. With `session.pages` they can request a continuation. `session.changes` refreshes a previously read window. See the [personal data API](personal-data-api.md) for cursor invalidation, byte limits and complete upload rules.
 
 ## 6. Three Session States and UI Flow (Replaces "Offline Replay")
 

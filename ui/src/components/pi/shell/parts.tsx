@@ -1,15 +1,15 @@
 import {
-  useLayoutEffect,
   useRef,
   useState,
   type ChangeEvent,
   type ComponentProps,
   type KeyboardEvent,
   type ReactNode,
-  type RefObject,
 } from "react"
+import { useAnchorRect, type AAnchorRect } from "./useAnchorRect"
 import { cn } from "@/lib/utils"
-import { Button, GhostIconButton, type ButtonProps } from "@/components/kit"
+import { Button, type ButtonProps } from "@/components/kit/controls/Button"
+import { GhostIconButton } from "@/components/kit/controls/GhostIconButton"
 import { Eye, Search, X } from "@/components/kit/icons"
 import { usePiStatic } from "@/components/pi/shared/layers"
 import { t } from "../../../i18n/index.ts"
@@ -270,40 +270,4 @@ export function ASectionLabel({ children, className }: { children: ReactNode; cl
   return (
     <div className={cn("text-(length:--cw-text-sm) leading-(--cw-leading-sm) text-(--cw-pi-text-secondary)", className)}>{children}</div>
   )
-}
-
-export interface AAnchorRect {
-  left: number
-  top: number
-  width: number
-  height: number
-}
-
-/**
- * Static screenshot overlay positioning: measures the element matching selector inside PiRoot relative to container (fixed row heights unaffected by fonts).
- * Remeasures when container resizes.
- */
-export function useAnchorRect(containerRef: RefObject<HTMLElement | null>, selector: string): AAnchorRect | null {
-  const [rect, setRect] = useState<AAnchorRect | null>(null)
-  useLayoutEffect(() => {
-    const box = containerRef.current
-    if (!box) return
-    const scope: ParentNode = box.closest("[data-pi-root]") ?? document
-    const measure = () => {
-      const el = scope.querySelector(selector)
-      if (!el) return
-      const a = el.getBoundingClientRect()
-      const b = box.getBoundingClientRect()
-      setRect((prev) => {
-        const next = { left: a.left - b.left, top: a.top - b.top, width: a.width, height: a.height }
-        if (prev && prev.left === next.left && prev.top === next.top && prev.width === next.width && prev.height === next.height) return prev
-        return next
-      })
-    }
-    measure()
-    const ro = new ResizeObserver(measure)
-    ro.observe(box)
-    return () => ro.disconnect()
-  }, [containerRef, selector])
-  return rect
 }

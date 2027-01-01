@@ -43,7 +43,7 @@ try {
 const source = (path) => readFileSync(new URL(path, import.meta.url), "utf8")
 const viewport = source("../ui/src/mobile/useMobileViewport.ts")
 const indexHtml = source("../ui/index.html")
-const pkg = JSON.parse(source("../package.json"))
+const suite = JSON.parse(source("./suite.json"))
 
 test("breakpoints: desktop shell starts at 1024; <768 is phone, 768-1023 remains mobile shell", () => {
   assert.equal(MOBILE_SHELL_MAX, 1023)
@@ -210,7 +210,7 @@ test("viewport: zoom stays enabled, keeps cover + interactive-widget; test scrip
   assert.match(indexHtml, /viewport-fit=cover/)
   assert.match(indexHtml, /interactive-widget=resizes-content/)
   assert.doesNotMatch(indexHtml, /user-scalable=no|maximum-scale=1/)
-  assert.match(pkg.scripts.test, /test\/mobile\.test\.mjs/)
+  assert.ok(suite.parallel.includes("test/mobile.test.mjs"))
 })
 test("phone product mode checks new UI: safe area env(), 100vh -> 100dvh fallback, top bar / row height 52, 16px input, 240ms transition (P7 B2b)", () => {
   const piTheme = source("../ui/src/components/pi/shared/pi-theme.css")

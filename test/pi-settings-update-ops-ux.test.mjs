@@ -286,6 +286,29 @@ test("compactSystemOpLabelOf and compactSystemOpsSummaryOf: single-line compact 
   )
 })
 
+test("operations follow the reviewed computer and remember a manually dismissed reminder", async () => {
+  const { settingsOpsPanelId: panel } = await import("../ui/src/pi/settings/pages/settingsPiRestart.ts")
+  const available = id => ({ id, online: true, features: ["device.ops"], pairRef: id + "-registered" })
+  const devices = [available("a"), available("b")]
+  const relay = { authed: true, selectedDeviceId: "a", devices }
+  const closed = { scope: "visit", deviceId: null, reminder: 12 }
+  const manual = { ...closed, deviceId: "b", pairRef: "b-registered" }
+  assert.equal(panel(relay, "visit", 0, null), "a")
+  assert.equal(panel(relay, "visit", 12, closed), null)
+  assert.equal(panel(relay, "visit", 0, closed), null)
+  assert.equal(panel(relay, "visit", 13, closed), "a")
+  assert.equal(panel(relay, "visit", 13, manual), "b")
+  assert.equal(panel(relay, "new", 12, manual), "a")
+  assert.equal(panel({ ...relay, selectedDeviceId: null }, "visit", 13, null), null)
+  assert.equal(panel({ ...relay, selectedDeviceId: "gone" }, "visit", 13, null), null)
+  devices[0].online = false
+  assert.equal(panel(relay, "visit", 13, null), "a", "keep the restarting device mounted")
+  devices[1].pairRef = "replacement"
+  assert.equal(panel(relay, "visit", 13, manual), "a")
+  devices[0].features = []
+  assert.equal(panel(relay, "visit", 13, closed), null, "a reminder never falls back to an unrelated device")
+})
+
 test("settings Pi update and system ops wiring guards (including compact horizontal action bar)", () => {
   const sysOpsSrc = read("ui/src/pi/settings/pages/useSystemOps.ts")
   assert.match(sysOpsSrc, /notifySettingsPiRestarted/)
@@ -337,20 +360,21 @@ test("settings Pi update and system ops wiring guards (including compact horizon
 
   const modelSrc = read("ui/src/pi/settings/pages/ModelPage.tsx")
   const mobileModelSrc = read("ui/src/pi/settings/mobile/pages/ModelPage.tsx")
-  assert.match(modelSrc, /SettingsActionBar/)
+  assert.match(modelSrc, /<ModelCatalog/)
   assert.match(modelSrc, /SettingsActionButton/)
-  assert.match(mobileModelSrc, /MobileActionBar/)
+  assert.match(read("ui/src/pi/settings/pages/ModelCatalog.tsx"), /className="catalog-actions"/)
+  assert.match(mobileModelSrc, /<ModelCatalog/)
   assert.match(mobileModelSrc, /MobileActionButton/)
 
   const privacySrc = read("ui/src/pi/settings/pages/PrivacyPage.tsx")
   const mobilePrivacySrc = read("ui/src/pi/settings/mobile/pages/PrivacyPage.tsx")
-  assert.match(privacySrc, /SettingsActionBar/)
-  assert.match(privacySrc, /SettingsActionButton/)
-  assert.match(mobilePrivacySrc, /MobileActionBar/)
-  assert.match(mobilePrivacySrc, /MobileActionButton/)
+  for (const page of [privacySrc, mobilePrivacySrc]) assert.match(page, /<PrivacyActions /)
+  const actions = read("ui/src/pi/settings/pages/PrivacyTools.tsx")
+  assert.match(actions, /phone \? MobileActionBar : SettingsActionBar/)
+  assert.match(actions, /phone \? MobileActionButton : SettingsActionButton/)
 
   const devicesSrc = read("ui/src/pi/settings/pages/DevicesPage.tsx")
-  assert.match(devicesSrc, /initialAutoExpandedRef/)
+  assert.match(devicesSrc, /settingsOpsPanelId\(relay, scope, reminder, panel\)/)
   assert.match(devicesSrc, />\{t\("System operations"\)\}</)
 
   const mobileDevicesSrc = read("ui/src/pi/settings/mobile/pages/DevicesPage.tsx")

@@ -1,5 +1,6 @@
 import {
   Fragment,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -25,7 +26,7 @@ import { cn } from "@/lib/utils"
 import { composerBlockOf, composerButtonLabel } from "@/pi/model/composerButton"
 import { useComposerEnter } from "@/pi/headless/useComposerEnter"
 import { PiMenuCloseContext } from "./menuClose"
-import { nextComposerTextOverflow } from "./options"
+import { BLOCKED_PLACEHOLDER, FOLLOW_UP_PLACEHOLDER, nextComposerTextOverflow } from "./options"
 import { PiCMenu } from "./PiCMenu"
 import { PiComposerAssistMenu } from "./PiComposerMenu"
 import { ProviderIcon } from "./ProviderIcon"
@@ -61,14 +62,10 @@ const CHIP_TOUCH_44 =
 /** Composer state machine S0-S7 (design section 1.6; composerMachine.ts in product) */
 export type PiComposerState = "S0" | "S1" | "S2" | "S3" | "S4" | "S5" | "S6" | "S7"
 
-/** Default placeholder; non-defaults only use the three short strings from section 1.6 ("Queue while busy", "Input disabled", "Load on send"), with details in the status row below */
-export const FOLLOW_UP_PLACEHOLDER = t("Continue asking…")
-/** S7 and approval-blocked placeholder */
-export const BLOCKED_PLACEHOLDER = t("Input disabled")
-
 /** Max input height (ComposerCard.tsx INPUT_MAX_HEIGHT_PHONE / INPUT_MAX_HEIGHT); scrolls inside beyond this */
 const INPUT_MAX_PHONE = 132
 const INPUT_MAX_DESKTOP = 200
+const NATIVE_AUTO_SIZE = typeof CSS !== "undefined" && CSS.supports("field-sizing", "content")
 /** Max slash / @ menu height: 288 inside visual viewport with mobile keyboard open, 360 on desktop (design slash-menu) */
 const ASSIST_MAX_PHONE = 288
 const ASSIST_MAX_DESKTOP = 360
@@ -207,6 +204,7 @@ export interface PiFollowUpComposerProps extends Omit<ComponentProps<"div">, "ch
   modelSlot?: ReactNode
   /** Trailing helper button such as dictation (P4 interactive; zero DOM change when omitted) */
   voiceSlot?: ReactNode
+  voiceLanguage?: string
   /** v1.2 (D-08): answerable approval card waiting for response (see PiComposerDock.blockedBy) */
   blockedBy?: "approval" | null
   /** v1.2 (D-02): reason shown when keyboard is open; placed on the first line of the upper layer (13px, secondary, single-line truncate, above mention chips) */
@@ -291,6 +289,7 @@ export function PiFollowUpComposer({
   plusOpen,
   modelSlot,
   voiceSlot,
+  voiceLanguage,
   blockedBy,
   topNote,
   static: staticProp,
@@ -392,7 +391,6 @@ export function PiFollowUpComposer({
     under.scrollTop = el.scrollTop
     under.scrollLeft = el.scrollLeft
   }
-  useLayoutEffect(syncPills)
   // P6.3 (design section 4.2 item 7): with mobile keyboard open (menusAsSheet false), + / model render as a popover above input (KeyboardMenu) without stealing focus;
   // when keyboard closes, return to container sheet. Desktop stays anchored menu (PiCMenu).
   const popoverMenus = !isStatic && phone && !sheetMenus
@@ -417,18 +415,25 @@ export function PiFollowUpComposer({
   const measureRef = useRef<HTMLSpanElement>(null)
   const composingRef = useRef(false)
   const singleControlsReserveRef = useRef(260)
-  const valueRef = useRef(value)
-  valueRef.current = value
   const [textOverflow, setTextOverflow] = useState(false)
-  const contentTwoLayer = value.includes("\n") || images.length > 0 || mentionList.length > 0
+  const multiline = value.includes("\n")
+  const probeText = multiline ? null : value
+  const contentTwoLayer = multiline || images.length > 0 || mentionList.length > 0
   // Mobile stays two-layer (same as Cursor mobile): on 390px, a single-line pill with "model · thinking" leaves room for only two chars of placeholder;
   // only S7 / approval block (model selector hidden, empty bottom row) stays single-line.
   // Desktop expands to two layers only when text overflows single-line width, contains newlines, or has attachments/mentions -- focusing alone never expands.
   const twoLayer = (phone && !hideModel) || layered || contentTwoLayer || (!isStatic && textOverflow)
+  const valueRef = useRef(value)
   const twoLayerRef = useRef(twoLayer)
-  twoLayerRef.current = twoLayer
+  useLayoutEffect(() => {
+    valueRef.current = value
+    twoLayerRef.current = twoLayer
+  }, [value, twoLayer])
+  useLayoutEffect(syncPills, [inlineMentions.length, twoLayer, value])
 
-  const syncOverflow = () => {
+  // Observe a stable set of nodes across keystrokes. Snapshot both the DOM
+  // and the committed draft before queuing the state updater.
+  const syncOverflow = useCallback(() => {
     if (isStatic || phone) return
     const root = rootRef.current
     const el = inputRef.current
@@ -437,29 +442,34 @@ export function PiFollowUpComposer({
       setTextOverflow(false)
       return
     }
+    // A multi-line draft is already expanded. Keep that state while the
+    // first single-line measurement after deleting a newline is pending.
+    const text = valueRef.current
+    if (!text || text.includes("\n")) {
+      setTextOverflow(!!text)
+      return
+    }
+    const single = !twoLayerRef.current
     const rootWidth = root.clientWidth
-    if (!twoLayerRef.current && rootWidth > 0 && el.clientWidth > 0) {
+    if (single && rootWidth > 0 && el.clientWidth > 0) {
       singleControlsReserveRef.current = rootWidth - el.clientWidth
     }
     const singleSlotWidth =
-      !twoLayerRef.current && el.clientWidth > 0
+      single && el.clientWidth > 0
         ? el.clientWidth
         : Math.max(80, rootWidth - singleControlsReserveRef.current)
     const textWidth = probe.scrollWidth
+    const composing = composingRef.current
     setTextOverflow((prev) =>
-      nextComposerTextOverflow({
-        prev,
-        value: valueRef.current,
-        textWidth,
-        singleSlotWidth,
-        composing: composingRef.current,
-      }),
+      nextComposerTextOverflow({ prev, value: text, textWidth, singleSlotWidth, composing }),
     )
-  }
+  }, [isStatic, phone])
 
   useLayoutEffect(() => {
-    syncOverflow()
-  }, [isStatic, phone, value, model.name, model.thinking, btn.ghostStop])
+    // Both empty and multi-line drafts keep the probe empty, so changing
+    // between them need not produce a resize event.
+    if (typeof ResizeObserver === "undefined" || !probeText) syncOverflow()
+  }, [syncOverflow, probeText, twoLayer, model.name, model.thinking, btn.ghostStop])
 
   useLayoutEffect(() => {
     const root = rootRef.current
@@ -467,7 +477,7 @@ export function PiFollowUpComposer({
     const ro = new ResizeObserver(() => {
       syncOverflow()
       const el = inputRef.current
-      if (el && twoLayerRef.current) {
+      if (!NATIVE_AUTO_SIZE && el && twoLayerRef.current) {
         const prevScroll = el.scrollTop
         el.style.height = ""
         el.style.height = `${el.scrollHeight}px`
@@ -475,8 +485,10 @@ export function PiFollowUpComposer({
       }
     })
     ro.observe(root)
+    if (measureRef.current) ro.observe(measureRef.current)
+    if (inputRef.current) ro.observe(inputRef.current)
     return () => ro.disconnect()
-  }, [isStatic, phone])
+  }, [isStatic, phone, syncOverflow])
 
   // Desktop + / model anchored menus float MENU_GAP above the box top like slash / @ menus instead of overlapping border or input:
   // Radix measures sideOffset from the trigger, so add the trigger-top to box-top distance (in two-layer mode the trigger is in the lower row).
@@ -494,7 +506,7 @@ export function PiFollowUpComposer({
   // Two-layer mode auto-grows with content (max 132 / 200, scrolls inside beyond that); single-line mode stays one row
   useLayoutEffect(() => {
     const el = inputRef.current
-    if (isStatic || !el) return
+    if (isStatic || !el || NATIVE_AUTO_SIZE) return
     const prevScroll = el.scrollTop
     el.style.height = ""
     if (twoLayer) {
@@ -554,6 +566,7 @@ export function PiFollowUpComposer({
     setVoiceError("")
     hapticImpact("light")
     const session = startVoiceRecognition({
+      lang: voiceLanguage,
       onInterim: (interim) => setVoiceInterim(interim),
       onLevel: (level) => setVoiceLevel(Math.max(0, Math.min(1, level))),
       onError: (code) => showVoiceError(code),
@@ -893,22 +906,19 @@ export function PiFollowUpComposer({
           inputText(variant),
           reasonHint ? "placeholder:text-[color:var(--cw-pi-text-secondary,var(--cw-text-3))]" : "placeholder:text-(--cw-text-4)",
           // Single-line pill input is only one line high (22): add 11px top/bottom padding offset by negative margin for a 44px tap target (section 4.4) without changing pill height or text position
-          twoLayer ? "overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" : "-my-[11px] overflow-hidden py-[11px]",
+          twoLayer ? "[field-sizing:content] min-h-[1lh] overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" : "-my-[11px] overflow-hidden py-[11px]",
           disabled && "cursor-not-allowed",
         )}
         style={{ maxHeight: twoLayer ? (phone ? INPUT_MAX_PHONE : INPUT_MAX_DESKTOP) : undefined }}
       />
-      <span
-        ref={measureRef}
-        aria-hidden="true"
-        data-slot="pi-composer-measure"
-        className={cn(
-          "pointer-events-none invisible absolute top-0 left-0 block h-0 w-0 overflow-hidden p-0 whitespace-pre",
-          inputText(variant),
-        )}
-      >
-        {value}
-      </span>
+      {!phone && (
+        <span aria-hidden="true" className="pointer-events-none invisible absolute top-0 left-0 block h-0 w-0 overflow-hidden">
+          <span ref={measureRef} data-slot="pi-composer-measure"
+            className={cn("block w-max p-0 whitespace-pre", inputText(variant))}>
+            {probeText}
+          </span>
+        </span>
+      )}
     </div>
   )
 

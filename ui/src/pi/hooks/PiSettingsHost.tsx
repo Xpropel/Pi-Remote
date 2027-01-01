@@ -12,32 +12,28 @@
  * to avoid side effects in screenshots. Shortcuts yield completely while Settings is open (page handles recording/validation).
  */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
-import "@fontsource-variable/inter/wght.css"
-import "@fontsource-variable/geist/wght.css"
-import "@fontsource/jetbrains-mono/400.css"
-import "@fontsource/jetbrains-mono/500.css"
+import { useAppearance } from "./useAppearance"
 import { PiPrivacyProvider, PiSendKeyProvider } from "@/pi/headless"
 import { PiSettingsShortcutsProvider } from "./usePiShellShortcuts.ts"
 import { modelRowsOf, thinkingSegmentsOf } from "@/pi/model/models"
-import { openSessionRow, sidebarSessionsOf } from "@/pi/model/sidebarSource"
+import { openSessionRow } from "@/pi/model/sidebarSource"
 import {
-  appearanceAttrsOf,
   browserShortcutHintOf,
   defaultDevicePickOf,
   notificationAwayOk,
-  PI_APPEARANCE_ATTRS,
   notificationGateOf,
   shortcutBlockedByFocus,
   shortcutBlockedByOverlay,
   shortcutHasStrongModifier,
   shortcutHitOf,
+  shortcutIndex,
   titleCompletionEnabled,
   titleWaitingCountOf,
 } from "@/pi/model/settingsHost"
 import { piPlatformOf } from "@/pi/model/shortcuts"
 import { focusKindOf } from "@/pi/hooks/usePiShortcuts"
 import { useCompletionNotice, useWaitingNotice } from "@/pi/hooks/useCompletionNotice"
-import { useAndroidLiveUpdate } from "@/pi/hooks/useAndroidLiveUpdate"
+import { LiveDetailContext, useAndroidLiveUpdate } from "@/pi/hooks/useAndroidLiveUpdate"
 import { usePiSettingsPrefs } from "@/pi/hooks/usePiSettingsPrefs"
 import { toggleSidebarOrDrawer } from "@/pi/hooks/useSidebarDrawer"
 import { sidebarSessionKeyOf } from "@/pi/sidebar/model.ts"
@@ -49,8 +45,7 @@ import { useCompletionSound } from "@/chat/composer/sound"
 import type { PiUi, PiUiActions } from "@/pi/hooks/usePiUiState"
 import type { Relay } from "@/relay/useRelay"
 import { attentionItemsOf, attentionWaitingCountOf } from "@/relay/attention"
-import { settingsRoomReady } from "@/pi/settings/pages/settingsWrite.ts"
-import { SETTINGS_CONTENT_WIDTH_DEFAULT, type SettingsPrefs } from "@/pi/settings/types.ts"
+import type { SettingsPrefs } from "@/pi/settings/types.ts"
 import { t, tpl } from "../../i18n/index.ts"
 
 /* ------------------------------------------------------------------ */
@@ -203,7 +198,7 @@ function toggleThinkingBlocks(): boolean {
 
 function openAdjacentSession(ctx: ShortcutContext, delta: -1 | 1): boolean {
   const { relay, act } = ctx
-  const rows = sidebarSessionsOf(relay.devices, relay.rooms, relay.sessionsByDevice)
+  const rows = relay.sessionDirectory.sessions
   if (!rows.length) return false
   const current = rows.findIndex((row) => row.id === relay.roomId && (row.deviceId ?? null) === relay.selectedDeviceId)
   const index = current < 0 ? (delta > 0 ? -1 : 0) : current
@@ -337,6 +332,7 @@ function useShortcutDispatch(options: {
     latest.current = { relay, ui, act, prefs, sidebar, keyboardOpen }
   })
   const platform = useMemo(() => piPlatformOf(typeof navigator === "undefined" ? null : navigator), [])
+  const bindings = useMemo(() => shortcutIndex(prefs.shortcuts, platform), [prefs.shortcuts, platform])
   /** Browser-reserved key hint: shown at most once per combo per session. */
   const hinted = useRef(new Set<string>())
 
@@ -358,7 +354,7 @@ function useShortcutDispatch(options: {
           keyCode: event.keyCode,
           repeat: event.repeat,
         },
-        platform,
+        platform, bindings,
       )
       if (!hit) return
       // Settings / menus / dialogs / palette own the keyboard when open; bare keys also belong to the input when mobile keyboard is open.
@@ -386,7 +382,7 @@ function useShortcutDispatch(options: {
     }
     window.addEventListener("keydown", onKeyDown)
     return () => window.removeEventListener("keydown", onKeyDown)
-  }, [enabled, platform])
+  }, [enabled, platform, bindings])
 }
 
 /* ------------------------------------------------------------------ */
@@ -437,51 +433,6 @@ function useAttentionState(relay: Relay): { waiting: number; waitingKeys: readon
 /* Host component                                                      */
 /* ------------------------------------------------------------------ */
 
-function useApprovalPolicySync(relay: Relay, prefs: SettingsPrefs, enabled: boolean): void {
-  const effectiveScope =
-    prefs.approvalScope === "full" && !prefs.approvalUnlockHighRisk ? "workspace" : prefs.approvalScope
-  const allowlistKey = JSON.stringify(prefs.approvalUseAllowlist ? prefs.approvalAllowlist : [])
-  const canSync =
-    enabled &&
-    settingsRoomReady({
-      authed: relay.authed,
-      browserOnline: relay.browserOnline,
-      online: relay.online,
-      roomId: relay.roomId,
-      lazySession: relay.lazySession,
-    }) &&
-    typeof relay.runCommand === "function"
-
-  const runCommand = relay.runCommand
-  const revision = relay.rooms.find(room => room.id === relay.roomId)?.hostRevision
-  const sent = useRef(new Map<string, { policy: string }>())
-  const notify = relay.notify
-  useEffect(() => {
-    if (!relay.authed) sent.current.clear()
-    const live = new Set(relay.rooms.map(room => room.hostRevision))
-    for (const tag of sent.current.keys()) if (!live.has(tag)) sent.current.delete(tag)
-  }, [relay.authed, relay.rooms])
-  useEffect(() => {
-    if (!canSync || !relay.roomId || typeof runCommand !== "function") return
-    const allowlist = JSON.parse(allowlistKey) as string[]
-    // A preference write is not a metadata read. Do not send another
-    // copy simply because a user looked at this running session again.
-    const current = { policy: JSON.stringify([effectiveScope, allowlist]) }
-    if (revision && sent.current.get(revision)?.policy === current.policy) return
-    if (revision) sent.current.set(revision, current)
-    let active = true
-    void runCommand("set_approval_policy", { scope: effectiveScope, allowlist }, relay.roomId)
-      .catch((error: unknown) => {
-        if (revision && sent.current.get(revision) !== current) return
-        if (revision) sent.current.delete(revision)
-        if (active && (error as { code?: unknown } | null)?.code !== "unknown_command") {
-          notify(t("Approval settings were not confirmed. Check them before continuing."), "warn")
-        }
-      })
-    return () => { active = false }
-  }, [canSync, runCommand, relay.roomId, revision, effectiveScope, allowlistKey, notify])
-}
-
 export interface PiSettingsHostProps {
   relay: Relay
   ui: PiUi
@@ -507,13 +458,13 @@ export function PiSettingsHost({
   children,
 }: PiSettingsHostProps) {
   const prefs = usePiSettingsPrefs()
+  useAppearance(ui, act, prefs)
   const gate = useMemo(() => notificationGateOf(prefs), [prefs])
   const attention = useAttentionState(relay)
   const waiting = attention.waiting
   const away = usePageAway()
 
   useDefaultDeviceSelection(relay, prefs, defaultDevice)
-  useApprovalPolicySync(relay, prefs, relay.authed)
   useShortcutDispatch({ relay, ui, act, prefs, enabled: shortcuts, keyboardOpen })
 
   // Four notification consumers: disabled prefs suppress notices; privacyMode keeps session text out of the title.
@@ -538,7 +489,7 @@ export function PiSettingsHost({
     onlyWhenAway: gate.onlyWhenAway,
   })
   useCompletionNotice(relay, { gate, enabled: notifications })
-  useAndroidLiveUpdate(relay, notifications)
+  const liveDetails = useAndroidLiveUpdate(relay, notifications, gate.privacy)
   // Waiting notices: newly appearing waiting entries -> in-app notice + sound (still gated by toggles / only-when-away / always);
   // build baseline only after connecting and receiving roster/ledger so items already pending at load do not fire.
   useWaitingNotice(relay, {
@@ -549,70 +500,12 @@ export function PiSettingsHost({
     ready: relay.authed,
   })
 
-  // Sync host theme when prefs.appearanceTheme changes (reset, import, or cross-tab sync).
-  const prevAppearanceTheme = useRef(prefs.appearanceTheme)
-  useEffect(() => {
-    if (prevAppearanceTheme.current === prefs.appearanceTheme) return
-    prevAppearanceTheme.current = prefs.appearanceTheme
-    if (ui.prefs.theme !== prefs.appearanceTheme) {
-      act.setPref("theme", prefs.appearanceTheme)
-    }
-  }, [prefs.appearanceTheme, ui.prefs.theme, act])
-
-  // Reduce motion (settings v2 pref -> app root): mirror the pref onto <html> so the
-  // pi-theme.css kill switch keyed on [data-pi-reduced-motion="on"] stills the whole app,
-  // not just the settings subtree. prefs come from usePiSettingsPrefs above, so toggling
-  // the Appearance setting lands here on the same frame it is written. The JS gates read
-  // the same pref through useReducedMotion (OR with the OS preference).
-  useLayoutEffect(() => {
-    const el = document.documentElement
-    if (prefs.reducedMotion) el.setAttribute("data-pi-reduced-motion", "on")
-    else el.removeAttribute("data-pi-reduced-motion")
-    return () => {
-      if (el.getAttribute("data-pi-reduced-motion") === "on") el.removeAttribute("data-pi-reduced-motion")
-    }
-  }, [prefs.reducedMotion])
-
-  // Mirror appearance attrs (accent / font size / density / UI font) onto <html>: pi-theme.css §5 updates tokens by attribute
-  // so portaled menus, sidebar, and settings update together; default values omit the attribute
-  const { accent, fontSize, density, uiFont } = prefs
-  useLayoutEffect(() => {
-    const el = document.documentElement
-    const attrs = appearanceAttrsOf({ accent, fontSize, density, uiFont })
-    for (const name of PI_APPEARANCE_ATTRS) {
-      const value = attrs[name]
-      if (value) el.setAttribute(name, value)
-      else el.removeAttribute(name)
-    }
-    return () => {
-      for (const name of PI_APPEARANCE_ATTRS) el.removeAttribute(name)
-    }
-  }, [accent, fontSize, density, uiFont])
-
-  // Apply monospace font and content width globally: defaults are JetBrains Mono / 860px; overrides sync to <html> and CSS var
-  const { monoFont, contentWidth } = prefs
-  useLayoutEffect(() => {
-    const el = document.documentElement
-    if (monoFont === "system") el.setAttribute("data-pi-mono-font", "system")
-    else el.removeAttribute("data-pi-mono-font")
-    if (contentWidth !== SETTINGS_CONTENT_WIDTH_DEFAULT) {
-      el.setAttribute("data-pi-content-width", "custom")
-      el.style.setProperty("--cw-pi-user-content-w", `${contentWidth}px`)
-    } else {
-      el.removeAttribute("data-pi-content-width")
-      el.style.removeProperty("--cw-pi-user-content-w")
-    }
-    return () => {
-      el.removeAttribute("data-pi-mono-font")
-      el.removeAttribute("data-pi-content-width")
-      el.style.removeProperty("--cw-pi-user-content-w")
-    }
-  }, [monoFont, contentWidth])
-
   return (
     <PiPrivacyProvider value={gate.privacy}>
       <PiSendKeyProvider value={prefs.sendKey}>
-        <PiSettingsShortcutsProvider value={shortcuts}>{children}</PiSettingsShortcutsProvider>
+        <LiveDetailContext.Provider value={liveDetails}>
+          <PiSettingsShortcutsProvider value={shortcuts}>{children}</PiSettingsShortcutsProvider>
+        </LiveDetailContext.Provider>
       </PiSendKeyProvider>
     </PiPrivacyProvider>
   )

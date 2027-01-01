@@ -10,7 +10,7 @@ import {
   archiveKeysOf,
   createPurgedSessionTable,
   fallbackSessionOf,
-  parseSessionRemoved,
+  parseSessionUpdate,
   purgedIdsOf,
   rememberPurgedSessions,
   removalTargetOf,
@@ -25,29 +25,26 @@ const read = (p) => fs.readFileSync(new URL(`../ui/src/${p}`, import.meta.url), 
 const room = (id, extra = {}) => ({ id, label: null, name: null, firstMessage: null, cwd: `/w/${id}`, online: true, busy: false, viewers: 1, lastActivity: 1, deviceId: "mac", ...extra })
 const session = (id, extra = {}) => ({ id, updatedAt: 1, ...extra })
 
-describe("parseSessionRemoved: frame validation", () => {
-  test("valid frame: non-empty deviceId, deduplicated ids preserving order", () => {
-    assert.deepEqual(parseSessionRemoved({ deviceId: "mac", ids: ["s1", "s2", "s1"] }), { deviceId: "mac", ids: ["s1", "s2"] })
-    assert.deepEqual(parseSessionRemoved({ deviceId: " mac ", ids: ["s1"] }), { deviceId: "mac", ids: ["s1"] }, "trims deviceId")
-  })
-  test("includes dotted room IDs accepted by relay but excludes standalone path segments", () => {
-    assert.deepEqual(parseSessionRemoved({ deviceId: "mac", ids: [".", "..", "reports.rev2", "../test"] }),
-      { deviceId: "mac", ids: ["reports.rev2"] })
-  })
-  test("invalid frame dropped entirely: missing deviceId, no valid ids, or non-array ids", () => {
-    assert.equal(parseSessionRemoved({ ids: ["s1"] }), null)
-    assert.equal(parseSessionRemoved({ deviceId: "", ids: ["s1"] }), null)
-    assert.equal(parseSessionRemoved({ deviceId: 42, ids: ["s1"] }), null)
-    assert.equal(parseSessionRemoved({ deviceId: "mac" }), null)
-    assert.equal(parseSessionRemoved({ deviceId: "mac", ids: [] }), null)
-    assert.equal(parseSessionRemoved({ deviceId: "mac", ids: ["", 7, "has space", "bad/id"] }), null, "all ids invalid")
-  })
-  test("skips invalid id entries while keeping valid ones; caps at SESSION_REMOVED_MAX_IDS", () => {
-    const parsed = parseSessionRemoved({ deviceId: "mac", ids: ["ok", 7, "", "has space", "also-ok"] })
-    assert.deepEqual(parsed, { deviceId: "mac", ids: ["ok", "also-ok"] })
+const update = (extra = {}) => ({
+  type: "update", op: "sessions.check",
+  data: { accessRevision: "a".repeat(32), deviceId: "mac", removed: ["s1", "reports.rev2"], restored: [["new", 1234]], pending: [], ...extra },
+})
+describe("parseSessionUpdate: a purge or restoration push has exactly one owner and one outcome per ID", () => {
+  test("valid update preserves explicit restoration generations", () => {
+    assert.deepEqual(parseSessionUpdate(update()), update().data)
     assert.equal(SESSION_REMOVED_MAX_IDS, 200)
-    const many = Array.from({ length: 250 }, (_, k) => `s${k}`)
-    assert.equal(parseSessionRemoved({ deviceId: "mac", ids: many }).ids.length, 200)
+    const many = Array.from({ length: SESSION_REMOVED_MAX_IDS }, (_, k) => "s" + k)
+    assert.equal(parseSessionUpdate(update({ removed: many, restored: [] })).removed.length, SESSION_REMOVED_MAX_IDS)
+    assert.equal(parseSessionUpdate(update({ removed: many })), null, "reject excessive total size without truncating")
+  })
+  test("pending work, duplicate IDs, bare notices, malformed generations and extra fields cannot erase local state", () => {
+    assert.equal(parseSessionUpdate({ type: "session_removed", deviceId: "mac", ids: ["s1"] }), null)
+    for (const patch of [
+      { deviceId: " mac " }, { deviceId: undefined }, { deviceId: "" }, { removed: undefined },
+      { removed: [], restored: [] }, { removed: ["s1", "s1"] }, { removed: ["new"] },
+      { removed: ["safe", "bad/id"] }, { removed: ["."] }, { removed: [".."] }, { removed: ["x".repeat(129)] },
+      { restored: [["id", 0]] }, { restored: [["id", 1], ["id", 2]] }, { pending: ["unknown"] }, { extra: "rejected" },
+    ]) assert.equal(parseSessionUpdate(update(patch)), null)
   })
 })
 
@@ -117,16 +114,16 @@ describe("removalTargetOf: destination after current session is deleted (switch 
 
 describe("useRelay session_removed reduction (same pure function chain)", () => {
   test("single frame clears list/roster/archive/drafts and switches to nearest session on same device", () => {
-    const frame = parseSessionRemoved({ deviceId: "mac", ids: ["gone", "gone2"] })
+    const frame = parseSessionUpdate(update({ removed: ["gone", "gone2"], restored: [] }))
     assert.ok(frame)
-    const gone = new Set(frame.ids)
+    const gone = new Set(frame.removed)
     const sessions = [session("gone"), session("keep"), session("gone2"), session("older")]
     const rooms = [room("gone", { online: false }), room("gone2", { online: false }), room("keep", { online: true })]
     const archives = new Map(archiveKeysOf("mac", ["gone", "keep"]).map((k) => [k, { id: "x" }]))
     const drafts = { gone: { text: "half written", at: 1 }, keep: { text: "keep", at: 2 } }
     const keptSessions = withoutRemovedSessions(sessions, gone)
     const keptRooms = withoutRemovedRooms(rooms, frame.deviceId, gone)
-    for (const key of archiveKeysOf(frame.deviceId, frame.ids)) archives.delete(key)
+    for (const key of archiveKeysOf(frame.deviceId, frame.removed)) archives.delete(key)
     const keptDrafts = withoutRemovedDrafts(drafts, gone)
     assert.deepEqual(keptSessions.map((x) => x.id), ["keep", "older"])
     assert.deepEqual(keptRooms.map((x) => x.id), ["keep"], "deleted offline rooms removed; online room stays")
@@ -198,52 +195,26 @@ describe("B1 withoutPurgedSessions: filters purged rows before applying fetched 
   })
 })
 
-describe("B1 wiring (source check): purged set filters get_sessions landing", () => {
-  test("useRelay: initializes ref, records on session_removed, filters on loadSessions and upsertSessionRow", () => {
+describe("device-scoped deletion wiring", () => {
+  test("both a live removal and a verified check use the same cleanup path", () => {
     const src = read("relay/useRelay.ts")
-    assert.match(src, /const purgedSessionsRef = useRef\(createPurgedSessionTable\(\)\)/)
-    const removedAt = src.indexOf('if (type === "session_removed") {')
-    assert.ok(removedAt > 0)
-    const branch = src.slice(removedAt, src.indexOf('if (type === "error")', removedAt))
-    assert.match(
-      branch,
-      /purgedSessionsRef\.current = rememberPurgedSessions\(purgedSessionsRef\.current, removed\.deviceId, removed\.ids\)/,
-      "record purged list before clearing list/roster/archives",
-    )
-    const loadAt = src.indexOf("const loadSessions = useCallback(")
-    const load = src.slice(loadAt, src.indexOf("const clearPending = useCallback(", loadAt))
-    assert.match(load, /withoutPurgedSessions\(fetched, purgedIdsOf\(purgedSessionsRef\.current, deviceId\)\)/, "filter before committing full list")
-    const fetchedAt = load.indexOf("const fetched = withoutDeletedSessions")
-    const setAt = load.indexOf("setSessionsByDevice")
-    assert.ok(fetchedAt > 0 && setAt > fetchedAt, "filter before calling setSessionsByDevice")
-    assert.match(load, /tickets\.isCurrent\(deviceId, ticket\)/, "per-device request generation guard preserved")
-    const upsertAt = src.indexOf("const upsertSessionRow = useCallback(")
-    const upsert = src.slice(upsertAt, src.indexOf("// Extension emits incremental manifest", upsertAt))
-    assert.match(upsert, /if \(purgedIdsOf\(purgedSessionsRef\.current, deviceId\)\?\.has\(row\.id\)\) return/, "late rename/fork response must not resurrect purged row")
-  })
-})
-
-describe("wiring (source check)", () => {
-  test("useRelay: handles session_removed before room filter, clears all five stores, switches/notifies on current delete", () => {
-    const src = read("relay/useRelay.ts")
-    const at = src.indexOf('if (type === "session_removed") {')
-    assert.ok(at > 0, "has session_removed branch")
-    const branch = src.slice(at, src.indexOf('if (type === "error")', at))
-    assert.match(branch, /const removed = parseSessionRemoved\(msg\)/)
-    assert.match(branch, /setSessionsByDevice\(\(prev\) => \(\{ \.\.\.prev, \[removed\.deviceId\]: keptSessions as SessionEntry\[\] \}\)\)/)
-    assert.match(branch, /const keptRooms = withoutRemovedRooms\(roomsRef\.current, removed\.deviceId, gone\)/)
-    assert.match(branch, /for \(const key of archiveKeysOf\(removed\.deviceId, removed\.ids\)\) archivesRef\.current\.delete\(key\)/)
-    assert.match(branch, /purgeSessionDrafts\(removed\.ids, owner, gone\)/)
-    assert.match(branch, /purgeOutbox\(removed, gone, undefined, owner\?\.accountId\)/)
-    assert.match(branch, /const target = removalTargetOf\(known, knownRoomIds, gone\)/)
-    assert.match(branch, /if \(target\.kind === "switch"\) subscribeRef\.current\(target\.id, true\)/)
-    assert.match(branch, /else setPurgedRoom\(\{ deviceId: removed\.deviceId, id: current \|\| lazy, at: Date\.now\(\) \}\)/)
+    const branch = src.slice(src.indexOf("function applyRemoved("), src.indexOf("async function reconcileSessions("))
+    assert.match(src, /removed\.length \? applyRemoved\(\{ deviceId, ids: removed \}\)/)
+    assert.match(src, /checks\.receive\(msg, deviceId => devicesRef\.current\.some/)
+    assert.match(src, /item\.accountId === serverRef\.current\.accountId/)
+    assert.match(branch, /library\.invalidate\(removed\)/)
+    assert.match(branch, /withoutRemovedRooms\(roomsRef\.current, deviceId, gone\)/)
+    assert.match(branch, /discardPreviews\(removed\)/)
+    assert.match(branch, /purgeSessionDrafts\(ids, owner, legacy\)/)
+    assert.match(branch, /purgeOutbox\(removed, legacy, undefined, owner.accountId\)/)
+    assert.match(branch, /purgeSidebar\(owner, deviceId, ids\)/)
+    assert.match(branch, /draftHydratedRef\.current = false/)
+    assert.match(branch, /setPurgedRoom\(\{ deviceId, id: active, at: Date.now\(\) \}\)/)
     const clear = branch.lastIndexOf('setDraft("")')
-    assert.ok(clear >= 0 && clear < branch.indexOf("subscribeRef.current(target.id"), "fallback session keeps its restored draft")
-    assert.match(branch, /draftHydratedRef\.current = false/, "disable draft sync before clearing so deleted draft is not written back")
-    assert.match(branch, /setNotice\(\{ text: t\("This session has been deleted"\), tone: "warn" \}\)/)
-    const filterAt = src.indexOf("if (msg.room && msg.room !== roomRef.current) return", at)
-    assert.ok(filterAt > at, "account-level frame must be handled before room filter")
+    assert.ok(clear >= 0 && clear < branch.indexOf("subscribeRef.current(sibling.id"), "fallback keeps its own draft")
+    assert.match(branch, /openStoredRef\.current\(\{ \.\.\.sibling, deviceId, accessRevision: library\.accessRevision\(deviceId\) \}\)/)
+    const at = src.indexOf("checks.receive(msg")
+    assert.ok(at > 0 && src.indexOf("if (msg.room && msg.room !== roomRef.current) return") > at)
   })
   test("useRelay exposes one-shot purgedRoom signal (state + return object) for new-session transition", () => {
     const src = read("relay/useRelay.ts")
@@ -261,15 +232,10 @@ describe("wiring (source check)", () => {
     assert.match(src, /act\.newSession\(\)/)
     assert.match(src, /\[relay\.purgedRoom, relay\.roomId, ui\.view, act\]/, "re-evaluate on signal / room / view changes")
   })
-  test("useRelay: mirrors sessionsByDevice into a ref; purge path skips localStorage hidden list (D6)", () => {
+  test("the external library snapshot is the sole source of visible rows", () => {
     const src = read("relay/useRelay.ts")
-    assert.match(src, /const sessionsByDeviceRef = useRef\(sessionsByDevice\)/)
-    assert.match(src, /sessionsByDeviceRef\.current = sessionsByDevice/)
-    const at = src.indexOf("const deleteSession = useCallback(")
-    const fn = src.slice(at, src.indexOf("\n  )\n", at))
-    assert.match(fn, /if \(hasCap\(serverRef\.current, "session\.purge"\)\)/)
-    assert.match(fn, /const args = \{ sessionId: id, expectedClearedAt: clearedAt \|\| 0, .*requireTrash: true/)
-    assert.match(fn, /channel\.deviceCommand\(target, "delete_session", args,/)
-    assert.doesNotMatch(fn, /rememberDeletedSession\(/, "D6: when session.purge is supported, wait for session_removed instead of writing local hidden table")
+    assert.match(src, /useSyncExternalStore\(library.subscribe, library.snapshot\)/)
+    assert.doesNotMatch(src, /setSessionsByDevice|sessionsByDeviceRef/)
+    assert.match(src, /const known = library\.snapshot\(\).sessionsByDevice\[deviceId\]/)
   })
 })

@@ -1,9 +1,13 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useEffectEvent, useRef, useState } from "react"
 import { Camera, Image as ImageIcon, X } from "lucide-react"
-import { PiSheet } from "@/components/pi/shared"
+import { PiOverlay, PiSheet } from "@/components/pi/shared/PiOverlay"
 import { cn } from "@/lib/utils"
-import { createBarcodeDetector, loadJsQr, type JsQrDecodeFn } from "./qrImageDecode"
+import { watchAppVisibility } from "@/platform/appVisibility"
+import { createBarcodeDetector } from "./qrImageDecode"
+import { LocalQrDecoder } from "./qrLocal"
 import { t } from "../../../i18n/index.ts"
+
+const scanButton = () => document.querySelector<HTMLButtonElement>('[data-cw-id="pi-login-scan-qr"]')
 
 export interface PiQrSourceSheetProps {
   open: boolean
@@ -30,6 +34,7 @@ export function PiQrSourceSheet({
       open={open}
       onOpenChange={onOpenChange}
       title={t("Choose QR scan method")}
+      returnFocus={scanButton}
       className="sm:mx-auto sm:w-full sm:max-w-[440px]"
       bodyClassName="px-4 pt-1 pb-2"
     >
@@ -95,28 +100,49 @@ export interface PiQrScannerModalProps {
  * `jsqr` (with `inversionAttempts: "attemptBoth"` for dark-theme terminal QR codes)
  * over an offscreen canvas so zero QR decoding code ships in the initial bundle.
  */
-export function PiQrScannerModal({ open, onClose, onDetected, onPickPhoto }: PiQrScannerModalProps) {
+export function PiQrScannerModal({ open, onClose, ...props }: PiQrScannerModalProps) {
+  if (!open) return null
+  return (
+    <PiOverlay
+      label={t("Scan QR code")}
+      onOpenChange={(next) => { if (!next) onClose() }}
+      returnFocus={scanButton}
+      backdrop={false}
+      contentData={{ "data-cw-id": "pi-qr-scanner-modal" }}
+      className="absolute inset-0 flex flex-col bg-(--cw-pi-scanner-bg) text-white"
+    >
+      <CameraView {...props} onClose={onClose} />
+    </PiOverlay>
+  )
+}
+
+function CameraView({ onClose, onDetected, onPickPhoto }: Omit<PiQrScannerModalProps, "open">) {
   const videoRef = useRef<HTMLVideoElement | null>(null)
-  const onDetectedRef = useRef(onDetected)
-  const onCloseRef = useRef(onClose)
   const [error, setError] = useState("")
   const [starting, setStarting] = useState(true)
+  const close = useEffectEvent(onClose)
+  const report = useEffectEvent(onDetected)
 
   useEffect(() => {
-    onDetectedRef.current = onDetected
-    onCloseRef.current = onClose
-  }, [onDetected, onClose])
-
-  useEffect(() => {
-    if (!open) return
     let disposed = false
     let stream: MediaStream | null = null
-    let rafId = 0
-    let lastScanAt = 0
+    const decoder = new LocalQrDecoder()
+    let nextScan: number | undefined
+    let nextFrame: number | undefined
+    let camera: MediaStreamTrack | undefined
+    const video = videoRef.current
 
     const stopAll = () => {
       disposed = true
-      if (rafId) window.cancelAnimationFrame(rafId)
+      decoder.dispose()
+      window.clearTimeout(nextScan)
+      if (nextFrame !== undefined) {
+        try { video?.cancelVideoFrameCallback?.(nextFrame) }
+        catch { /* A partial WebView API must not prevent track cleanup. */ }
+        nextFrame = undefined
+      }
+      camera?.removeEventListener("ended", cameraUnavailable)
+      if (video) video.srcObject = null
       if (stream) {
         for (const track of stream.getTracks()) {
           try {
@@ -129,14 +155,16 @@ export function PiQrScannerModal({ open, onClose, onDetected, onPickPhoto }: PiQ
       }
     }
 
+    const cameraUnavailable = () => {
+      if (disposed) return
+      stopAll()
+      setStarting(false)
+      setError(t("Camera QR scanning is unavailable here; paste a link instead."))
+    }
+
     const start = async () => {
-      setError("")
-      setStarting(true)
-      if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
-        setStarting(false)
-        setError(t("Camera QR scanning is unavailable here; paste a link instead."))
-        return
-      }
+      if (disposed) return
+      if (!video || typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) return cameraUnavailable()
       try {
         stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: { ideal: "environment" } },
@@ -150,39 +178,65 @@ export function PiQrScannerModal({ open, onClose, onDetected, onPickPhoto }: PiQ
         return
       }
       if (disposed) {
+        // Permission may have resolved after the user closed the scanner.
         stopAll()
         return
       }
-      const video = videoRef.current
-      if (!video) {
-        stopAll()
-        return
-      }
+      camera = stream.getVideoTracks()[0]
+      if (!camera || camera.readyState === "ended") return cameraUnavailable()
+      camera.addEventListener("ended", cameraUnavailable)
       video.srcObject = stream
       try {
         await video.play()
       } catch {
-        /* autoplay policy fallback */
+        return cameraUnavailable()
       }
-      if (!disposed) setStarting(false)
+      if (disposed) return
+      setStarting(false)
 
-      const detector = createBarcodeDetector()
-      const jsQrFn: JsQrDecodeFn | null = detector ? null : await loadJsQr()
+      let detector = createBarcodeDetector()
 
       const canvas = document.createElement("canvas")
       const ctx = canvas.getContext("2d", { willReadFrequently: true })
+      let lastFrame = 0
+      let observeFrames = typeof video.requestVideoFrameCallback === "function" && typeof video.getVideoPlaybackQuality === "function"
 
       const tick = async () => {
         if (disposed) return
         const now = performance.now()
-        if (now - lastScanAt >= 220 && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
-          lastScanAt = now
+        if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+          // A stalled camera can leave a frozen frame readable. If the
+          // usual interval produced no new pixels, wait for the next frame.
+          if (observeFrames) {
+            try {
+              const frame = video.getVideoPlaybackQuality().totalVideoFrames
+              if (frame && frame === lastFrame) {
+                nextFrame = video.requestVideoFrameCallback(() => {
+                  nextFrame = undefined
+                  lastFrame = 0
+                  void tick()
+                })
+                return
+              }
+              lastFrame = frame
+            } catch {
+              // Some WebViews expose incomplete playback APIs.
+              observeFrames = false
+            }
+          }
           try {
             let value = ""
             if (detector) {
-              const hits = await detector.detect(video)
-              value = hits.find((h) => h.rawValue)?.rawValue?.trim() || ""
-            } else if (jsQrFn && ctx) {
+              try {
+                const hits = await detector.detect(video)
+                value = hits.find((h) => h.rawValue)?.rawValue?.trim() || ""
+              } catch {
+                // Some embedded browsers expose the constructor but can't
+                // process video. Switch once, without requesting a new stream.
+                detector = null
+              }
+            }
+            if (!disposed && !detector && ctx) {
               const scale = Math.min(1, 640 / Math.max(video.videoWidth, video.videoHeight))
               const w = Math.max(1, Math.round(video.videoWidth * scale))
               const h = Math.max(1, Math.round(video.videoHeight * scale))
@@ -191,45 +245,40 @@ export function PiQrScannerModal({ open, onClose, onDetected, onPickPhoto }: PiQ
                 canvas.height = h
               }
               ctx.drawImage(video, 0, 0, w, h)
-              const img = ctx.getImageData(0, 0, w, h)
-              const res = jsQrFn(img.data, w, h, { inversionAttempts: "attemptBoth" })
-              value = res?.data?.trim() || ""
+              value = await decoder.decode(ctx, { inversionAttempts: "attemptBoth" }) || ""
             }
+            if (camera?.readyState === "ended") return cameraUnavailable()
             if (!disposed && value) {
               stopAll()
-              onDetectedRef.current(value)
-              onCloseRef.current()
+              report(value)
+              close()
               return
             }
           } catch {
             /* ignore transient frame decode error */
           }
         }
-        if (!disposed) {
-          rafId = window.requestAnimationFrame(() => {
-            void tick()
-          })
-        }
+        // Sample at most once per interval. No animation-frame polling
+        // while the camera is still starting or between slow decodes.
+        if (!disposed) nextScan = window.setTimeout(tick, Math.max(0, 220 - (performance.now() - now)))
       }
-      rafId = window.requestAnimationFrame(() => {
-        void tick()
-      })
+      void tick()
     }
 
+    const unwatch = watchAppVisibility(visible => {
+      if (disposed || visible) return
+      stopAll()
+      close()
+    })
     void start()
-    return stopAll
-  }, [open])
-
-  if (!open) return null
+    return () => {
+      unwatch()
+      stopAll()
+    }
+  }, [])
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label={t("Scan QR code")}
-      data-cw-id="pi-qr-scanner-modal"
-      className="fixed inset-0 z-(--cw-pi-z-modal) flex flex-col bg-(--cw-pi-scanner-bg) text-white"
-    >
+    <>
       <div
         className="flex shrink-0 items-center justify-between px-5 pb-3"
         style={{ paddingTop: "calc(var(--cw-pi-safe-top, 0px) + 14px)" }}
@@ -313,6 +362,6 @@ export function PiQrScannerModal({ open, onClose, onDetected, onPickPhoto }: PiQ
           </>
         )}
       </div>
-    </div>
+    </>
   )
 }

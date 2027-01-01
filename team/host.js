@@ -2,203 +2,269 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const { WebSocket } = require("ws");
-const { check, TeamError, secretHash } = require("./access");
-const { privateDir } = require("./database");
-const { sharedFiles, FILE_LIMIT } = require("./projects");
-const { serverOrigin } = require("./server");
-const { preparePi } = require("./pi");
-const { RESPONSE_BYTES } = require("./jobs");
+const { check, TeamError, secretHash, issue, digest } = require("./access");
+const { privateDir, syncFolder } = require("./private-paths");
+const { snapshotInfo, snapshotChanges } = require("./shared-files");
+const { readPrivate, collect, samePath, verifySelection } = require("./host-files");
+const { serverOrigin } = require("./origin");
+const { contact } = require("./host-api");
+const { hasTeamCredential, id } = require("./protocol/models.mjs");
+const { objectValue } = require("./protocol/schema.mjs");
 
-function samePath(a, b, platform = process.platform) {
-  return platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+/**
+ * @typedef {{dir: string, server: string}} EnrollmentTarget
+ * @typedef {import("./protocol/contract.mjs").Result<"inspectHost">} Inspection
+ * @typedef {{team: string, server: string, project: Inspection["project"] & {operator: string},
+ *   files: string[], approval: boolean, grantOwner: boolean}} EnrollmentPlan
+ * @typedef {{dir: string, root?: string, share?: readonly string[]}} Selection
+ * @typedef {ReturnType<typeof enrollmentState>} Enrollment
+ * @typedef {import("./protocol/contract.mjs").Result<"hostSnapshots">} Inventory
+ * @typedef {{name: string, bytes: number}} ListedFile
+ * @typedef {{status: string, server: string, team: string, project: string, device: string, id: string,
+ *   projectRevision: number, snapshotRevision: string, files: ListedFile[]}} Summary
+ * @typedef {Summary & Omit<ReturnType<typeof snapshotChanges>, "changed"> & {confirmation: string}} SnapshotPlan
+ */
+
+/** @param {string} content */
+function parseRecord(content) {
+  /** @type {unknown} */
+  let record;
+  try { record = JSON.parse(content); }
+  catch { throw new TeamError("invalid_host"); }
+  check(objectValue(record), "invalid_host");
+  return record;
 }
 
-function readPrivate(file, limit = 8192) {
-  const stat = fs.lstatSync(file);
-  check(stat.isFile() && stat.nlink === 1 && stat.size <= limit && (process.platform === "win32" ||
-    (stat.uid === process.getuid() && !(stat.mode & 0o077))), "private_file_required");
-  return fs.readFileSync(file, "utf8").trim();
+/** @param {Record<string, unknown>} record */
+function hostIdentity({ team, project, key }) {
+  check(id.is(team) && id.is(project) && typeof key === "string" && secretHash("host", team, key), "invalid_host");
+  return { team, project, key };
 }
 
-function collect(root, selections) {
-  check(fs.lstatSync(root).isDirectory(), "invalid_root");
-  const folder = fs.realpathSync(root);
-  check(selections.length <= 16, "file_limit");
-  return sharedFiles(selections.map(file => {
-    check(!path.isAbsolute(file) && !file.includes(":"), "file_name");
-    const parts = file.split(/[\\/]/);
-    let current = folder;
-    for (const part of parts) {
-      check(part && !part.startsWith("."), "file_name");
-      current = path.join(current, part);
-      check(!fs.lstatSync(current).isSymbolicLink(), "file_name");
-    }
-    const name = parts.at(-1);
-    check(!/^(?:auth|models|host|credentials|secrets?)\.json$|^id_(rsa|ed25519|dsa|ecdsa)|\.(?:pfx|pem|key|env|sqlite|p12|jks)$/i.test(name), "file_name");
-    const stat = fs.lstatSync(current);
-    check(stat.isFile() && stat.nlink === 1 && stat.size <= FILE_LIMIT && samePath(fs.realpathSync(current), current), "file_type");
-    const bytes = fs.readFileSync(current);
-    let content;
-    try { content = new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
-    catch { throw new TeamError("file_type"); }
-    check(!/-----BEGIN [\w ]*PRIVATE KEY-----|pt[miehs]1\.[a-f0-9]{32}\./.test(content), "private_content");
-    return { name, content };
-  }));
+/** @param {string} file @param {object} value */
+function writePrivate(file, value) {
+  fs.writeFileSync(file, JSON.stringify(value) + "\n", { flag: "wx", mode: 0o600, flush: true });
+  syncFolder(path.dirname(file));
 }
 
-async function contact(base, route, body) {
-  const res = await fetch(base + "/team/v1/" + route, {
-    redirect: "error", signal: AbortSignal.timeout(15000),
-    ...(body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
-  });
-  const result = await res.json();
-  check(res.ok, ["bad_invite","slow_down"].includes(result.error) ? result.error : "registration_failed");
-  return result;
+/** @param {string} base @param {ReturnType<typeof hostIdentity>} pending */
+async function confirmed(base, pending) {
+  try {
+    const result = await contact(base, "confirmHost", { projectId: pending.project, key: pending.key });
+    return result.projectId === pending.project;
+  } catch (error) {
+    if (error instanceof TeamError && error.code === "bad_key") return false;
+    throw new TeamError("enrollment_pending");
+  }
 }
 
+// Only the private staging record can recover a committed key. Check both
+// the directory and the credential file again after asynchronous calls.
+// A receipt may arrive after the local operator moved or replaced a folder.
+/** @param {string} dir @param {string} base @param {boolean} [allowActive] */
+function enrollmentState(dir, base, allowActive = false) {
+  /** @param {string} file */
+  const stat = file => fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  const home = stat(dir);
+  check(home && home.isDirectory(), "unsafe_directory");
+  const folder = privateDir(dir);
+  const agent = path.join(folder, "pi");
+  const profile = stat(agent);
+  check(profile && profile.isDirectory() && samePath(privateDir(agent), agent), "unsafe_directory");
+  const stage = path.join(folder, "host.pending.json");
+  const config = path.join(folder, "host.json");
+  const pending = stat(stage), active = stat(config);
+  check(!active || (allowActive && !pending), "host_dir_in_use");
+  const file = pending || active;
+  check(file, "invalid_host");
+  const content = readPrivate(pending ? stage : config);
+  const data = parseRecord(content);
+  check(data.server === base, "host_dir_in_use");
+  const { ticket, fingerprint } = data;
+  check(typeof ticket === "string" && /^[a-f0-9]{64}$/.test(ticket) &&
+    typeof fingerprint === "string" && /^[a-f0-9]{64}$/.test(fingerprint), "invalid_host");
+  const record = { ...hostIdentity(data), ticket, fingerprint };
+  const identity = [home.dev, home.ino, profile.dev, profile.ino, file.dev, file.ino, digest(content)].join("/");
+  return { dir, base, record, identity, folder, agent, stage, config, active: !!active };
+}
+
+/** @param {Enrollment} saved */
+function verifyEnrollment(saved) {
+  const actual = enrollmentState(saved.dir, saved.base, saved.active);
+  check(samePath(actual.folder, saved.folder) && actual.active === saved.active && actual.identity === saved.identity, "enrollment_changed");
+}
+
+/** @param {Enrollment} saved */
+function activateEnrollment(saved) {
+  verifyEnrollment(saved);
+  if (!saved.active) fs.renameSync(saved.stage, saved.config);
+  syncFolder(saved.folder);
+  return { agent: saved.agent, project: saved.record.project };
+}
+
+// No enrollment code, files, permissions or second registration are sent.
+// A previously completed activation can be checked again after a lost exit.
+/** @param {EnrollmentTarget} target */
+async function resumeEnrollment({ server, dir }) {
+  const base = serverOrigin(server);
+  const saved = enrollmentState(dir, base, true);
+  const { team } = await contact(base, "service", null);
+  check(team.id === saved.record.team, "wrong_team");
+  verifyEnrollment(saved);
+  check(await confirmed(base, saved.record), "enrollment_not_accepted");
+  return activateEnrollment(saved);
+}
+
+/**
+ * @param {EnrollmentTarget & Selection & {code: string, approval?: boolean, grantOwner?: boolean,
+ *   confirm: (plan: EnrollmentPlan) => boolean | Promise<boolean>}} options
+ */
 async function enrollHost({ server, dir, code, root, share = [], approval = false, grantOwner = false, confirm }) {
   const base = serverOrigin(server);
-  const info = await contact(base, "info");
-  check(info.mode === "team" && info.version === 1 && /^[a-f0-9]{32}$/.test(info.id) &&
-    secretHash("enrollment", info.id, code), "wrong_team");
-  const project = await contact(base, "host/inspect", { code });
-  check(/^[a-f0-9]{32}$/.test(project.id), "wrong_team");
-  const files = collect(root, share);
-  check(await confirm({ team: info.name, server: base, project, files: files.map(f => f.name), approval, grantOwner }), "not_confirmed");
-  const folder = privateDir(dir);
-  check(!fs.readdirSync(folder).length, "host_dir_in_use");
+  const { team: info } = await contact(base, "service", null);
+  const ticket = secretHash("enrollment", info.id, code);
+  check(ticket, "wrong_team");
+  // Nothing is published until the operator confirms. Only the matching
+  // private directory can resume an interrupted transaction.
+  const folder = fs.existsSync(dir) ? privateDir(dir) : path.resolve(dir);
+  const stage = path.join(folder, "host.pending.json");
   const config = path.join(folder, "host.json");
-  const fd = fs.openSync(config, "wx", 0o600);
+  const agent = path.join(folder, "pi");
+  const settings = path.join(agent, "settings.json");
+  check(!fs.lstatSync(config, { throwIfNoEntry: false }), "host_dir_in_use");
+  let saved;
+  if (fs.lstatSync(stage, { throwIfNoEntry: false })) {
+    saved = enrollmentState(dir, base);
+    const pending = saved.record;
+    check(pending.team === info.id && pending.ticket === ticket, "host_dir_in_use");
+    if (await confirmed(base, pending)) return activateEnrollment(saved);
+  }
+  const inspected = await contact(base, "inspectHost", { code });
+  const project = { ...inspected.project, operator: inspected.operator };
+  check(![info.name, project.name, project.device, project.operator].some(hasTeamCredential), "private_content");
+  check(root || !share.length, "invalid_root");
+  const read = () => root ? collect(root, share, folder) : [];
+  const files = read();
+  const grant = grantOwner ? { name: project.operator, bits: 127 } : undefined;
+  // The private staging-file fingerprint stays stable across software upgrades.
+  const fingerprint = digest(JSON.stringify({ project: project.id, code, approval, files, grant }));
+  if (saved) check(saved.record.project === project.id && saved.record.fingerprint === fingerprint, "host_dir_in_use");
+  check(await confirm({ team: info.name, server: base, project, files: files.map(f => f.name), approval, grantOwner }), "not_confirmed");
+  if (files.length) verifySelection(files, read);
+  privateDir(folder);
+  if (saved) verifyEnrollment(saved);
+  else {
+    check(!fs.readdirSync(folder).length, "host_dir_in_use");
+    privateDir(agent);
+    writePrivate(settings, { cacheWarming: "off", retry: { enabled: false } });
+    const pending = { server: base, team: info.id, project: project.id, key: issue("host", info.id), ticket, fingerprint };
+    writePrivate(stage, pending);
+    saved = enrollmentState(dir, base);
+    check(saved.record.key === pending.key && saved.record.fingerprint === fingerprint &&
+      saved.record.team === info.id && saved.record.project === project.id && saved.record.ticket === ticket, "enrollment_changed");
+  }
+  const pending = saved.record;
   try {
-    const result = await contact(base, "host/enroll", {
-      project: project.id, code, approval, files,
-      grant: grantOwner ? { name: project.operator, bits: 127 } : undefined,
-    });
-    check(result.project?.id === project.id && secretHash("host", info.id, result.key), "wrong_team");
-    fs.writeFileSync(fd, JSON.stringify({ server: base, team: info.id, project: project.id, key: result.key }));
-    fs.fsyncSync(fd);
-  } catch (err) {
-    fs.closeSync(fd);
-    fs.unlinkSync(config);
-    throw err;
+    const result = await contact(base, "enrollHost", { projectId: project.id, code, approval, files, grantOwner, hostKey: pending.key });
+    check(result.project.id === pending.project, "wrong_team");
+  } catch (error) {
+    // A transport error can arrive after SQLite committed the enrollment.
+    // Check ownership without consuming the invitation a second time.
+    if (!await confirmed(base, pending)) {
+      if (error instanceof TeamError) throw error;
+      throw new TeamError("enrollment_pending");
+    }
   }
-  fs.closeSync(fd);
-  const agent = privateDir(path.join(folder, "pi"));
-  fs.writeFileSync(path.join(agent, "settings.json"), JSON.stringify({ cacheWarming: "off", retry: { enabled: false } }) + "\n", { mode: 0o600, flag: "wx" });
-  return { agent, project: project.id };
+  return activateEnrollment(saved);
 }
 
-function startHost({ dir, model, log = () => {}, execute, onStop = () => {} }) {
+/** @param {string} dir */
+function readHost(dir) {
+  check(fs.existsSync(dir), "invalid_host");
   const folder = privateDir(dir);
-  const config = JSON.parse(readPrivate(path.join(folder, "host.json")));
-  const base = serverOrigin(config.server);
-  check(/^[a-f0-9]{32}$/.test(config.team) && /^[a-f0-9]{32}$/.test(config.project) &&
-    secretHash("host", config.team, config.key), "invalid_host");
-  const run = execute || preparePi(folder, model);
-  let closed = false, timer, connection, turn, backoff = 500;
-  function connect() {
-    const socket = connection = new WebSocket(base.replace(/^http/, "ws") + "/team/v1/host", {
-      handshakeTimeout: 10_000, perMessageDeflate: false, maxPayload: 1024 * 1024, followRedirects: false,
-    });
-    let phase = "hello", revision, offered, lastPing = Date.now();
-    const heartbeat = setInterval(() => {
-      if (Date.now() - lastPing > 70_000) socket.terminate();
-    }, 20_000);
-    socket.on("ping", () => { lastPing = Date.now(); });
-    socket.on("error", () => socket.terminate());
-    const send = frame => {
-      if (socket.readyState === WebSocket.OPEN && !closed) socket.send(JSON.stringify(frame));
-    };
-    socket.on("message", (raw, binary) => {
-      if (closed || socket.readyState !== WebSocket.OPEN) return;
-      try {
-        check(!binary);
-        const frame = JSON.parse(raw.toString());
-        if (phase === "hello") {
-          if (frame.type !== "hello" || frame.mode !== "team" || frame.id !== config.team) return socket.close(4001);
-          phase = "auth";
-          return send({ type: "auth", token: config.key });
-        }
-        if (phase === "auth") {
-          check(frame.type === "ready" && frame.project === config.project && Number.isSafeInteger(frame.revision));
-          revision = frame.revision;
-          phase = "idle";
-          backoff = 500;
-          log("online");
-        } else if (phase === "idle") {
-          if (frame.type === "abort" && frame.id === offered) return;
-          if (frame.type === "turn_error" && frame.id === offered) {
-            log("turn_failed" + (typeof frame.error === "string" && frame.error ? ": " + frame.error : ""));
-            return;
-          }
-          check(frame.type === "offer" && frame.revision === revision && /^[a-f0-9]{32}$/.test(frame.id));
-          offered = frame.id;
-          phase = "claim";
-          send({ type: "claim", id: offered });
-        } else if (phase === "claim") {
-          check(frame.id === offered);
-          if (frame.type === "skip") { phase = "idle"; return; }
-          check(frame.type === "run" && frame.revision === revision && typeof frame.message === "string" && Array.isArray(frame.history));
-          phase = "running";
-          let bytes = 0;
-          let failedLocal = false;
-          const controller = new AbortController();
-          const work = Promise.resolve().then(() => run(frame, text => {
-            if (controller.signal.aborted || typeof text !== "string" || !text) return;
-            bytes += Buffer.byteLength(text);
-            if (bytes > RESPONSE_BYTES) {
-              failedLocal = true;
-              controller.abort();
-              return;
-            }
-            send({ type: "delta", id: frame.id, text });
-          }, controller.signal)).catch(() => ({ state: "failed" })).then(rawResult => {
-            const result = failedLocal
-              ? { state: "failed" }
-              : (rawResult && ["done","failed","interrupted"].includes(rawResult.state) ? rawResult : { state: "failed" });
-            if (result.state === "done" && (typeof result.text !== "string" || !result.text.trim() || Buffer.byteLength(result.text) > RESPONSE_BYTES)) {
-              log("turn_failed: bad_message");
-              phase = "idle";
-              send({ type: "result", id: frame.id, state: "failed" });
-              return;
-            }
-            phase = "idle";
-            if (result.state === "failed") log(failedLocal ? "turn_failed: response_too_large" : "turn_failed");
-            send({ type: "result", id: frame.id, state: result.state, text: result.text });
-          });
-          turn = { controller, work };
-        } else {
-          check(frame.type === "abort" && frame.id === offered);
-          if (typeof frame.reason === "string" && frame.reason) log("turn_failed: " + frame.reason);
-          turn.controller.abort();
-        }
-      } catch { socket.close(4002); }
-    });
-    socket.on("close", async code => {
-      clearInterval(heartbeat);
-      turn?.controller.abort();
-      await turn?.work;
-      if (closed) return;
-      if ([4001,4002,4009].includes(code)) {
-        closed = true;
-        return onStop(code === 4009 ? "host_in_use" : "host_rejected");
-      }
-      log("reconnecting");
-      timer = setTimeout(connect, backoff + Math.floor(Math.random() * 250));
-      backoff = Math.min(backoff * 2, 20_000);
-    });
-  }
-  connect();
-  return {
-    async close() {
-      closed = true;
-      clearTimeout(timer);
-      turn?.controller.abort();
-      connection.terminate();
-      await turn?.work;
-    },
-  };
+  const content = readPrivate(path.join(folder, "host.json"));
+  const record = parseRecord(content);
+  const config = hostIdentity(record);
+  const base = serverOrigin(record.server);
+  return { folder, config, base };
 }
 
-module.exports = { startHost, enrollHost, readPrivate, collect, samePath };
+// Validate the same private identity as startup. This check stays offline
+// and does not claim that the server still accepts the local enrollment.
+/** @param {{dir: string, model?: string}} options */
+function checkHost({ dir, model }) {
+  const { folder } = readHost(dir);
+  require("./pi").preparePi(folder, model);
+}
+
+// The host chooses every path. No server field is ever used as a local
+// filename. Previews and console output contain metadata only.
+/**
+ * @param {Selection & {clear?: boolean, checkOnly?: boolean,
+ *   confirm?: (plan: SnapshotPlan) => boolean | Promise<boolean>}} options
+ */
+async function updateSnapshots({ dir, root, share = [], clear = false, checkOnly = false, confirm }) {
+  check(dir && (clear ? !root && !share.length : !!root === !!share.length), "usage");
+  const { folder, config, base } = readHost(dir);
+  const { team } = await contact(base, "service", null);
+  check(team.id === config.team, "wrong_team");
+  const inspect = () => contact(base, "hostSnapshots", null, config);
+  const current = await inspect();
+  const { project, snapshotRevision } = current;
+  /** @param {string} name */
+  const label = name => hasTeamCredential(name) ? "[redacted]" : name;
+  /** @param {string} status @param {{snapshotRevision: string, files: ListedFile[]}} inventory @returns {Summary} */
+  const summary = (status, inventory) => ({
+    status, server: base, team: label(team.name), project: label(project.name), device: label(project.device),
+    id: project.id, projectRevision: project.revision, snapshotRevision: inventory.snapshotRevision,
+    files: inventory.files.map(({ name, bytes }) => ({ name: label(name), bytes })),
+  });
+  if (!clear && !share.length) return summary("listed", current);
+  const read = () => root ? collect(root, share, folder) : [];
+  const files = read();
+  const desired = files.map(snapshotInfo);
+  const changes = snapshotChanges(current.files, desired);
+  if (!changes.changed) return summary("unchanged", current);
+
+  // A non-interactive approval is tied to this exact before/after image.
+  // A new file, content edit, different server or concurrent publisher
+  // requires the operator to review the changes again.
+  const fingerprints = desired.map(file => [file.name, file.sha256]).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  const plan = {
+    ...summary("preview", { snapshotRevision, files: desired }),
+    added: changes.added, updated: changes.updated, removed: changes.removed.map(label), kept: changes.kept,
+    confirmation: digest(JSON.stringify([base, team.id, project.id, project.revision, snapshotRevision, fingerprints])),
+  };
+  if (checkOnly) return plan;
+  check(typeof confirm === "function" && await confirm(plan), "not_confirmed");
+  const latest = readHost(folder);
+  check(latest.base === base && latest.config.key === config.key && latest.config.project === config.project, "invalid_host");
+  verifySelection(files, read);
+  /** @param {Inventory} result */
+  const matches = result => result.project.revision === project.revision && !snapshotChanges(result.files, desired).changed;
+  try {
+    const result = await contact(base, "publishSnapshots", { projectRevision: project.revision, snapshotRevision, files }, config);
+    check(matches(result) && result.snapshotRevision !== snapshotRevision, "invalid_host");
+    return summary(result.changed ? "updated" : "unchanged", result);
+  } catch (error) {
+    if (error instanceof TeamError && ["bad_key", "conflict", "private_content", "slow_down", "forbidden"].includes(error.code)) throw error;
+    // Verify the postcondition after a lost receipt. Never blind-write over
+    // a newer selection, even if the first response was malformed.
+    try {
+      const saved = await inspect();
+      if (saved.snapshotRevision !== snapshotRevision && matches(saved)) return summary("confirmed", saved);
+    } catch { /* The operator must inspect again on a healthy connection. */ }
+    throw new TeamError("snapshot_uncertain");
+  }
+}
+
+/**
+ * @param {import("./worker").Hooks & {dir: string, model?: string, execute?: import("./pi-turn").Execute}} options
+ */
+function startHost({ dir, model, log, execute, onStop }) {
+  const { folder, config, base } = readHost(dir);
+  const run = execute || require("./pi").preparePi(folder, model);
+  return require("./worker").startWorker(base, config, run, { log, onStop });
+}
+
+module.exports = { startHost, checkHost, enrollHost, resumeEnrollment, updateSnapshots, readPrivate, collect, samePath };

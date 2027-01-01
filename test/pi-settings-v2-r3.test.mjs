@@ -87,7 +87,7 @@ test("P3-1 phone composer and empty composer pass mobile flag consistently", () 
 
 test("P3-2 settings write broadcasts in same tab: host rereads immediately instead of waiting for 1s poll", () => {
   assert.equal(settings.SETTINGS_PREFS_EVENT, "pi-remote:settings-prefs")
-  const context = read("ui/src/pi/settings/SettingsContext.tsx")
+  const context = read("ui/src/pi/settings/useSettingsLocalState.ts")
   // Since R5 writes run synchronously in actions (read latest -> merge patch -> save -> broadcast).
   assert.match(context, /const commit = useCallback\([\s\S]*?editSettingsLocal\(target\(\), change\)[\s\S]*?if \(!result\.ok\)[\s\S]*?setPrefs\(next\)[\s\S]*?window\.dispatchEvent\(new Event\(SETTINGS_PREFS_EVENT\)\)/)
   assert.doesNotMatch(context, /useLayoutEffect\(\(\) => \{[^}]*?\b(?:editSettingsLocal|commit|applyPatch)\(/, "save + broadcast must not wait for layout effect")

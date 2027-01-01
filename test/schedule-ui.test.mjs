@@ -3,12 +3,12 @@
 // and status line copy (once / interval / terminal states).
 import test from "node:test"
 import assert from "node:assert/strict"
-import { formatDayTime, formatInterval, parseScheduleCid, parseScheduleEntries, parseScheduleTextData, scheduleCancelAction, scheduleDisplayText, scheduleMapOfRooms, scheduleSourceLabel, scheduleStatusLine } from "../ui/src/relay/schedule.ts"
+import { formatDayTime, formatInterval, parseScheduleCid, parseScheduleEntries, scheduleCancelAction, scheduleDisplayText, scheduleMapOfRooms, updateScheduleMap, EMPTY_SCHEDULES, scheduleSourceLabel, scheduleStatusLine } from "../ui/src/relay/schedule.ts"
 
 const NOW = new Date(2026, 9, 29, 14, 0, 0).getTime() // local 2026-10-29 14:00
 
 function entry(extra = {}) {
-  return {
+  const value = {
     id: "sch_0123456789abcdef",
     accountId: "admin",
     roomId: "room-a",
@@ -26,6 +26,8 @@ function entry(extra = {}) {
     stateAt: NOW,
     ...extra,
   }
+  if (extra.kind === "every" && !extra.at) delete value.at
+  return value
 }
 
 test("sanitize: accepts valid entries, drops malformed shapes and missing once/every fields", () => {
@@ -45,37 +47,44 @@ test("sanitize: accepts valid entries, drops malformed shapes and missing once/e
   assert.deepEqual(parseScheduleEntries(null), [])
 })
 
-test("sanitize (legacy relay compat): accepts full text and derives preview; drops entries with neither", () => {
-  const legacy = parseScheduleEntries([entry({ text: "Legacy full text", textPreview: undefined, hasText: undefined })])
-  assert.equal(legacy.length, 1)
-  assert.equal(legacy[0].text, "Legacy full text")
-  assert.equal(legacy[0].textPreview, "Legacy full text", "preview derived from full text so display stays uniform")
-  assert.equal(legacy[0].hasText, true)
-  assert.equal(scheduleDisplayText(legacy[0]), "Legacy full text")
-  assert.deepEqual(parseScheduleEntries([entry({ textPreview: undefined, hasText: undefined })]), [], "missing both text and textPreview -> drop invalid entry")
-})
-
-test("on-demand full text response: schedule_text data yields {id, text}, malformed returns null", () => {
-  assert.deepEqual(parseScheduleTextData({ id: "sch_0123456789abcdef", text: "Full body text" }), { id: "sch_0123456789abcdef", text: "Full body text" })
-  assert.equal(parseScheduleTextData({ id: "bad-id", text: "x" }), null)
-  assert.equal(parseScheduleTextData({ id: "sch_0123456789abcdef" }), null)
-  assert.equal(parseScheduleTextData(null), null)
-  assert.equal(parseScheduleTextData("nope"), null)
+test("roster metadata forbids full bodies, unrecognized fields and mixed timing", () => {
+  assert.deepEqual(parseScheduleEntries([entry({ text: "Full message" })]), [])
+  assert.deepEqual(parseScheduleEntries([entry({ creationKey: "never public" })]), [])
+  assert.deepEqual(parseScheduleEntries([entry({ textPreview: undefined, hasText: undefined })]), [])
+  assert.deepEqual(parseScheduleEntries([entry({ kind: "every", intervalMs: 60000, at: NOW })]), [])
 })
 
 test("roster snapshot: rooms with schedules enter map; batch without schedules reports seen=false", () => {
   const rooms = [
-    { id: "room-a", schedules: [entry()] },
+    { id: "room-a", accountId: "admin", deviceId: "dev-1", schedules: [
+      entry(), entry({ accountId: "other" }), entry({ deviceId: "other" }), entry({ roomId: "other" }),
+    ] },
     { id: "room-b", schedules: [] },
     { id: "room-c" },
   ]
   const { map, seen } = scheduleMapOfRooms(rooms)
   assert.equal(seen, true)
   assert.equal(map["room-a"].length, 1)
-  assert.deepEqual(map["room-b"], [])
+  assert.equal("room-b" in map, false)
   assert.equal("room-c" in map, false)
   assert.equal(scheduleMapOfRooms([{ id: "room-c" }]).seen, false)
   assert.equal(scheduleMapOfRooms(null).seen, false)
+})
+
+test("large idle rosters share an empty projection and special room ids act as ordinary keys", () => {
+  const rooms = Array.from({ length: 10000 }, (_, n) => ({ id: "room-" + n, schedules: [] }))
+  const { seen, map } = scheduleMapOfRooms(rooms)
+  assert.ok(seen)
+  assert.equal(map, EMPTY_SCHEDULES)
+  assert.equal(updateScheduleMap(map, "missing", []), map)
+  for (const roomId of ["constructor", "__proto__", "toString"]) {
+    const list = [entry({ roomId })]
+    const added = updateScheduleMap(map, roomId, list)
+    assert.equal(added[roomId], list)
+    assert.equal(map[roomId], undefined)
+    assert.equal(updateScheduleMap(added, roomId, [])[roomId], undefined)
+    assert.equal(Object.getPrototypeOf(added), null)
+  }
 })
 
 test("cid label: sch_<id>_<fireNo> parses to 'Scheduled · run N'; normal cids return null", () => {
@@ -183,4 +192,25 @@ test("local schedule minutes reject gaps and preserve both offsets including hal
     if (tz === undefined) delete process.env.TZ
     else process.env.TZ = tz
   }
+})
+
+test("a held copy remains reviewable and never advertises a future dispatch", () => {
+  const [restored] = parseScheduleEntries([entry({ state: "held", kind: "every", intervalMs: 60000 })])
+  assert.equal(restored.state, "held")
+  assert.match(scheduleStatusLine(restored, NOW), /On hold after restore/)
+  assert.equal(scheduleCancelAction(restored).text, "Dismiss")
+  assert.equal(scheduleCancelAction(restored).label, "Dismiss restored message: Remember weekly report")
+})
+
+test("a pending action keeps its own warning and retry label", () => {
+  const warning = "Dismissal could not be saved. This message is still on hold. Try again."
+  const [held, running] = parseScheduleEntries([
+    entry({ state: "held", pendingAction: "dismiss", lastError: warning }),
+    entry({ id: "sch_secondkey", pendingAction: "cancel", lastError: "The timer may still be sent." }),
+  ])
+  assert.equal(scheduleStatusLine(held, NOW), warning)
+  assert.equal(scheduleCancelAction(held).label, "Retry dismissal of Remember weekly report")
+  assert.equal(scheduleCancelAction(running).text, "Retry")
+  assert.match(scheduleCancelAction(running).label, /Retry cancellation/)
+  assert.match(scheduleStatusLine(running, NOW), /may still be sent/)
 })

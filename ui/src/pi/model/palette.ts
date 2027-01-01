@@ -1,11 +1,12 @@
 /**
  * Command palette (plan §7.3 command-palette, P5.5 line c; design G01 G07 B14). Pure functions, loaded directly by node --test.
  * Command group uses the 9 design commands (keycaps computed via shortcuts.ts); session group merges sessions across all devices (mergeDeviceSessions),
- * leading markers reflect real attention (attentionForRoom + rowMarkerOf), group label "device/dir".
+ * leading markers reflect real attention (indexRoomAttention + rowMarkerOf), group label "device/dir".
  */
-import { attentionForRoom, type AttentionItem } from "../../relay/attention.ts"
-import { attributeSessionsAcrossDevices, baseName, mergeDeviceSessions, pathKeyOf, type Device, type ListedSession, type RoomInfo, type SessionEntry } from "../../relay/devices.ts"
+import { indexRoomAttention, type AttentionItem } from "../../relay/attention.ts"
+import { baseName, mergeDeviceSessions, pathKeyOf, roomCandidatesForDevices, type Device, type ListedSession, type RoomInfo, type SessionEntry } from "../../relay/devices.ts"
 import type { BodySearchPage } from "../../shell/searchModel.ts"
+import { paletteMatches } from "./composerInput.ts"
 import { rowMarkerOf, type PiRowMarkerKind } from "./rowMarker.ts"
 import { t, tpl } from "../../i18n/index.ts"
 
@@ -25,7 +26,7 @@ export const PI_PALETTE_COMMANDS: readonly PiPaletteCommand[] = [
   { key: "settings", label: t("Settings"), icon: "settings" },
 ]
 
-/** Recent session count when query is empty (design: 4); max searchable pool with query is 50 (plan §7.3) */
+/** Recent session count when query is empty (design: 4); show the first 50 after matching */
 export const PALETTE_RECENT = 4
 export const PALETTE_SESSIONS_MAX = 50
 
@@ -51,31 +52,32 @@ export function paletteSessionsOf(input: {
   sessionsByDevice: Readonly<Record<string, readonly SessionEntry[]>>
   attention: readonly AttentionItem[]
   currentRoomId?: string | null
+  currentDeviceId?: string | null
+  query?: string
+  limit?: number
 }): PiPaletteSession[] {
-  // Same cross-device attribution as the sidebar (B-1): a session two
-  // devices claim is offered once, under its owning device.
-  const deviceById = new Map(input.devices.map((device) => [device.id, device]))
-  const tagged: (ListedSession & { deviceId: string })[] = []
+  const lookup = indexRoomAttention(input.attention)
+  const rows: PiPaletteSession[] = []
+  const deviceRooms = roomCandidatesForDevices(input.rooms, input.devices.length)
   for (const device of input.devices) {
-    for (const s of mergeDeviceSessions(device, [...input.rooms], [...(input.sessionsByDevice[device.id] ?? [])])) {
-      tagged.push({ ...s, deviceId: device.id })
+    const deviceId = device.id
+    for (const row of mergeDeviceSessions(device, deviceRooms(deviceId), input.sessionsByDevice[deviceId] ?? [])) {
+      const group = `${device.name ?? deviceId}/${baseName(row.cwd)}`
+      if (input.query && !paletteMatches(input.query, row.title, group, row.cwd, row.firstMessage)) continue
+      const marker = rowMarkerOf(lookup(row.id, deviceId), row.busy, row.online, row.openable)
+      rows.push({ id: row.id, title: row.title, marker, group, deviceId, updatedAt: row.updatedAt ?? 0, row })
     }
   }
-  const rows: PiPaletteSession[] = []
-  for (const s of attributeSessionsAcrossDevices(tagged)) {
-    const { deviceId, ...row } = s
-    const device = deviceById.get(deviceId)
-    const marker = rowMarkerOf(attentionForRoom(input.attention, s.id), s.busy, s.online, s.openable)
-    rows.push({ id: s.id, title: s.title, marker, group: `${device?.name ?? deviceId}/${baseName(s.cwd)}`, deviceId, updatedAt: s.updatedAt ?? 0, row })
-  }
-  const current = input.currentRoomId ?? ""
+  const current = (row: PiPaletteSession) => row.id === input.currentRoomId &&
+    (!input.currentDeviceId || row.deviceId === input.currentDeviceId)
   return rows
-    .sort((a, b) => (a.id === current ? -1 : b.id === current ? 1 : b.updatedAt - a.updatedAt))
-    .slice(0, PALETTE_SESSIONS_MAX)
+    .sort((a, b) => Number(current(b)) - Number(current(a)) || b.updatedAt - a.updatedAt)
+    .slice(0, input.limit ?? PALETTE_SESSIONS_MAX)
 }
 
 /** One body-search hit as a palette row (A-3: the palette's lower "body matches" section). */
 export type PiPaletteBodyHit = {
+  accessRevision?: string
   id: string
   title: string
   /** "device name / directory name", same shape as the session rows */
@@ -87,26 +89,22 @@ export type PiPaletteBodyHit = {
   session: string
   cwd: string
   mtime: number
+  clearedAt: number
+  fileRevision: string
   deviceId: string
 }
 
-/**
- * Body-search page -> palette body rows. Body search runs on ONE device (the
- * selected one; the extension scans that device's plaintext session files, and
- * the relay refuses enc rooms before the command ever leaves the server), so
- * every row is stamped with that device. Hits the title section already shows
- * (same session id, or the same file path by the shared device-path rule,
- * pathKeyOf) are dropped: a session must appear once, in the title section.
- * Page order is kept (the merge already sorted by mtime, newest first).
- */
+/** Do not hide a match just because a different computer has the
+ * same ID or a path with the same spelling. */
 export function paletteBodyHitsOf(
   page: BodySearchPage,
-  device: { id: string; name: string; platform?: string | null },
-  exclude: readonly { id: string; path?: string }[],
+  device: { id: string; name: string; accessRevision?: string; platform?: string | null },
+  exclude: readonly { id: string; path?: string; deviceId?: string }[],
 ): PiPaletteBodyHit[] {
   const norm = (path: string) => pathKeyOf(path, device.platform)
-  const shownIds = new Set(exclude.map((x) => x.id))
-  const shownPaths = new Set(exclude.flatMap((x) => (x.path ? [norm(x.path)] : [])))
+  const listed = exclude.filter(row => !row.deviceId || row.deviceId === device.id)
+  const shownIds = new Set(listed.map((x) => x.id))
+  const shownPaths = new Set(listed.flatMap((x) => (x.path ? [norm(x.path)] : [])))
   return page.results
     .filter((hit) => !shownIds.has(hit.id) && !shownPaths.has(norm(hit.session)))
     .map((hit) => ({
@@ -118,6 +116,9 @@ export function paletteBodyHitsOf(
       session: hit.session,
       cwd: hit.cwd,
       mtime: hit.mtime,
+      clearedAt: hit.clearedAt,
+      fileRevision: hit.fileRevision,
+      ...(device.accessRevision && { accessRevision: device.accessRevision }),
       deviceId: device.id,
     }))
 }

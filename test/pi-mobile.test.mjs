@@ -54,9 +54,9 @@ test("mobile surface markers: P11-MOB-01 through P11-MOB-11 all selectable", asy
 
 test("P11: folders collapsed by default and group headers omit session count (desktop + mobile)", async () => {
   const desktop = await read("ui/src/pi/containers/CursorUnifiedSidebar.tsx")
-  assert.equal(desktop.includes("folders[group.key] !== false"), true, "desktop defaults collapsed")
+  assert.ok(desktop.includes("useSessionSidebar"), "desktop uses the shared folder model")
   const mobile = await read("ui/src/pi/mobile/useMobileSidebarData.ts")
-  assert.equal(mobile.includes("scopeState.folders[group.key] !== false"), true)
+  assert.equal((await read("ui/src/pi/hooks/useSessionSidebar.ts")).includes("scopeState.folders[group.key] !== false"), true)
   const shared = await read("ui/src/pi/sidebar/useSidebarLocal.ts")
   assert.ok(mobile.includes("toggleFolder(groupId, shown?.collapsed)"))
   assert.ok(shared.includes("!(cur.folders[groupId] ?? true)"), "first tap expands and writes false")
@@ -256,16 +256,32 @@ test("S6 r4: search page enters history stack below overlays and waits for senti
   assert.equal(nav.includes('const layers: NavLayer[] = ui.search != null ? ["search", ...overlays] : overlays'), true)
   assert.equal(nav.includes('} else if (top === "search") act.setSearch(null)'), true)
   assert.equal(nav.includes("useMobileNavigation({ overlayCount: layers.length, closeTopOverlay })"), true)
-  assert.equal(nav.includes("if (layerClosed && layers.length === 0 && historyState()?.__piMobileLayer) pushAfterSentinel(targetOf(step))"), true)
+  assert.equal(nav.includes("if (historyState()?.__piMobileLayer) pushAfterSentinel(targetOf(step))"), true, "wait for a pop even across separate commits")
   assert.equal(nav.includes("if (historyState()?.__piMobileLayer) pushAfterSentinel(to)"), true, "pushed page forward waits on sentinel")
   // Both modes mutate only ui.search and close via actions.closeSearch
   const phone = await read("ui/src/pi/containers/PhoneApp.tsx")
   assert.equal(phone.includes('openSearch: () => act.setSearch(""),'), true)
   assert.equal(phone.includes("closeSearch: () => act.setSearch(null),"), true)
   // Search disables row capping so rows folded under More N remain searchable
-  const data = await read("ui/src/pi/mobile/useMobileSidebarData.ts")
-  assert.equal(data.includes("const uncapped = input.search?.open ? { maxRows: Number.POSITIVE_INFINITY } : {}"), true)
-  assert.equal(data.includes("expanded: p.ui.expanded, ...uncapped })"), true)
+  const data = await read("ui/src/pi/hooks/useSessionSidebar.ts")
+  assert.match(data, /showAll = searching \|\| !!listHome \|\| archiveView/)
+  assert.match(data, /sidebarLimits\(paged \? \{\} : undefined, showAll\)/)
+  const { mapSidebarGroups, sidebarLimits } = await import("../ui/src/pi/model/sidebarGroups.ts")
+  const devices = [{ id: "pc", name: "Test", projects: ["/work"], online: true }]
+  const sessions = Array.from({ length: 206 }, (_, i) => ({
+    id: String(i), title: String(i), deviceId: "pc", cwd: "/work", updatedAt: 207 - i, online: true,
+  }))
+  for (const [grouping, capped] of [["device", 5], ["flat", 200]]) {
+    const visible = showAll => mapSidebarGroups(sessions, devices, [], {
+      grouping, ...sidebarLimits(undefined, showAll),
+    }, (_, source) => source).groups[0].rows
+    assert.equal(visible(false).length, capped)
+    assert.deepEqual(visible(true), sessions)
+  }
+  assert.deepEqual(sidebarLimits(undefined, true), { maxRows: Infinity, limit: Infinity })
+  assert.deepEqual(sidebarLimits(undefined, false), {})
+  assert.deepEqual(sidebarLimits({}, false), { limit: Infinity })
+  assert.deepEqual(sidebarLimits({ expanded: true }, false), { maxRows: Infinity, limit: Infinity })
 })
 
 test("S6 r4: deep-link opening/unavailable sets page title stand-in instead of previous session", async () => {
@@ -300,7 +316,8 @@ test("S6 r5: desktopAddressOf mirrors mobile deep-link format on room switch and
 test("S6 r5: DesktopApp mounts usePiAddressSync (no-op in static mode; replaceState preserves state)", async () => {
   const hook = await read("ui/src/pi/hooks/usePiAddressSync.ts")
   assert.equal(hook.includes("if (isStatic) return"), true)
-  assert.equal(hook.includes("const moved = lastRoomRef.current !== null && lastRoomRef.current !== roomId"), true, "initial mount is not a switch")
+  assert.match(hook, /JSON\.stringify\(\[deviceId, roomId\]\)/)
+  assert.equal(hook.includes("const moved = lastRoomRef.current !== null && lastRoomRef.current !== owner"), true, "initial mount is not a switch")
   assert.equal(hook.includes('if (url != null) window.history.replaceState(window.history.state, "", url)'), true)
   assert.equal(hook.includes("pushState"), false)
   const desktop = await read("ui/src/pi/containers/DesktopApp.tsx")
@@ -311,7 +328,7 @@ test("S6 r5: DesktopApp mounts usePiAddressSync (no-op in static mode; replaceSt
 test("S6 r5: switching session on conversation page replaces state in place; drains stale layer sentinels on load", async () => {
   const nav = await read("ui/src/mobile/useMobileNavigation.ts")
   const open = nav.slice(nav.indexOf("const openConversation = useCallback("), nav.indexOf("const goIndex = useCallback("))
-  assert.match(open, /if \(saved\.__piMobile === "conversation" && !saved\.__piMobileLayer\) \{\r?\n\s*\/\/[^\n]*\r?\n\s*window\.history\.replaceState\(\{ __piMobile: "conversation" \}, "", currentUrl\(next\)\)/)
+  assert.match(open, /if \(saved\.__piMobile === "conversation" && !saved\.__piMobileLayer\) \{\r?\n\s*\/\/[^\n]*\r?\n\s*window\.history\.replaceState\(entry\("conversation"\), "", currentUrl\(next\)\)/)
   assert.equal(open.split("window.history.pushState(").length - 1, 1, "only pushes when entering from list")
   const phone = await read("ui/src/pi/hooks/usePiPhoneNav.ts")
   assert.equal(phone.includes("if (drainRef.current === null && historyState()?.__piMobileLayer && layers.length === 0) {"), true)
@@ -340,8 +357,8 @@ test("S6 r5: shared sidebarSearchSessionsOf matches title/cwd/firstMessage in gr
   ])
   assert.deepEqual(sidebarSearch.sidebarSearchSessionsOf(groups, "KEYBOARD-LAB").map((h) => h.id), ["d2::d"], "directory match is case-insensitive")
   assert.deepEqual(sidebarSearch.sidebarSearchSessionsOf(groups, "  "), [])
-  const data = await read("ui/src/pi/mobile/useMobileSidebarData.ts")
-  assert.equal(data.includes("results: sidebarSearchSessionsOf(shownGroups, search.query, (session) => sessionOf.get(session.id)?.firstMessage)"), true)
+  const data = await read("ui/src/pi/hooks/useSessionSidebar.ts")
+  assert.equal(data.includes("sidebarSearchSessionsOf(groups, term, row => byKey.get(row.key)?.firstMessage)"), true)
   const page = await read("ui/src/pi/mobile/MobileSearchPage.tsx")
   assert.equal(page.includes('return results.flatMap((result) => (result.kind === "session" ? (byKey.get(result.id) ?? []) : []))'), true, "preserves host ordering")
   assert.equal(page.includes("if (!results) return searchSessions(all, query)"), true)

@@ -25,7 +25,7 @@ export interface PiSearchResultsProps {
 
 /**
  * Search results (design C10 / C11; composed from kit SidebarGroup header + PiSessionRow).
- * Placed inside PiSidebar's body slot: title matches (local filter) on top, content matches (search_session_bodies after clicking "Search in bodies") below.
+ * Placed inside PiSidebar's body slot: title matches (local filter) on top, content matches (sessions.searchContent after clicking "Search in bodies") below.
  * Matching snippets are bolded (row.highlight) without background fill (inferred).
  */
 export function PiSearchResults({ variant, sections, selectedId, onOpenRow, static: staticProp, className }: PiSearchResultsProps) {

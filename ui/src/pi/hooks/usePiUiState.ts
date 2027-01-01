@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import type { SessionIntent } from "../model/sessionActions.ts"
 import type { PiBlockedBy } from "@/pi/model/composerButton"
 import { DEFAULT_PI_PREFS, LEGACY_STYLE_KEY, LEGACY_THEME_KEY, migratePiPrefs, persistPiPrefs, PI_PREFS_KEY, setPiPref, storedThemeOf, type PiPrefs, type PiThemePref } from "@/pi/model/prefs"
 
@@ -22,6 +23,7 @@ export type PiPaneView = "changes" | "terminal" | "shell" | "file"
 export interface PiUiOverlay {
   id: string
   arg?: string
+  session?: SessionIntent
 }
 
 export interface PiUi {
@@ -36,6 +38,9 @@ export interface PiUi {
   paletteOpen: boolean
   /** Phone: session list page / conversation page */
   phonePage: "list" | "chat"
+  /** One deliberate computer choice, consumed after reaching its list.
+   * Device Center temporarily unmounts the phone navigation hook. */
+  phoneListDevice?: string
   /** Sidebar search: null = inactive; "" = search box just opened */
   search: string | null
   /** Anchored menus and popover panel above tray (desktop) */
@@ -62,6 +67,7 @@ export type PiUiSeed = Partial<Omit<PiUi, "prefs">> & { prefs?: Partial<PiPrefs>
 export interface PiUiActions {
   /** Return to session view (caller calls relay.selectRoom / selectListedSession); phone switches to conversation page */
   openSession(): void
+  clearSessionViews(): void
   /** Close settings and return where user came from (device hub if entered from there, otherwise session view) */
   closeSettings?(): void
   /** New session (Shift+Cmd+O): close right pane, phone leaves list page */
@@ -83,7 +89,7 @@ export interface PiUiActions {
   /** Open file view */
   openFile(path: string): void
   setPaletteOpen(open: boolean): void
-  setPhonePage(page: "list" | "chat"): void
+  setPhonePage(page: "list" | "chat", listDevice?: string): void
   setSearch(query: string | null): void
   openMenu(menu: PiUiOverlay): void
   closeMenu(): void
@@ -215,6 +221,10 @@ export function usePiUiState(options: { seed?: PiUiSeed; persist?: boolean; onPe
   const act = useMemo<PiUiActions>(() => {
     const patch = (next: (cur: PiUi) => Partial<PiUi>) => setUi((cur) => ({ ...cur, ...next(cur) }))
     return {
+      clearSessionViews: () => patch(() => ({
+        phonePage: "list", phoneListDevice: undefined, pane: null, file: null, paletteOpen: false, search: null,
+        dialog: null, menu: null, sheet: null,
+      })),
       openSession: () =>
         patch(() => ({ view: "session", phonePage: "chat", deviceHub: false, returnToHub: false })),
       closeSettings: () =>
@@ -244,7 +254,7 @@ export function usePiUiState(options: { seed?: PiUiSeed; persist?: boolean; onPe
       togglePane: () => patch((cur) => (cur.view !== "session" ? {} : { pane: cur.pane ? null : lastPane.current })),
       openFile: (path) => patch(() => ({ pane: "file", file: path })),
       setPaletteOpen: (paletteOpen) => patch(() => (paletteOpen ? { paletteOpen: true, search: null } : { paletteOpen: false })),
-      setPhonePage: (phonePage) => patch(() => ({ phonePage })),
+      setPhonePage: (phonePage, listDevice) => patch(() => ({ phonePage, phoneListDevice: phonePage === "list" ? listDevice : undefined })),
       setSearch: (search) => patch(() => (search !== null ? { search, paletteOpen: false } : { search: null })),
       openMenu: (menu) => patch(() => ({ menu })),
       closeMenu: () => patch(() => ({ menu: null })),

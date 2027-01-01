@@ -2,7 +2,7 @@
  * Sidebar grouping (design §1.2, §3.3 session-list, §10; v1.2 D-07 / M-08, v1.3 R2-M-09). Single source of truth for product grouping:
  * since P3, piSessionGroups in adapters.ts delegates here where they overlap. Pure functions loaded directly by node --test.
  */
-import { attentionForRoom, type AttentionItem } from "../../relay/attention.ts"
+import { indexRoomAttention, type AttentionItem, type AttentionLookup } from "../../relay/attention.ts"
 import { baseName, pathKeyOf, type Device, type ListedSession } from "../../relay/devices.ts"
 import { rowMarkerOf, type PiRowMarkerKind } from "./rowMarker.ts"
 import { t, tpl } from "../../i18n/index.ts"
@@ -32,13 +32,13 @@ export type PiSidebarRow = {
   platform?: string
 }
 
-export type PiSidebarGroup = {
+export type PiSidebarGroup<Row = PiSidebarRow> = {
   key: string
   label: string
   deviceId: string
   cwd: string
   offline?: boolean
-  rows: PiSidebarRow[]
+  rows: Row[]
   more?: number
   folderOnly?: boolean
   expanded?: boolean
@@ -69,6 +69,16 @@ export const PI_FLAT_GROUP_KEY = "flat"
 export const PI_GROUP_ROWS = 5
 export const PI_FLAT_LIMIT = 200
 
+/** The server bounds a paged window. A second flat cap would silently
+ * hide rows the user just requested. Keep normal folder folding until
+ * the user expands the library, searches, or opens a complete list. */
+export function sidebarLimits(page: { expanded?: boolean } | undefined, showAll: boolean): PiSidebarOptions {
+  return {
+    ...(showAll || page?.expanded ? { maxRows: Infinity } : {}),
+    ...(showAll || page ? { limit: Infinity } : {}),
+  }
+}
+
 /**
  * Group header text in device mode (v1.3 R2-M-09: removed grouping param): "Device/Dir"; Dir only when single device or filtered to one.
  * Reused directly as row subtitle in flat mode. When dir name is missing: short form returns null, long form returns device name only.
@@ -93,8 +103,8 @@ export function waitingTrailingText(answerable: boolean | undefined): string {
   return answerable === false ? t("Waiting for your reply on the computer") : t("Waiting for your response")
 }
 
-function rowOf(session: PiSidebarSession, device: PiSidebarDevice, attention: readonly AttentionItem[]): PiSidebarRow {
-  const item = attentionForRoom(attention, session.id)
+function rowOf(session: PiSidebarSession, device: PiSidebarDevice, lookup: AttentionLookup): PiSidebarRow {
+  const item = lookup(session.id, session.deviceId)
   const row: PiSidebarRow = {
     id: session.id,
     title: session.title,
@@ -142,11 +152,15 @@ function attentionRowsOf(attention: readonly AttentionItem[], devices: readonly 
  * Rows shown in a collapsed group: first maxRows rows, plus trailing pending rows (needs reply / error, matching auto-expand rules) in original order;
  * remainder goes into "More N". Otherwise a pending row past maxRows would stay hidden even after auto-expanding.
  */
-export function cappedGroupRows<T extends { id: string }>(sorted: readonly T[], maxRows: number, attention: readonly AttentionItem[]): T[] {
+export function cappedGroupRows<T extends { id: string; deviceId?: string }>(sorted: readonly T[], maxRows: number, attention: readonly AttentionItem[]): T[] {
+  return visibleGroupRows(sorted, maxRows, indexRoomAttention(attention))
+}
+
+function visibleGroupRows<T extends { id: string; deviceId?: string }>(sorted: readonly T[], maxRows: number, lookup: AttentionLookup) {
   if (sorted.length <= maxRows) return [...sorted]
   return sorted.filter((session, index) => {
     if (index < maxRows) return true
-    const kind = attentionForRoom(attention, session.id)?.kind
+    const kind = lookup(session.id, session.deviceId)?.kind
     return kind === "waiting" || kind === "error"
   })
 }
@@ -166,25 +180,40 @@ export function sidebarGroups(
   attention: readonly AttentionItem[],
   options: PiSidebarOptions = {},
 ): PiSidebarModel {
+  const grouped = mapSidebarGroups(sessions, devices, attention, options, row => row)
+  return { attentionRows: attentionRowsOf(attention, devices), ...grouped }
+}
+
+/** Keep the original grant and file attached through filtering and sorting.
+ * A consumer can build just the visible rows without rejoining by session ID. */
+export function mapSidebarGroups<T extends PiSidebarSession, Row>(
+  sessions: readonly T[],
+  devices: readonly PiSidebarDevice[],
+  attention: readonly AttentionItem[],
+  options: PiSidebarOptions,
+  project: (row: PiSidebarRow, source: T, device: PiSidebarDevice, groupCwd: string) => Row,
+): { groups: PiSidebarGroup<Row>[]; truncated: boolean } {
   const { filter = null, grouping = "device", expanded = [], maxRows = PI_GROUP_ROWS, limit = PI_FLAT_LIMIT } = options
   const shown = filter ? devices.filter((x) => x.id === filter) : devices
-  const attentionRows = attentionRowsOf(attention, devices)
+  const lookup = indexRoomAttention(attention)
 
   if (grouping === "flat") {
-    const all = sessions
-      .flatMap((session) => {
-        const device = shown.find((d) => d.id === session.deviceId)
-        return device ? [{ session, device }] : []
-      })
-      .sort((a, b) => b.session.updatedAt - a.session.updatedAt)
-    const rows = all.slice(0, limit).map(({ session, device }) => {
-      const row = rowOf(session, device, attention)
+    const byDevice = new Map(shown.map(device => [device.id, device]))
+    const all: { session: T; device: PiSidebarDevice }[] = []
+    for (const session of sessions) {
+      const device = byDevice.get(session.deviceId)
+      if (device) all.push({ session, device })
+    }
+    all.sort((a, b) => b.session.updatedAt - a.session.updatedAt)
+    const visible = all.length <= limit ? all : all.slice(0, limit)
+    const rows = visible.map(({ session, device }) => {
+      const row = rowOf(session, device, lookup)
       const where = groupHeaderOf(shown.length, filter, device, session.cwd)
       if (where) row.subtitle = device.online ? where : tpl`${where} · Disconnected`
-      return row
+      return project(row, session, device, "")
     })
-    const groups: PiSidebarGroup[] = rows.length ? [{ key: PI_FLAT_GROUP_KEY, label: "", deviceId: filter ?? "", cwd: "", rows, flat: true }] : []
-    return { attentionRows, groups, truncated: all.length > limit }
+    const groups: PiSidebarGroup<Row>[] = rows.length ? [{ key: PI_FLAT_GROUP_KEY, label: "", deviceId: filter ?? "", cwd: "", rows, flat: true }] : []
+    return { groups, truncated: all.length > limit }
   }
 
   // Large session lists (R4 perf): bucket sessions by device+cwd in one pass and record "cwds not in projects" in appearance order,
@@ -193,7 +222,7 @@ export function sidebarGroups(
   // Different spellings of the same dir (D:/x, D:\x, d:\x) merge by device platform (pathKeyOf); group cwd / key use allowlisted spelling, or first seen if absent.
   const platformOf = new Map(devices.map((device) => [device.id, device.platform]))
   const folderOf = (deviceId: string, cwd: string) => `${deviceId}\u0000${pathKeyOf(cwd, platformOf.get(deviceId))}`
-  const byKey = new Map<string, PiSidebarSession[]>()
+  const byKey = new Map<string, T[]>()
   const extraCwdsOf = new Map<string, string[]>()
   for (const session of sessions) {
     const key = folderOf(session.deviceId, session.cwd)
@@ -212,7 +241,7 @@ export function sidebarGroups(
   }
 
   const open = new Set(expanded)
-  const groups: PiSidebarGroup[] = []
+  const groups: PiSidebarGroup<Row>[] = []
   for (const device of shown) {
     const extraCwds = extraCwdsOf.get(device.id) ?? []
     const cwds: string[] = []
@@ -228,13 +257,13 @@ export function sidebarGroups(
       mine.sort((a, b) => Number(b.online) - Number(a.online) || b.updatedAt - a.updatedAt)
       const key = sidebarGroupKey(device.id, cwd)
       const unfolded = open.has(key) && mine.length > maxRows
-      const visible = unfolded ? mine : cappedGroupRows(mine, maxRows, attention)
-      const group: PiSidebarGroup = {
+      const visible = unfolded || mine.length <= maxRows ? mine : visibleGroupRows(mine, maxRows, lookup)
+      const group: PiSidebarGroup<Row> = {
         key,
         label: groupHeaderOf(shown.length, filter, device, cwd) ?? "",
         deviceId: device.id,
         cwd,
-        rows: visible.map((x) => rowOf(x, device, attention)),
+        rows: visible.map(session => project(rowOf(session, device, lookup), session, device, cwd)),
       }
       if (!device.online) group.offline = true
       if (mine.length > visible.length) group.more = mine.length - visible.length
@@ -243,5 +272,5 @@ export function sidebarGroups(
       groups.push(group)
     }
   }
-  return { attentionRows, groups, truncated: false }
+  return { groups, truncated: false }
 }

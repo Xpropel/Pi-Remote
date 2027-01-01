@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useState } from "react";
 
 /* ─────────────────────────────────────────────────────────
  * STREAM TEXT — reusable streaming primitive
@@ -36,36 +36,45 @@ export function StreamText({
   /** fires once the full string is shown */
   onDone?: () => void;
 }) {
-  const [count, setCount] = useState(0);
-  const onProgressRef = useRef(onProgress);
-  const onDoneRef = useRef(onDone);
-  onProgressRef.current = onProgress;
-  onDoneRef.current = onDone;
+  // A replacement starts empty on its first render. Prop-only callback
+  // changes must neither restart the reveal nor leak an uncommitted handler.
+  const run = useMemo(() => ({ text, charsPerTick, tickMs }), [text, charsPerTick, tickMs]);
+  const [frame, setFrame] = useState<{ run: typeof run; end: number } | null>(null);
+  const notify = useEffectEvent((finished: boolean) => {
+    onProgress?.();
+    if (finished) onDone?.();
+  });
 
   useEffect(() => {
-    setCount(0);
-    let i = 0;
+    const step = Number.isFinite(run.charsPerTick) ? Math.max(1, Math.trunc(run.charsPerTick)) : 2;
+    let end = 0;
     const id = setInterval(() => {
-      i = Math.min(i + charsPerTick, text.length);
-      setCount(i);
-      onProgressRef.current?.();
-      if (i >= text.length) {
-        clearInterval(id);
-        onDoneRef.current?.();
+      // Advance by Unicode code points without rescanning the whole prefix.
+      for (let n = 0; n < step && end < run.text.length; n++) {
+        end += run.text.codePointAt(end)! > 0xffff ? 2 : 1;
       }
-    }, tickMs);
+      const finished = end >= run.text.length;
+      if (finished) clearInterval(id);
+      setFrame({ run, end });
+      notify(finished);
+    }, run.tickMs);
     return () => clearInterval(id);
-  }, [text, charsPerTick, tickMs]);
+  }, [run]);
 
-  const streaming = count < text.length;
-  const shown = text.slice(0, count);
-  const split = streaming ? Math.max(0, shown.length - blurTail) : shown.length;
+  const end = frame?.run === run ? frame.end : 0;
+  const streaming = end < text.length;
+  let split = end;
+  if (streaming) {
+    for (let n = 0; n < blurTail && split > 0; n++) {
+      split -= split > 1 && text.codePointAt(split - 2)! > 0xffff ? 2 : 1;
+    }
+  }
 
   return (
     <span className={className}>
-      {shown.slice(0, split)}
-      {split < shown.length && (
-        <span className="stream-tail">{shown.slice(split)}</span>
+      {text.slice(0, split)}
+      {split < end && (
+        <span className="stream-tail">{text.slice(split, end)}</span>
       )}
       {caret && (
         <span

@@ -14,10 +14,10 @@
  * channel; never include in off-page notification payloads (design D §1.6); user rename completely
  * overrides it (priority yields display, persisted firstMessage stays intact and restores if rename is undone).
  */
-// test/*.test.mjs runs .ts source directly with node; zero imports
+import { t } from "../i18n/index.ts"
+import { stripNonLayoutControls } from "../lib/plainText.ts"
 
 /** Title data-layer limit (matching relay/sessionArchive.js): 80 chars counted by code point. */
-import { t } from "../i18n/index.ts"
 export const SESSION_TITLE_MAX = 80
 
 /** Truncate by Unicode code points: iterator walks code points so surrogate pairs are never cut in half. */
@@ -27,7 +27,8 @@ export function truncateCodePoints(text: string, max: number): string {
     // Fast path: when UTF-16 length <= max, code point count is necessarily <= max
     return text
   }
-  return [...text].slice(0, max).join("")
+  // Read at most two UTF-16 units per code point even for very long prompts.
+  return Array.from(text.slice(0, 2 * max)).slice(0, max).join("")
 }
 
 /**
@@ -36,9 +37,7 @@ export function truncateCodePoints(text: string, max: number): string {
  */
 export function cleanSessionTitleText(raw: string | null | undefined): string {
   if (!raw) return ""
-  const folded = raw
-    // Strip control chars (\t\n\r are whitespace kept for next collapse step; strip remaining \u0000-\u001F and \u007F)
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "")
+  const folded = stripNonLayoutControls(raw)
     // Collapse multiline and consecutive whitespace to a single space
     .replace(/\s+/g, " ")
     .trim()
@@ -83,4 +82,9 @@ function workspaceNameOf(cwd: string | null | undefined): string {
   if (typeof cwd !== "string" || !cwd) return ""
   const parts = cwd.split(/[/\\]/).filter(Boolean)
   return parts[parts.length - 1] || cwd
+}
+
+/** Page titles can also render while the transport is still loading. */
+export function roomTitle(room: SessionTitleSource | null) {
+  return room ? sessionTitleOf(room) : t("Select a session")
 }

@@ -7,6 +7,7 @@
  *   - binary frame (including 0 bytes) -> error binary_not_allowed + 4002;
  *   - exceeding ws maxPayload -> closed at the ws layer with 1009, never enters business logic.
  */
+const { observeRoster, rosterQuery } = require("./helpers/observe-roster.cjs");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -38,7 +39,7 @@ function boot(overrides = {}) {
   });
 }
 
-/** err.v4 codes must exist in the error table; malformed frames are never retryable */
+/** err.v5 codes must exist in the error table; malformed frames are never retryable */
 function assertCoded(frame, code) {
   assert.equal(frame.code, code, JSON.stringify(frame));
   assert.ok(PROTOCOL.errors[code], "Missing from error table: " + code);
@@ -64,10 +65,11 @@ function client(port) {
   const waiters = [];
   const closed = new Promise((resolve) => ws.once("close", (code, reason) => resolve({ code, reason: String(reason) })));
   ws.on("error", () => {});
+  const observe = observeRoster()
   ws.on("message", (data, isBinary) => {
     let msg;
     try {
-      msg = JSON.parse(data.toString("utf8"));
+      msg = observe(JSON.parse(data.toString("utf8")));
     } catch {
       msg = { __raw: data.toString("utf8"), __binary: !!isBinary };
     }
@@ -146,7 +148,7 @@ test("non-object JSON / empty text frames: bad_json, keep connection open, can s
       assert.equal(c.ws.readyState, WebSocket.OPEN, `${role} must stay open after malformed frame ${JSON.stringify(raw)}`);
     }
 
-    c.send({ type: "auth", role, token: authToken(role) });
+    c.send({ type: "auth", proto: 5, role, token: authToken(role) });
     const auth = await c.type("auth_result");
     assert.equal(auth.ok, true, role);
   }
@@ -214,10 +216,10 @@ test("empty/non-object frames after auth still only return bad_json and keep con
   });
 
   await local.opened;
-  local.send({ type: "auth", role: "local", token: LOCAL_TOKEN });
+  local.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN });
   assert.equal((await local.type("auth_result")).ok, true);
   await viewer.opened;
-  viewer.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN });
+  viewer.send({ type: "auth", proto: 5, role: "viewer", token: VIEWER_TOKEN });
   assert.equal((await viewer.type("auth_result")).ok, true);
 
   for (const c of [local, viewer]) {
@@ -229,8 +231,8 @@ test("empty/non-object frames after auth still only return bad_json and keep con
   }
 
   // Bad frames did not drop the connection: normal authenticated frames still work
-  viewer.send({ type: "list_rooms" });
-  assert.ok(Array.isArray((await viewer.type("room_list")).rooms));
+  viewer.send(rosterQuery());
+  assert.ok(Array.isArray((await viewer.type("roster")).rooms));
   local.send({ type: "room_register", room: { id: "room-after-bad-json", label: "t", cwd: "/tmp", epoch: 1, instance: "inst-a" } });
   assert.equal((await local.type("room_registered")).room, "room-after-bad-json");
 });

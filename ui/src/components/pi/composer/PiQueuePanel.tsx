@@ -1,17 +1,17 @@
-import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react"
+import { useEffect, useEffectEvent, useRef, useState, type ComponentProps, type ReactNode } from "react"
 import { MENU_DIVIDER_BG, MENU_ROW_HL_HOVER, MenuSurface } from "@/components/kit"
 import { ArrowUp, Pencil, Plus, RotateCcw, X, type LucideIcon } from "@/components/kit/icons"
 import { PiButton, PiSegmentedControl } from "@/components/pi/shared"
 import { PiDeliveryReview } from "@/components/pi/shared/PiDeliveryReview"
 import { queueSummary } from "@/pi/model/tray"
+import { watchAppVisibility } from "@/platform/appVisibility"
 import { usePiStatic } from "@/components/pi/shared/layers"
 import { cn } from "@/lib/utils"
 import { agoText, DELIVERY_LABEL, hostMessageText } from "./options"
 import type { CHostMessage } from "./types"
 import type { PiRemoteQueueItem, PiRemoteQueueState } from "@/components/pi/shared/types"
-import { newCid } from "@/relay/protocol"
 import { ScheduleBody, type FetchScheduleText } from "./ScheduleBody"
-import { localScheduleTimes, toLocalInputValue, utcOffset, scheduleCancelAction, scheduleSourceLabel, scheduleStatusLine, type ScheduleCreateInput, type ScheduleEntry } from "@/relay/schedule"
+import { inDeviceZone, scheduleTime, toLocalInputValue, scheduleCancelAction, scheduleSourceLabel, scheduleStatusLine, type ScheduleCreateInput, type ScheduleEntry } from "@/relay/schedule"
 import { C_ERROR, C_SECONDARY, rowText, TOUCH_44, type CVariant } from "./styles"
 import { translate as __piT, tpl } from "../../../i18n/index.ts"
 
@@ -121,23 +121,21 @@ const SCHEDULE_INTERVAL_CHIPS = [5, 10, 20, 30, 60]
 export function ScheduleCreateForm({
   variant,
   segment,
+  review,
   onCreate,
   onClose,
 }: {
   variant: CVariant
   segment: "steer" | "follow_up"
+  review?: { id: string; text: string }
   onCreate: (input: ScheduleCreateInput) => Promise<unknown>
   onClose: () => void
 }) {
   const phone = variant === "phone"
   const t = rowText(variant)
-  const [text, setText] = useState("")
+  const [text, setText] = useState(review?.text ?? "")
   const [kind, setKind] = useState<"once" | "every">("once")
-  const [when, setWhen] = useState(() => toLocalInputValue(Date.now() + 10 * 60 * 1000))
-  const [occurrence, setOccurrence] = useState("")
-  const times = kind === "once" ? localScheduleTimes(when) : []
-  const instant = times.length === 1 ? times[0] : times.find(at => String(at) === occurrence)
-  const [zone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone)
+  const [time, setTime] = useState(() => scheduleTime(review ? "" : toLocalInputValue(Date.now() + 10 * 60 * 1000)))
   const [minutes, setMinutes] = useState(20)
   const [customMinutes, setCustomMinutes] = useState("")
   const [maxFires, setMaxFires] = useState("")
@@ -148,6 +146,22 @@ export function ScheduleCreateForm({
   // confirmation. A changed form starts a new operation.
   const attempted = useRef<{ signature: string; input: ScheduleCreateInput } | null>(null)
   const inFlight = useRef(false)
+  const refreshTime = useEffectEvent(() => {
+    const next = inDeviceZone(time)
+    if (next === time) return
+    setTime(next)
+    if (!time.submitted) setError(null)
+  })
+  useEffect(() => {
+    if (kind !== "once") return
+    const focus = () => refreshTime()
+    const release = watchAppVisibility(visible => { if (visible) refreshTime() })
+    window.addEventListener("focus", focus)
+    return () => {
+      window.removeEventListener("focus", focus)
+      release()
+    }
+  }, [kind])
   const chipCls = (active: boolean) =>
     cn(
       "rounded-full border border-solid px-2.5 py-1",
@@ -171,21 +185,27 @@ export function ScheduleCreateForm({
       setError(e instanceof Error && e.message ? e.message : __piT("Creation failed. Please try again"))
     }
   }
-  const submit = () => {
+  // An open form can outlive the selected instant. Validate at the click,
+  // while retries of an identical request keep their original expiry.
+  const submit = (now: number) => {
     if (inFlight.current) return
     const body = text.trim()
     if (!body) {
       setError(__piT("Enter the content to schedule first"))
       return
     }
-    const signature = JSON.stringify([body, segment, kind, kind === "once" ? [when, instant] : [customMinutes.trim() || String(minutes), maxFires.trim()], expireHours.trim()])
+    const timing = kind === "once" ? time.instant : [customMinutes.trim() || String(minutes), maxFires.trim()]
+    const signature = JSON.stringify([body, segment, kind, timing, expireHours.trim()])
     const previous = attempted.current
     if (previous?.signature === signature) {
+      if (kind === "once") setTime(inDeviceZone({ ...time, submitted: true }))
       void save(previous.input)
       return
     }
-    const now = Date.now()
-    const input: ScheduleCreateInput = { text: body, segment, kind }
+    const current = kind === "once" ? inDeviceZone(time) : time
+    if (current !== time) setTime(current)
+    const { when, instant, times } = current
+    const input: ScheduleCreateInput = { text: body, segment, kind, ...(review && { replaces: review.id }) }
     if (kind === "once") {
       if (when && !times.length) {
         setError(__piT("This time does not exist in your time zone. Choose another time."))
@@ -197,6 +217,10 @@ export function ScheduleCreateForm({
       }
       if (instant === undefined || instant <= now) {
         setError(__piT("Select a time in the future"))
+        return
+      }
+      if (instant !== time.instant) {
+        setError(__piT("Your time zone changed. Review the scheduled time and try again."))
         return
       }
       input.at = instant
@@ -235,7 +259,7 @@ export function ScheduleCreateForm({
         setError(__piT("Expiration hours must be greater than 0"))
         return
       }
-      input.expireAt = now + h * 60 * 60 * 1000
+      input.expireAt = Math.round(now + h * 60 * 60 * 1000)
       if (!Number.isFinite(new Date(input.expireAt).getTime())) {
         setError(__piT("Expiration time is outside the supported range."))
         return
@@ -246,12 +270,15 @@ export function ScheduleCreateForm({
       setError(__piT("Set the expiration after the first scheduled run."))
       return
     }
-    input.creationKey = newCid(now)
     attempted.current = { signature, input }
+    if (kind === "once") setTime({ ...current, submitted: true })
     void save(input)
   }
   return (
     <fieldset disabled={saving} data-slot="pi-schedule-form" className="m-0 flex min-w-0 flex-col gap-2 border-0 px-0 py-2" onChange={() => setError(null)}>
+      {review && <p className={cn(t.sub, C_SECONDARY)}>
+        {__piT("Choose a new time or interval. The previous schedule will not resume.")}
+      </p>}
       <textarea
         data-cw-id="pi-schedule-text"
         aria-label={__piT("Scheduled message content")}
@@ -279,21 +306,24 @@ export function ScheduleCreateForm({
           <input
             type="datetime-local"
             aria-label={__piT("Scheduled time")}
-            value={when}
-            onChange={(event) => { setWhen(event.currentTarget.value); setOccurrence("") }}
+            value={time.when}
+            onChange={(event) => setTime(scheduleTime(event.currentTarget.value))}
             className={cn("pi-tabular w-full min-w-0", inputCls)}
           />
           <div className={cn("flex min-w-0 flex-wrap items-center gap-1.5", t.sub, C_SECONDARY)}>
-            <span className="[overflow-wrap:anywhere]">{zone}{times.length === 1 && ` · ${utcOffset(times[0])}`}</span>
-            {times.length > 1 && (
+            <span className="[overflow-wrap:anywhere]">{time.zone}{time.times.length === 1 && ` · ${time.times[0].offset}`}</span>
+            {time.times.length > 1 && (
               <select
                 aria-label={__piT("UTC offset")}
                 className={cn("pi-tabular min-w-0 max-w-full", inputCls)}
-                value={occurrence}
-                onChange={(event) => setOccurrence(event.currentTarget.value)}
+                value={time.instant ?? ""}
+                onChange={event => {
+                  const choice = time.times.find(item => String(item.at) === event.currentTarget.value)
+                  setTime({ ...time, instant: choice?.at, submitted: false })
+                }}
               >
                 <option value="">{__piT("UTC offset")}</option>
-                {times.map(at => <option key={at} value={at}>{utcOffset(at)}</option>)}
+                {time.times.map(({ at, offset }) => <option key={at} value={at}>{offset}</option>)}
               </select>
             )}
           </div>
@@ -370,7 +400,7 @@ export function ScheduleCreateForm({
       )}
       <div className={cn("flex justify-end gap-2", phone ? "pt-1" : "pt-0.5")}>
         <PiButton kind="outline" variant={variant} className={phone ? "flex-1" : FORM_BUTTON} disabled={saving} onClick={onClose}>{__piT("Collapse")}</PiButton>
-        <PiButton variant={variant} className={phone ? "flex-1" : FORM_BUTTON} disabled={saving} onClick={submit}>
+        <PiButton variant={variant} className={phone ? "flex-1" : FORM_BUTTON} disabled={saving} onClick={() => submit(Date.now())}>
           {saving ? __piT("Creating…") : __piT("Create schedule")}
         </PiButton>
       </div>
@@ -513,6 +543,7 @@ export function PiQueuePanel({
   const outboxItems = outbox?.items ?? []
   const scheduleItems = schedules ?? []
   const armedSchedules = scheduleItems.filter((s) => s.state === "armed").length
+  const heldSchedules = scheduleItems.filter((s) => s.state === "held").length
   const [scheduleFormOpen, setScheduleFormOpen] = useState(false)
   // Entering edit mode (panel "Edit" or transcript queued-bubble "Edit"), finishing full-text load, or returning after save error: focus editor and place caret at end
   // (the clicked "Edit" button was replaced by the editor, so without this focus falls back to body).
@@ -524,7 +555,7 @@ export function PiQueuePanel({
     el.focus()
     el.setSelectionRange(el.value.length, el.value.length)
   }, [editReadyId])
-  const pending = remote.items.filter((i) => i.status === "pending").length + host.steering.length + host.followUp.length + outboxItems.length + armedSchedules
+  const pending = remote.items.filter((i) => i.status === "pending").length + host.steering.length + host.followUp.length + outboxItems.length + armedSchedules + heldSchedules
   const rowY = phone ? "py-2" : "py-1.5"
   // Section headers are small gray text; non-first sections get a hairline divider above (same as menu separators, spanning card width on desktop).
   const sectionHead = (label: ReactNode, first: boolean) => (
@@ -662,7 +693,7 @@ export function PiQueuePanel({
       {!bare && (
         <div className={cn("flex items-center justify-between pb-1", t.main)}>
           <span className="font-(--cw-weight-semibold) text-(--cw-text)">{__piT("Queue")}</span>
-          <span className={cn(t.sub, C_SECONDARY)}>{queueSummary(pending, outboxItems.filter(item => item.status === "failed").length, armedSchedules)}</span>
+          <span className={cn(t.sub, C_SECONDARY)}>{queueSummary(pending, outboxItems.filter(item => item.status === "failed").length + heldSchedules, armedSchedules)}</span>
         </div>
       )}
       {outboxItems.length > 0 && (
@@ -700,13 +731,16 @@ export function PiQueuePanel({
               const cancel = scheduleCancelAction(s)
               return (
                 <div key={s.id} data-slot="pi-schedule-row" data-state={s.state} className={cn("flex min-w-0 flex-col gap-0.5", rowY)}>
-                  <ScheduleBody entry={s} phone={phone} fetchText={isStatic ? undefined : fetchScheduleText} className={t.main}>
-                    {!phone && s.state === "armed" && !(s.kind === "once" && s.dispatching) && !isStatic && onScheduleCancel && (
+                  <ScheduleBody entry={s} phone={phone} fetchText={isStatic ? undefined : fetchScheduleText} className={t.main}
+                    review={s.state === "held" && !isStatic && onScheduleCreate ? (text, close) =>
+                      <ScheduleCreateForm variant={variant} segment={s.segment} review={{ id: s.id, text }}
+                        onCreate={onScheduleCreate} onClose={close} /> : undefined}>
+                    {!phone && (s.state === "armed" || s.state === "held") && !(s.kind === "once" && s.dispatching) && !isStatic && onScheduleCancel && (
                       <IconAction icon={X} label={cancel.label} title={cancel.title} onClick={() => onScheduleCancel(s.id)} />
                     )}
                   </ScheduleBody>
-                  <span className={cn(t.sub, "[overflow-wrap:anywhere]", s.state === "failed" ? C_ERROR : C_SECONDARY)}>{scheduleStatusLine(s, now)}</span>
-                  {phone && s.state === "armed" && !(s.kind === "once" && s.dispatching) && !isStatic && onScheduleCancel && (
+                  <span className={cn(t.sub, "[overflow-wrap:anywhere]", s.state === "failed" || s.pendingAction ? C_ERROR : C_SECONDARY)}>{scheduleStatusLine(s, now)}</span>
+                  {phone && (s.state === "armed" || s.state === "held") && !(s.kind === "once" && s.dispatching) && !isStatic && onScheduleCancel && (
                     <div className={cn("-mr-2 flex justify-end", t.sub)}>
                       <TextButton variant={variant} label={cancel.label} onClick={() => onScheduleCancel(s.id)}>{cancel.text}</TextButton>
                     </div>

@@ -17,6 +17,7 @@ import {
   SETTINGS_CONTENT_WIDTH_MAX,
   SETTINGS_CONTENT_WIDTH_MIN,
   SETTINGS_DENSITIES,
+  DICTATION_LANGUAGES,
   SETTINGS_DICTATION_SHORTCUT_DEFAULT,
   SETTINGS_FONT_SIZES,
   SETTINGS_LANGUAGES,
@@ -45,7 +46,7 @@ export const SETTINGS_STORAGE_VERSION = SETTINGS_LOCAL_VERSION
 
 /**
  * Same-tab preference change broadcast: dispatched after settings writes storage so `PiSettingsHost` re-reads immediately.
- * Signal only (carries no payload); cross-tab sync still relies on `storage` event + polling fallback.
+ * Signal only (carries no payload); cross-tab sync uses the storage event and foreground checks.
  */
 export const SETTINGS_PREFS_EVENT = "pi-remote:settings-prefs"
 
@@ -68,6 +69,7 @@ export const DEFAULT_SETTINGS_PREFS: SettingsPrefs = {
   autoArchive: "never",
   micDevice: "system",
   speechToText: true,
+  dictationLanguage: "auto",
   dictationShortcut: SETTINGS_DICTATION_SHORTCUT_DEFAULT,
   newSessionMode: "agent",
   newSessionAutoTitle: true,
@@ -216,6 +218,7 @@ export function normalizeSettingsPrefs(value: unknown, base: SettingsPrefs = DEF
     autoArchive: pick(source.autoArchive, SETTINGS_AUTO_ARCHIVE, base.autoArchive),
     micDevice: text(source.micDevice, base.micDevice),
     speechToText: bool(source.speechToText, base.speechToText),
+    dictationLanguage: pick(source.dictationLanguage, DICTATION_LANGUAGES, base.dictationLanguage),
     dictationShortcut: text(source.dictationShortcut, base.dictationShortcut, 60),
     newSessionMode: pick(source.newSessionMode, SETTINGS_NEW_SESSION_MODES, base.newSessionMode),
     newSessionAutoTitle: bool(source.newSessionAutoTitle, base.newSessionAutoTitle),
@@ -373,17 +376,27 @@ export function editSettingsLocal(
   storage: SettingsStorage | null | undefined,
   change: (latest: SettingsPrefs) => SettingsPrefs,
   now = Date.now(),
+  reviewed?: SettingsPrefs,
 ) {
   let prefs = createDefaultSettingsPrefs()
+  let changed = false
   const result = writePreferenceRecord(storage, SETTINGS_STORAGE_KEY, SETTINGS_LOCAL_VERSION, current => {
     const raw = obj(current?.prefs)
-    const envelope = settingsLocalEnvelopeOf(change(normalizeSettingsPrefs(raw)), now)
+    const before = normalizeSettingsPrefs(raw)
+    // Imports are reviewed as a diff. Repeat the comparison inside every
+    // read-before-write attempt, including a concurrent tab's retry.
+    if (reviewed && !settingsPrefsEqual(before, reviewed)) {
+      prefs = before
+      changed = true
+      return null
+    }
+    const envelope = settingsLocalEnvelopeOf(change(before), now)
     prefs = envelope.prefs
     const merged: Obj = { ...raw, ...prefs, shortcuts: { ...obj(raw?.shortcuts), ...prefs.shortcuts } }
     delete merged.appearanceStyle
     return { ...current, ...envelope, prefs: merged }
   }, { envelope: true })
-  return { ...result, prefs }
+  return changed ? { ok: false as const, reason: "busy" as const, prefs } : { ...result, prefs }
 }
 
 /** Explicit replacement. Private mode, quota errors, read failures and

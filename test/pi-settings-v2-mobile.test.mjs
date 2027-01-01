@@ -5,6 +5,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -21,11 +22,26 @@ const settingsModel = await import("../ui/src/pi/settings/model.ts")
 function walk(dir, out = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name)
-    if (entry.isDirectory()) walk(full, out)
-    else if (/\.(ts|tsx|css)$/.test(entry.name) && !full.includes(`${path.sep}dev${path.sep}`)) out.push(full)
+    if (entry.isDirectory()) {
+      if (entry.name !== "dev") walk(full, out)
+    } else if (entry.isFile() && /\.(ts|tsx|css)$/.test(entry.name)) out.push(full)
   }
   return out
 }
+
+test("a dev parent directory does not hide the shipping mobile settings", t => {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "pi-settings-scan-"))
+  t.after(() => fs.rmSync(fixture, { recursive: true, force: true }))
+  const root = path.join(fixture, "dev", "project", "mobile")
+  const expected = ["pages/General.tsx", "theme.css", "model.ts"]
+  const files = [...expected, "dev/harness.tsx", "pages/dev/play.ts", "notes.md"]
+  for (const file of files) {
+    const target = path.join(root, file)
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    fs.writeFileSync(target, "")
+  }
+  assert.deepEqual(walk(root).sort(), expected.map(file => path.join(root, file)).sort())
+})
 
 const mobileSources = walk(MOBILE_DIR)
 const mobileText = mobileSources.map((file) => fs.readFileSync(file, "utf8")).join("\n")
@@ -116,24 +132,24 @@ test("mobile geometry: single-column full width, >=44px touch targets, safe area
   assert.ok(!/52\s*\*\s*7|52 weeks/i.test(usagePage), "mobile never draws 52 weeks")
 })
 
-test("26-week calendar: 26x7 grid starting Sunday, includes today and rest of week", () => {
+test("26-week calendar: 26x7 grid starting Monday, includes today and rest of week", () => {
   const weeks = model.heatmapWeekDates("2026-10-27", 26)
   assert.equal(weeks.length, 26)
   assert.equal(weeks.every((week) => week.length === 7), true)
   const days = weeks.flat()
   assert.equal(days.length, 182)
   assert.equal(new Set(days).size, 182)
-  assert.equal(model.weekdayOf(days[0]), 0)
-  assert.equal(model.weekdayOf(days[6]), 6)
+  assert.equal(model.weekdayOf(days[0]), 1)
+  assert.equal(model.weekdayOf(days[6]), 0)
   assert.ok(days.includes("2026-10-27"))
-  assert.equal(days[0], "2026-05-03")
-  assert.equal(days[days.length - 1], "2026-10-31")
+  assert.equal(days[0], "2026-05-04")
+  assert.equal(days[days.length - 1], "2026-11-01")
   assert.equal(model.addDayKeys("2026-02-28", 1), "2026-03-01")
   assert.equal(model.weekdayOf("2026-02-31"), Number.NaN)
   assert.equal(model.heatmapWeekDates("bad-date").length, 26, "invalid anchor falls back to today without crashing")
 })
 
-test("host manifest parsing: providers / MCP / manual-only commands / permissive get_settings", () => {
+test("host manifest parsing: providers / manual-only commands / permissive get_settings", () => {
   assert.equal(model.authSourceLabelOf("models_json_key"), "models.json")
   assert.equal(model.authSourceLabelOf("environment"), "Environment variables")
   assert.equal(model.authSourceLabelOf("api_key"), "api_key", "unknown source displayed verbatim")
@@ -141,12 +157,6 @@ test("host manifest parsing: providers / MCP / manual-only commands / permissive
     { id: "stepfun", name: "StepFun", connected: true, configured: true, models: 2, authSource: "api_key" },
   ])
   assert.deepEqual(model.providersOf(null), [])
-  assert.deepEqual(
-    model.mcpServersOf({
-      servers: [{ name: "github", connected: true, enabled: true, exposure: "direct", toolCount: 12 }],
-    }),
-    [{ name: "github", connected: true, enabled: true, transport: null, exposure: "direct", toolCount: 12 }],
-  )
   const commands = model.commandsOf(
     {
       commands: [
@@ -250,7 +260,7 @@ test("local items persist immediately; no dead bridge/reserved markings; real re
   // Privacy mode writes prefs.privacyMode locally (never settings_set).
   assert.match(privacyPage, /<MobileSwitchRow[\s\S]*?title=\{t\("Privacy mode"\)\}[\s\S]*?checked=\{prefs\.privacyMode\}/)
   assert.match(privacyPage, /act\.setPref\("privacyMode"/)
-  assert.match(privacyPage, /Redacts display on this device only; does not modify device data/)
+  assert.match(privacyPage, /Blurs session titles and summaries on this device and hides notification details/)
   assert.doesNotMatch(privacyPage, /status="reserved"/)
   assert.doesNotMatch(privacyPage, /writer\.save\("privacyMode"/, "privacy mode must not go through settings_set")
   // Local writes across pages.
@@ -288,32 +298,36 @@ test("local items persist immediately; no dead bridge/reserved markings; real re
   assert.ok(readMobile("pages/DevicesPage.tsx").includes("relay.devices"))
   assert.ok(readMobile("pages/ApprovalPage.tsx").includes("set_active_tools"))
   assert.ok(readMobile("pages/ApprovalPage.tsx").includes("get_active_tools"))
-  assert.match(approvalPage, /Enable browser identity in “Devices”/)
-  assert.doesNotMatch(approvalPage, /Enable browser identity in “General”/)
-  assert.ok(readMobile("pages/ModelPage.tsx").includes("get_provider_auth"))
-  assert.ok(readMobile("pages/ExtensionsPage.tsx").includes("get_mcp_servers"))
+  assert.match(approvalPage, /<SessionPolicy \/>/)
+  assert.match(read("ui/src/pi/settings/pages/SessionPolicy.tsx"), /Enable browser identity in “Devices”/)
+  assert.doesNotMatch(approvalPage, /act\.setPref\("approval/)
+  assert.ok(readMobile("pages/ModelPage.tsx").includes("<ModelCatalog"))
+  assert.ok(readMobile("pages/ExtensionsPage.tsx").includes("<McpServers"))
   assert.ok(usagePage.includes("useUsageActivity"))
   assert.ok(readMobile("pages/AboutPage.tsx").includes("serverDisplayName"))
   assert.match(mobileAboutPage, /OPEN_SOURCE_LICENSES/)
   assert.doesNotMatch(mobileAboutPage, /personal project|for personal use only/i)
-  assert.ok(readMobile("pages/PrivacyPage.tsx").includes("buildDataExport"))
-  assert.match(privacyPage, /runCommand\("export_session"\)/)
-  assert.ok(readMobile("pages/PrivacyPage.tsx").includes("parseSettingsImport"))
-  assert.ok(readMobile("pages/PrivacyPage.tsx").includes("downloadTextFile"))
-  assert.ok(readMobile("pages/PrivacyPage.tsx").includes("clearCacheStorage"))
+  const transfer = read("ui/src/pi/settings/pages/PrivacyTools.tsx")
+  assert.match(privacyPage, /<PrivacyStorage \/>/)
+  assert.match(privacyPage, /<PrivacyActions \/>/)
+  assert.match(transfer, /runCommand\("export_session", \{ maxChars: EXPORT_CHARS \}\)/)
+  for (const operation of ["buildDataExport", "parseSettingsImport", "downloadTextFile", "clearCacheStorage"]) {
+    assert.ok(transfer.includes(operation))
+  }
 })
 
 test("mobile data authenticity: model / extensions / approval drop fake fallbacks and refresh via real RPC", () => {
   assert.match(modelPage, /useSettingsDocument/)
-  assert.match(modelPage, /get_models_config/)
-  assert.match(modelPage, /get_available_models/)
-  assert.match(modelPage, /modelsQuery\.reload/)
-  assert.doesNotMatch(modelPage, /Re-read model list from device/i, "idle refresh copy trimmed")
-  assert.match(modelPage, /setLastModels\(\{ key: targetKey, data: modelsQuery\.data \}\)/)
-  assert.match(modelPage, /ProviderConfigModal/)
-  assert.match(modelPage, /ModelConfigModal/)
-  assert.match(modelPage, /still showing the last retrieved list/)
-  assert.match(modelPage, /disabled=\{!ready \|\| modelsLoading\}/)
+  const catalog = read("ui/src/pi/settings/pages/ModelCatalog.tsx")
+  assert.match(modelPage, /<DefaultModelChoice/)
+  assert.match(modelPage, /<ModelCatalog/)
+  assert.doesNotMatch(modelPage, /get_models_config|get_provider_auth|get_available_models/)
+  assert.match(catalog, /ProviderConfigModal/)
+  assert.match(catalog, /ModelConfigModal/)
+  assert.match(catalog, /disabled=\{data\.loading\} onClick=\{data\.reload\}/)
+  assert.match(catalog, /useProviderPage\(source\)/)
+  assert.match(catalog, /providers\.some\(provider => provider\.id === expanded\)/)
+  assert.match(catalog, /useModelPage\(present \? source : null, expanded \?\? undefined\)/)
   assert.doesNotMatch(modelPage.replace(/\/\*[\s\S]*?\*\//g, ""), /relay\.modelMeta|relay\.thinkingLevel|claude-sonnet-4-5/)
   assert.doesNotMatch(modelPage.replace(/\/\*[\s\S]*?\*\//g, ""), /fallbackModel|currentThinking/)
 
@@ -326,7 +340,7 @@ test("mobile data authenticity: model / extensions / approval drop fake fallback
     "No MCP servers configured",
     "No prompt templates found",
   ]) {
-    assert.ok(extensionsPage.includes(text), `extensions page missing empty copy: ${text}`)
+    assert.ok(extensionsPage.includes(text) || read("ui/src/pi/settings/pages/McpServers.tsx").includes(text), `extensions page missing empty copy: ${text}`)
   }
 
   assert.doesNotMatch(mobileText, /FALLBACK_TOOLS|FALLBACK_ACTIVE/)
@@ -390,11 +404,11 @@ test("mobile devices page mounts viewer identity (C-D2), sharing bridge / state 
     "identity section mounts after device list",
   )
 
-  assert.match(section, /loadIdentityBridge/)
+  assert.match(section, /identityActions\(p\.relay\)/)
   assert.match(section, /from "\.\.\/\.\.\/pages\/identityApi\.ts"/)
   assert.doesNotMatch(section, /@\/relay\/viewerIdentity|createViewerIdentityCore|indexedDB|generateKeyPair/)
 
-  assert.match(section, /identityStateViewOf\(await active\.getState\(\)\)/)
+  assert.match(section, /identityStateViewOf\(\{ \.\.\.identitySignal/)
   for (const phase of ["none", "not-registered", "waiting-ack", "ready"]) {
     assert.ok(section.includes(`"${phase}"`), `identity section missing phase ${phase}`)
   }
@@ -402,7 +416,9 @@ test("mobile devices page mounts viewer identity (C-D2), sharing bridge / state 
   assert.match(section, /Enable viewer identity/)
   assert.match(section, /IDENTITY_UNRECOVERABLE_WARNING/)
   assert.match(section, /disabled=\{!enableAcked \|\| busy !== null \|\| registration\.missing\}/)
-  assert.match(section, /await bridge\.enable\(registration\.token \|\| undefined\)/)
+  assert.match(section, /await bridge\.enable\(registration\.token \|\| undefined, phase === "ready" \? undefined : registration\.options\)/)
+  assert.match(section, /registration\.enrollment/)
+  assert.match(read("ui/src/pi/settings/pages/RegistrationToken.tsx"), /const \[admin, setAdmin\] = useState\(false\)/)
   assert.match(section, /formatFingerprintText\(view\?\.keyFp\)/)
   assert.match(section, /formatFingerprintText\(view\?\.ackFp\)/)
   assert.match(section, /backupStatusTextOf/)
@@ -422,15 +438,21 @@ test("mobile identity section: passphrase backup export/import and viewer roster
   assert.match(section, /createIdentityBackup/)
   assert.match(section, /await bridge\.exportAck\(\)/)
   assert.match(section, /openIdentityBackup/)
-  assert.match(section, /await bridge\.importAck\(opened\.ack\)/)
+  assert.match(section, /await bridge\.importAck\(opened\.ack, view\?\.ackFp \?\? null\)/)
   assert.match(section, /downloadTextFile/)
   assert.match(section, /type="file"/)
-  assert.match(section, /authorizedViewerRowsOf/)
-  assert.match(section, /isSelfViewerRow/)
-  assert.match(section, /Current browser/)
-  assert.match(section, /data-sm-viewer=\{row\.viewerId\}/)
-  assert.match(section, /await bridge\.revokeViewer\(revokeTarget\.viewerId\)/)
-  for (const panel of ["enable", "forget", "export", "import", "revoke"]) {
+  assert.match(section, /<ViewerRegistry phone=\{true\}/)
+  const registry = read("ui/src/pi/settings/pages/ViewerRegistry.tsx")
+  assert.match(registry, /useViewerRegistry\(p\.relay\)/)
+  assert.match(read("ui/src/pi/settings/pages/useViewerRegistry.ts"), /authorizedViewerRowsOf\(page\.viewers\)/)
+  assert.match(registry, /isSelfViewerRow/)
+  assert.match(registry, /Current browser/)
+  assert.match(registry, /data-sm-viewer=\{row\.viewerId\}/)
+  assert.match(registry, /await bridge\.revokeViewer\(viewerId, registration\)/)
+  assert.match(registry, /await bridge\.updateViewer\(viewerId, registration, change\.name, change\.admin\)/)
+  assert.match(registry, /<ViewerRevocation/)
+  assert.match(registry, /data-sm-identity-panel=/)
+  for (const panel of ["enable", "forget", "export", "import"]) {
     assert.ok(section.includes(`data-sm-identity-panel="${panel}"`), `identity section missing panel ${panel}`)
   }
   for (const cls of [".sm-identity-block", ".sm-identity-fp", ".sm-identity-panel", ".sm-identity-input", ".sm-identity-check"]) {

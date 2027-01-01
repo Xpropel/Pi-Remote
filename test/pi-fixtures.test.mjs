@@ -23,7 +23,7 @@ import { groupItems, toolDisplayState } from "../ui/src/relay/transcript.ts"
 import { contextReadout, contextRingOf } from "../ui/src/relay/contextUsage.ts"
 import { canMutateRemoteQueueItem, remoteQueueSourceLabel } from "../ui/src/relay/remoteQueue.ts"
 import { deriveComposer, ATTACHMENT_MAX_COUNT } from "../ui/src/chat/composerMachine.ts"
-import { searchSessions, bodySearchPageOf, highlightParts, BODY_SEARCH_QUERY_MIN } from "../ui/src/shell/searchModel.ts"
+import { searchSessions, highlightParts, BODY_SEARCH_QUERY_MIN } from "../ui/src/shell/searchModel.ts"
 import { parseMentionTrigger, collectTranscriptFiles, filterMentionFiles } from "../ui/src/chat/composer/mention.ts"
 import { parseResourceCommands } from "../ui/src/chat/slashParse.ts"
 import { parseThinkingLevels, currentThinkingLevel, thinkingLevelLabel } from "../ui/src/chat/thinkingLevels.ts"
@@ -208,12 +208,12 @@ test("a/session-list states: expanding More 7 shows 12 rows; flat has 17 rows wi
   assert.equal(flat.groups[0].rows.at(-1).id, "s18")
 })
 
-test("a/session-search: 2 title matches (local), 2 body matches (search_session_bodies, 13 files scanned), hit highlights", async () => {
+test("a/session-search: 2 title matches (local), 2 body matches (sessions.searchContent, 13 files scanned), hit highlights", async () => {
   const { relay } = await load("session-search")
   const titles = searchSessions(relay.listedSessions, "keyboard")
   assert.deepEqual(titles.map((x) => x.id), ["r-s1", "r-s10"])
   assert.ok("keyboard".length >= BODY_SEARCH_QUERY_MIN, "query meets body search minimum length")
-  const page = bodySearchPageOf(await relay.searchSessionBodies("keyboard"))
+  const page = await relay.searchSessionBodies({ deviceId: "d-mbp", query: "keyboard", signal: new AbortController().signal })
   assert.equal(page.results.length, 2)
   assert.deepEqual(page.results.map((x) => x.matchCount), [1, 2])
   assert.equal(page.scannedFiles, 13)

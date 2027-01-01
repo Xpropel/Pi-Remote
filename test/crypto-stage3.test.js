@@ -1,4 +1,5 @@
 "use strict";
+const { issuePairing } = require("./helpers/device-admin.cjs");
 /**
  * Crypto Phase 3 - body encryption, tier (b) (design A sections 4.1 / 5 / 7 / 8
  * phase 3 / 10), cross-end acceptance harness.
@@ -510,7 +511,7 @@ const popFor = (keys, code) =>
 async function authedViewer(relay, caps) {
   const v = client(relay.viewerPort);
   await v.opened;
-  const frame = { type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 4 };
+  const frame = { type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 5 };
   if (caps) frame.caps = caps;
   v.send(frame);
   const res = await v.type("auth_result");
@@ -518,9 +519,9 @@ async function authedViewer(relay, caps) {
   return { conn: v, authResult: res };
 }
 
-async function adminPairCode(v, id) {
-  v.send({ type: "pair_create", id, adminToken: ADMIN_TOKEN });
-  const ack = await v.type("ack", (f) => f.id === id);
+async function adminPairCode(relay, v, id) {
+  v.send(issuePairing(relay, id, ADMIN_TOKEN));
+  const ack = await v.type("result", (f) => f.id === id);
   assert.equal(ack.ok, true, JSON.stringify(ack));
   return ack.data.code;
 }
@@ -528,12 +529,12 @@ async function adminPairCode(v, id) {
 /** Pair a keyed device (Phase 1 flow) so it exists in the roster as a key
  *  holder; returns its key material. */
 async function pairKeyDevice(relay, adminViewer, deviceId) {
-  const code = await adminPairCode(adminViewer, `pc3-${deviceId}`);
+  const code = await adminPairCode(relay, adminViewer, `pc3-${deviceId}`);
   const keys = genDeviceKeys();
   const c = client(relay.localPort);
   await c.opened;
   c.send({
-    type: "pair",
+    type: "pair", proto: 5,
     code,
     device: { id: deviceId, name: "stage3 device", platform: "linux" },
     keys: { signPub: keys.signPub, boxPub: keys.boxPub, pop: popFor(keys, code) },
@@ -553,7 +554,7 @@ async function keyAuthDevice(relay, deviceId, keys, caps) {
   c.send({
     type: "auth",
     role: "local",
-    proto: 4,
+    proto: 5,
     caps,
     deviceId,
     keyFp: keyFingerprint(keys.signPub),
@@ -775,6 +776,7 @@ async function setupDevice(t, deviceId = "dev-s3") {
   const rck = crypto.randomBytes(32);
   const keyInfo = { ackFp: ackFpOf(ack), rckWrap: refWrapRck(ack, rck) };
   const encFields = { ackFp: keyInfo.ackFp, rckWrap: keyInfo.rckWrap };
+  dev.send({ type: "ack_report", ackFp: keyInfo.ackFp });
   return { relay, admin, dev, deviceId, keys, ack, rck, keyInfo, encFields, closeRelay };
 }
 
@@ -792,10 +794,11 @@ test("stage3 T1: same-corpus parity - enc snapshot decrypts to the plaintext roo
   if (!needRelay(t)) return;
   const { relay, admin, dev, ack, rck, keyInfo, encFields } = await setupDevice(t);
 
-  // Plaintext twin room, owned by its own freshly paired device so the two
-  // rooms never fight over one connection's room binding.
-  const plainKeys = await pairKeyDevice(relay, admin, "dev-s3-plain");
-  const { conn: devPlain } = await keyAuthDevice(relay, "dev-s3-plain", plainKeys, ["crypto.auth"]);
+  // A shared local token explicitly selects the plaintext path.
+  const devPlain = client(relay.localPort);
+  await devPlain.opened;
+  devPlain.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5 });
+  assert.equal((await devPlain.type("auth_result")).auth, "shared");
   t.after(() => devPlain.close());
 
   await registerRoom(devPlain, "s3-plain", "dev-s3-plain", null);
@@ -1025,6 +1028,14 @@ test("stage3 T5: relay blindness - no body markers, ACK or RCK anywhere in the d
 /* T6: legacy migration mini-flow (conditional on the bridge surface)  */
 /* ------------------------------------------------------------------ */
 
+function migrationDigest(room, registration) {
+  const { rev, nonce, count } = registration.migrationSource;
+  assert.equal(count, CORPUS.length);
+  const hash = crypto.createHash("sha256").update("pi-remote-migration-source-v1\n" + room + "\n" + rev + "\n" + nonce + "\n");
+  for (const row of CORPUS) hash.update(canonicalJson(row)).update("\n");
+  return hash.digest("hex");
+}
+
 test("stage3 T6: legacy plaintext room migration via the device path", { timeout: 60000 }, async (t) => {
   if (!needRelay(t)) return;
   // The relay half of migration is a protocol surface (snapshot frame +
@@ -1043,9 +1054,9 @@ test("stage3 T6: legacy plaintext room migration via the device path", { timeout
   t.after(() => dev.close());
 
   const roomId = "s3-mig";
-  await registerRoom(dev, roomId, "dev-s3-mig", null);
-  seedRoom(dev, roomId, CORPUS, null);
-  await sleep(400);
+  // Simulate an older generation already stored before pairing.
+  relay.store.seedOrMerge(roomId, CORPUS);
+  relay.store.flushAll();
 
   // Sanity: the plaintext generation really is on disk before migration.
   const before = readAllFiles(relay.__dir).map((f) => f.text).join("\n");
@@ -1058,8 +1069,14 @@ test("stage3 T6: legacy plaintext room migration via the device path", { timeout
   const ack = crypto.randomBytes(32);
   const rck = crypto.randomBytes(32);
   const keyInfo = { ackFp: ackFpOf(ack), rckWrap: refWrapRck(ack, rck) };
+  dev.send({ type: "ack_report", ackFp: keyInfo.ackFp });
+  const probe = await registerRoom(dev, roomId, "dev-s3-mig", null);
+  assert.equal(probe.keyPending, true);
+  assert.equal(probe.msgCount, CORPUS.length);
+  assert.equal(probe.enc, 0);
+  assert.equal(relay.rooms.peek(roomId).online, false);
   const envelopes = await sealCorpus(rck);
-  const trailer = { msgCount: CORPUS.length, lastHash: envelopes[envelopes.length - 1].h };
+  const trailer = { msgCount: CORPUS.length, lastHash: envelopes[envelopes.length - 1].h, sourceDigest: migrationDigest(roomId, probe) };
 
   const migrate = (tr) => {
     dev.send({ type: "snapshot", room: roomId, messages: envelopes, enc: { ...keyInfo }, migration: tr });
@@ -1068,7 +1085,7 @@ test("stage3 T6: legacy plaintext room migration via the device path", { timeout
 
   // Attempt 1: a wrong trailer must be refused and the plaintext generation
   // kept (deletion only ever follows a successful verification, design 5).
-  const bad = await migrate({ msgCount: trailer.msgCount, lastHash: "0".repeat(64) });
+  const bad = await migrate({ ...trailer, lastHash: "0".repeat(64) });
   assert.equal(bad.ok, false, `bad trailer must be refused (got ${JSON.stringify(bad)})`);
   assert.ok(
     readAllFiles(relay.__dir).map((f) => f.text).join("\n").includes(`${MARK}-USER`),
@@ -1079,7 +1096,10 @@ test("stage3 T6: legacy plaintext room migration via the device path", { timeout
   const good = await migrate(trailer);
   assert.equal(good.ok, true, `correct trailer must migrate (got ${JSON.stringify(good)})`);
   assert.equal(good.msgCount, CORPUS.length);
-  await sleep(400);
+  const active = await dev.type("room_registered", f => f.room === roomId && f.enc === 1);
+  assert.deepEqual(active.keyInfo, keyInfo);
+  assert.equal(active.keyPending, undefined);
+  assert.equal(relay.rooms.peek(roomId).online, true);
 
   // Only the enc generation remains on disk.
   for (const f of readAllFiles(relay.__dir)) {
@@ -1114,30 +1134,40 @@ test("stage3 T7: refused migration leaves the room plaintext and readable (no st
   t.after(() => dev.close());
 
   const roomId = "s3-mig7";
-  await registerRoom(dev, roomId, "dev-s3-mig7", null);
-  seedRoom(dev, roomId, CORPUS, null);
-  await sleep(400);
+  // Simulate an older generation already stored before pairing.
+  relay.store.seedOrMerge(roomId, CORPUS);
+  relay.store.flushAll();
 
   const ack = crypto.randomBytes(32);
   const rck = crypto.randomBytes(32);
   const keyInfo = { ackFp: ackFpOf(ack), rckWrap: refWrapRck(ack, rck) };
+  dev.send({ type: "ack_report", ackFp: keyInfo.ackFp });
+  const probe = await registerRoom(dev, roomId, "dev-s3-mig7", null);
+  assert.equal(probe.keyPending, true);
+  assert.equal(probe.msgCount, CORPUS.length);
+  assert.equal(probe.enc, 0);
+  assert.equal(relay.rooms.peek(roomId).online, false);
   const envelopes = await sealCorpus(rck);
   dev.send({
     type: "snapshot",
     room: roomId,
     messages: envelopes,
     enc: { ...keyInfo },
-    migration: { msgCount: CORPUS.length, lastHash: "0".repeat(64) },
+    migration: { msgCount: CORPUS.length, lastHash: "0".repeat(64), sourceDigest: migrationDigest(roomId, probe) },
   });
   const bad = await dev.type("migration_result", (f) => f.room === roomId, 8000);
   assert.equal(bad.ok, false, `bad trailer must be refused (got ${JSON.stringify(bad)})`);
 
-  // Design section 5: verification precedes ANY change - a refused migration
-  // leaves the room exactly as it was, so a viewer without the content cap
-  // must still receive the plaintext snapshot (not a crypto_required refusal
-  // against a room whose stored content is still plaintext).
+  // Until the writer withdraws, no new subscription can race a pending
+  // migration. Closing it leaves the original generation intact.
   const { conn: plainViewer } = await authedViewer(relay, null);
   t.after(() => plainViewer.close());
+  plainViewer.send({ type: "subscribe", room: roomId });
+  assert.equal((await plainViewer.type("error", f => f.room === roomId)).code, "crypto_required");
+  dev.send({ type: "room_closed", room: roomId });
+  const pong = require("node:events").once(dev.ws, "pong");
+  dev.ws.ping();
+  await pong;
   plainViewer.send({ type: "subscribe", room: roomId });
   const res = await plainViewer.wait(
     (f) => f.room === roomId && (f.type === "snapshot" || f.type === "error"),

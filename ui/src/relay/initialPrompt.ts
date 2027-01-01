@@ -17,7 +17,13 @@ export function expectedChoice(choice?: PromptSelection | null): PromptSelection
   }
 }
 
+/** A retry of an explicit slash action must preserve its original meaning.
+ * Resource prompts expand on the workstation. Ordinary prose never does. */
+export type PromptIntent = "resource" | "follow"
+export type SendContext = InitialPrompt | { intent: PromptIntent; onAccepted?: (dispatched: boolean) => void }
+
 export type InitialPrompt = {
+  intent?: "follow"
   roomId: string
   deviceId: string
   expected: PromptSelection
@@ -34,6 +40,7 @@ type Options = {
   model?: ModelChoice | null
   thinkingLevel?: string | null
   askOnly?: boolean
+  canSetTools?: boolean
 }
 const readTools = ["read", "grep", "ls", "find", "tool_search"]
 
@@ -53,6 +60,9 @@ export async function prepareInitialPrompt(options: Options): Promise<PromptSele
   const { roomId, active, run, model, thinkingLevel, askOnly } = options
   const expected: PromptSelection = {}
   if (!roomId || !active()) return null
+  // Reject before applying a model or reasoning level. The actual tools
+  // write also verifies current authority after encryption and signing.
+  if (askOnly && !options.canSetTools) throw new Error(t("Admin token required"))
   if (model) {
     const choice = { provider: model.provider, modelId: model.modelId }
     const result = record(await run("set_model", choice, roomId))

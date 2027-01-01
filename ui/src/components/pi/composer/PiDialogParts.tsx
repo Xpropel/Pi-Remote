@@ -18,6 +18,7 @@ export function PiDialogStatus({
   variant,
   phase,
   error,
+  refreshOnly,
   empty,
   onRetry,
   children,
@@ -25,6 +26,7 @@ export function PiDialogStatus({
   variant: CVariant
   phase: PiDialogPhase
   error?: string | null
+  refreshOnly?: boolean
   empty?: string | null
   onRetry?: () => void
   children?: ReactNode
@@ -39,9 +41,9 @@ export function PiDialogStatus({
   if (phase === "error") {
     return (
       <div data-slot="pi-dialog-status" data-phase="error" role="alert" className={cn("flex min-h-11 flex-wrap items-center gap-x-2", text, C_ERROR)}>
-        <span className="min-w-0">{t("Read failed")}{error ? ` · ${error}` : ""}</span>
+        <span className="min-w-0">{refreshOnly && error ? error : t("Read failed") + (error ? ` · ${error}` : "")}</span>
         {onRetry && (
-          <button type="button" onClick={onRetry} className={cn("shrink-0 font-(--cw-weight-medium) underline", variant === "phone" && TOUCH_44)}>{t("Retry")}</button>
+          <button type="button" onClick={onRetry} className={cn("shrink-0 font-(--cw-weight-medium) underline", variant === "phone" && TOUCH_44)}>{refreshOnly ? t("Refresh") : t("Retry")}</button>
         )}
       </div>
     )

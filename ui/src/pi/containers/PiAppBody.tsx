@@ -1,14 +1,16 @@
-import { useEffect, useRef } from "react"
-import { usePiFrame, usePiStatic } from "@/components/pi/shared"
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef } from "react"
+import { clearHighlightCache } from "@/components/pi/conversation/highlightCache"
+import { PiSpinner } from "@/components/pi/shared/PiSpinner"
+import { usePiFrame } from "@/components/pi/shared/frame"
+import { usePiStatic } from "@/components/pi/shared/layers"
 import type { PiTheme } from "@/components/pi/shared/viewport"
 import { hasHubDeepLink, readDeviceHubPicked, shouldAutoOpenDeviceHub } from "@/pi/model/deviceHub"
 import { readPiSettingsPrefs } from "@/pi/model/settingsHost"
 import { purgeSignalDecision } from "./purgeSignal"
-import { DesktopApp } from "./DesktopApp"
-import { DeviceHubContainer } from "./DeviceHubContainer"
 import { LoginContainer } from "./LoginContainer"
-import { PhoneApp } from "./PhoneApp"
 import type { PiAppProps, PiVariant } from "./types"
+
+const SessionSurface = lazy(() => import("./SessionSurface"))
 
 /**
  * Root of the container tree (plan P5.3: no token -> LoginContainer, otherwise DesktopApp / PhoneApp by breakpoint).
@@ -21,6 +23,13 @@ import type { PiAppProps, PiVariant } from "./types"
 export function PiAppBody(props: PiAppProps & { variant: PiVariant; theme?: PiTheme }) {
   const { variant, theme, ...app } = props
   const { relay, ui, act } = app
+  useLayoutEffect(() => clearHighlightCache, [relay.viewerGrant, relay.draftKey, relay.historyEpoch])
+  const historyEpoch = useRef(relay.historyEpoch)
+  useLayoutEffect(() => {
+    if (historyEpoch.current === relay.historyEpoch) return
+    historyEpoch.current = relay.historyEpoch
+    act.clearSessionViews()
+  }, [relay.historyEpoch, act])
   /** Last processed signal timestamp (dedupes so StrictMode double-effects only call newSession once) */
   const handledPurgeAt = useRef(0)
   // Stale signals are only marked consumed without navigating (low-severity UI bug: late signal hijacking view to new-session).
@@ -64,7 +73,10 @@ export function PiAppBody(props: PiAppProps & { variant: PiVariant; theme?: PiTh
       else act.setPhonePage("list")
     }
   }, [relay.token, frame.mode, isStatic, variant, act])
-  if (!app.relay.token) return <LoginContainer {...props} />
-  if (ui.deviceHub && !isStatic) return <DeviceHubContainer {...app} variant={variant} theme={theme} />
-  return variant === "desktop" ? <DesktopApp {...app} theme={theme} /> : <PhoneApp {...app} theme={theme} />
+  if (!app.relay.token) return <LoginContainer key={relay.settingsSession.id} {...props} />
+  return (
+    <Suspense fallback={<div className="absolute inset-0 grid place-items-center"><PiSpinner size={24} live /></div>}>
+      <SessionSurface {...app} variant={variant} theme={theme} />
+    </Suspense>
+  )
 }

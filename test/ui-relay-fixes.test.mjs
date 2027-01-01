@@ -339,8 +339,9 @@ test("reducer semantics: usage/model, summary, custom, and tool patches unchange
   assert.equal(s.items.at(-1).text, "c")
 
   // User echo is still replaced by authoritative user message without duplicating
-  let echoed = reduceTranscript(emptyTranscript(), { type: "echo", text: "hi" })
-  echoed = reduceTranscript(echoed, { type: "message-end", message: user("hi") })
+  let echoed = reduceTranscript(emptyTranscript(), { type: "echo", text: "hi", cid: "mine" })
+  echoed = reduceTranscript(echoed, { type: "delivered", cid: "mine" })
+  echoed = reduceTranscript(echoed, { type: "message-end", cid: "mine", message: user("hi") })
   assert.equal(echoed.items.length, 1)
   assert.equal(echoed.items[0].echo, undefined)
 })
@@ -375,7 +376,7 @@ test("new session by cwd hitting running session: switches room then warns; open
 test("device offline keeps current room: roster clears room only on wrongDevice so history stays readable (L3 L18)", () => {
   const relay = readFileSync(new URL("../ui/src/relay/useRelay.ts", import.meta.url), "utf8")
   const at = relay.indexOf("function applyRoster(")
-  const end = relay.indexOf("ws.onmessage = ", at)
+  const end = relay.indexOf("const applyFinalFrames =", at)
   assert.ok(at > 0 && end > at, "applyRoster source must exist")
   const roster = relay.slice(at, end)
   const rule = roster.match(/if \(roomRef\.current && !harnessing[^\n]*\) \{\n\s*clearRoom\(\)/)
@@ -385,30 +386,32 @@ test("device offline keeps current room: roster clears room only on wrongDevice 
   assert.equal((roster.match(/clearRoom\(\)/g) ?? []).length, 1, "no other clearRoom path in roster")
 })
 
-test("ack settles pending queries first: dialog_answer acks never time out falsely (L3 L38)", () => {
+test("ack settles pending actions first: dialog_answer acks never time out falsely (L3 L38)", () => {
   const relay = readFileSync(new URL("../ui/src/relay/useRelay.ts", import.meta.url), "utf8")
   const at = relay.indexOf('if (type === "ack") {')
   const end = relay.indexOf("channel.ack(msg)", at)
   assert.ok(at > 0 && end > at, "ack branch must exist")
   const branch = relay.slice(at, end)
-  assert.match(branch, /if \(ackId && queriesRef\.current\.has\(ackId\)\) \{/, "pending query id handled first")
-  assert.match(branch, /settleQuery\(ackId, msg, null\)\n\s*return/, "ok resolves query before command channel")
-  assert.match(branch, /msg\.ok === false\) settleQuery\(ackId, null, new RelayError\(/, "ok:false rejects with reason")
+  assert.match(branch, /if \(ackId && actionsRef\.current\.has\(ackId\)\) \{/, "pending query id handled first")
+  assert.match(branch, /settleAction\(ackId, msg, null\)\n\s*return/, "ok resolves query before command channel")
+  assert.match(branch, /msg\.ok === false\) settleAction\(ackId, null, new RelayError\(/, "ok:false rejects with reason")
   assert.ok(relay.indexOf('if (type === "ack") {') < relay.indexOf('if (type === "command_accepted") {'), "ack runs before room filter")
 })
 
-test("reconnect when current room is not yet online: resubscribes once it appears in room_list (L19)", () => {
+test("reconnect when current room is not yet online: resubscribes once it appears in the roster (L19)", () => {
   const relay = readFileSync(new URL("../ui/src/relay/useRelay.ts", import.meta.url), "utf8")
   // New socket clears rooms subscribed on prior socket
   const authAt = relay.indexOf('if (type === "auth_result") {')
   assert.ok(authAt > 0)
-  assert.match(relay.slice(authAt, authAt + 400), /socketRoomRef\.current = null/, "auth_result success resets socketRoomRef")
-  // Both subscribe send sites record socketRoomRef
-  const sends = [...relay.matchAll(/traffic\.subscribe\(ws, frame, [^\n]*\n\s*socketRoomRef\.current = id/g)]
-  assert.equal(sends.length, 2, "both subscribe / sendResync record socketRoomRef")
+  assert.match(relay.slice(authAt, relay.indexOf("if (checkingEntry)", authAt)), /socketRoomRef\.current = null/, "auth_result success resets socketRoomRef")
+  // Initial and recovery reads pass through the same ownership check.
+  assert.match(relay, /subscribeSocket\(ws, id, since\)/)
+  assert.match(relay, /subscribeSocket\(ws, id, resume\)/)
+  assert.match(relay, /traffic\.subscribe\(ws, frame, current\)\s+socketRoomRef\.current = id/)
+  assert.match(relay, /type: "subscribe", room: id, \.\.\.expectedSession\(target\)/)
   // room_list: current room online and unsubscribed on this socket -> resubscribe with since
-  const listAt = relay.indexOf('if (type === "room_list") {')
-  const list = relay.slice(listAt, relay.indexOf('if (type === "buffer_replay"', listAt))
+  const listAt = relay.indexOf('function applyRosterUpdate(')
+  const list = relay.slice(listAt, relay.indexOf('const syncRoster =', listAt))
   assert.match(list, /if \(current\?\.online && socketRoomRef\.current !== current\.id && !lazySessionRef\.current\) \{\s*(?:\/\/[^\n]*\n\s*)*subscribeRef\.current\(current\.id, true\)/)
 })
 
@@ -493,25 +496,29 @@ test("B-3 bubble chain: queue-sync pending entries also advance sending to await
   assert.equal(bubbleOf(f, "cb7")?.failed, "Injection failed")
 })
 
-test("B-2/B-3 wiring: all three send paths capture reply disposition (sendText / replay / lazy flush)", () => {
-  const relay = readFileSync(new URL("../ui/src/relay/useRelay.ts", import.meta.url), "utf8")
-  // Shared helper: queued means queued; crypto-required rooms land awaiting on any accepted send
-  const helper = relay.slice(relay.indexOf("const noteSendAccepted"), relay.indexOf("const sendText = useCallback"))
-  assert.match(helper, /disposition === "queued"/, "disposition=queued states queued fact explicitly")
-  assert.match(helper, /roomCryptoEntryOf\(roomId\)\.status === "crypto-required"/, "crypto-required rooms lack receipt channel -> awaiting")
-  assert.match(helper, /dispatch\(\{ type: "send-queued", cid \}\)/, "dispatches send-queued")
-
-  const sendText = relay.slice(relay.indexOf("const sendText = useCallback"), relay.indexOf("const replayOutbox = useCallback"))
-  assert.match(sendText, /const accepted = await commandSendRef\.current\(plan\.command, args, targetRoom\)/, "sendText pins the room and captures reply")
-  assert.match(sendText, /noteSendAccepted\(targetRoom, cid, accepted\)/, "sendText advances bubble")
-
-  const replay = relay.slice(relay.indexOf("const replayOutbox = useCallback"), relay.indexOf("const outboxCancel = useCallback"))
-  assert.match(replay, /const accepted = await channel\.command\(roomId, plan\.command, args/, "replay captures reply")
-  assert.match(replay, /noteSendAccepted\(roomId, entry\.cid, accepted\)/, "replay advances bubble")
-
-  const flush = relay.slice(relay.indexOf("const flushLazySend = useCallback"), relay.indexOf("const markLazyRoomReady = useCallback"))
-  assert.match(flush, /const accepted = await commandSendRef\.current\(plan\.command, args\)/, "lazy flush captures reply")
-  assert.match(flush, /noteSendAccepted\(send\.sessionId, send\.cid, accepted\)/, "lazy flush advances bubble")
+test("a full resync preserves only local sends in the same mirror, including attachments and retry choices", () => {
+  const images = [{ mimeType: "image/png", data: "dGVzdA==" }]
+  const expectedSelection = { model: { provider: "demo", modelId: "mn" } }
+  let pending = reduceTranscript(emptyTranscript(), { type: "echo", text: "same", cid: "mine", images, expectedSelection })
+  pending = reduceTranscript(pending, { type: "send-queued", cid: "mine" })
+  pending = reduceTranscript(pending, { type: "remote", text: "same", cid: "other" })
+  const snapshot = { type: "snapshot", messages: [user("same")] }
+  const fresh = reduceTranscript(pending, snapshot)
+  assert.equal(fresh.items.length, 1)
+  const same = reduceTranscript(pending, { ...snapshot, carryLocal: true })
+  assert.equal(same.items.length, 2)
+  assert.equal(bubbleOf(same, "other"), undefined)
+  assert.equal(bubbleOf(same, "mine").status, "awaiting")
+  assert.deepEqual(bubbleOf(same, "mine").images, images)
+  assert.deepEqual(bubbleOf(same, "mine").expectedSelection, expectedSelection)
+  const failed = reduceTranscript(same, { type: "remote-failed", cid: "mine", text: "", error: "not accepted" })
+  const lateEcho = { ...user("same"), remote: true, cid: "mine" }
+  const next = reduceTranscript(failed, { type: "snapshot", messages: [lateEcho], carryLocal: true })
+  assert.equal(next.items.length, 1)
+  assert.equal(bubbleOf(next, "mine").failed, "not accepted")
+  assert.deepEqual(bubbleOf(next, "mine").images, images)
+  const settled = reduceTranscript(pending, { ...snapshot, carryLocal: true, settled: new Set(["mine"]) })
+  assert.equal(settled.items.length, 1)
 })
 
 test("B-2/B-3 presentation: awaiting is a first-class status displaying 'Queued on device · waiting for pi'", () => {
@@ -583,7 +590,7 @@ test("metadata reads are scoped and shared, retries never include a write", asyn
   const socket = { readyState: 1, send() {} }
   const call = async () => ++ops
   traffic.subscribe(socket, { type: "subscribe", room: "a" }, () => true)
-  const stale = traffic.read("get_settings", "a", call)
+  const stale = traffic.read("get_state", "a", call)
   traffic.subscribe(socket, { type: "subscribe", room: "b" }, () => true)
   await assert.rejects(stale, { code: "canceled" })
   const first = traffic.read("get_git_branch", "b", call)
@@ -600,4 +607,24 @@ test("metadata reads are scoped and shared, retries never include a write", asyn
     return "confirmed"
   }), "confirmed")
   assert.equal(reads, 2)
+})
+
+test("a gap page retires only explicitly confirmed local echoes, even after a template changed the text", () => {
+  let base = emptyTranscript()
+  for (const cid of ["done", "template", "pending", "review"]) {
+    base = reduceTranscript(base, { type: "echo", text: "Repeat", cid })
+  }
+  base = reduceTranscript(base, { type: "delivered", cid: "done" })
+  base = reduceTranscript(base, { type: "send-failed", cid: "review", error: "uncertain", unknown: true, drop: false })
+  const page = reduceTranscript(base, {
+    type: "append", messages: [user("Repeat"), user("Expanded command")], settled: new Set(["template"]),
+  })
+  assert.equal(page.items.length, 4)
+  assert.equal(bubbleOf(page, "done"), undefined)
+  assert.equal(bubbleOf(page, "template"), undefined)
+  assert.equal(bubbleOf(page, "pending").status, "sending")
+  assert.equal(bubbleOf(page, "review").deliveryUnknown, true)
+  assert.equal(page.items.at(-1).text, "Expanded command")
+  const unchanged = reduceTranscript(base, { type: "append", messages: [{ role: "assistant", content: "Older reply" }] })
+  assert.equal(bubbleOf(unchanged, "done").status, "delivered")
 })

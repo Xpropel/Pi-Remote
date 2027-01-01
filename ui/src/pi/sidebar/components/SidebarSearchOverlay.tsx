@@ -1,4 +1,10 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { SearchSnippet } from "./SearchSnippet"
+import { contentResultCount, highlightParts } from "@/shell/searchModel"
+import { useSearchInput } from "../../hooks/useSearchInput.ts"
+import { useSearchWindow } from "./useSearchWindow"
+import { OlderSessions, SearchOlderSessions } from "./OlderSessions"
+import { useSearchNavigation } from "../../hooks/useSearchNavigation.ts"
+import { useMemo, useRef, type ReactNode } from "react"
 import { FolderClosedIcon, SearchIcon } from "./icons"
 import type { PiSessionTone, PiSidebarActions, PiSidebarData, PiSidebarSearchResult } from "../types"
 import { t, tpl } from "../../../i18n/index.ts"
@@ -8,8 +14,8 @@ type Option = { id: string; run: () => void }
 /** Bold matched substring without background fill; query is already lowercased */
 function highlight(label: string, query: string): ReactNode {
   if (!query) return label
-  return label.split(new RegExp(`(${query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`, "ig")).map((part, index) =>
-    part.toLowerCase() === query ? <mark key={index}>{part}</mark> : <span key={index}>{part}</span>,
+  return highlightParts(label, query).map((part, index) =>
+    part.hit ? <mark key={index}>{part.text}</mark> : <span key={index}>{part.text}</span>,
   )
 }
 
@@ -40,14 +46,19 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
     }
     return out.slice(0, 20)
   }, [data.groups, query])
-  const results = data.search.results && data.search.results.length > 0 ? data.search.results : localResults
+  const results = data.search.results !== undefined
+    ? [...data.search.results, ...localResults.filter(row => row.kind === "workspace")]
+    : localResults
   const body = data.search.body
+  const input = useSearchInput(data.search.query, actions.setSearchQuery)
   const toneOf = useMemo(() => {
     const map = new Map<string, PiSessionTone>()
     for (const group of data.groups) for (const session of group.sessions) map.set(session.key, session.status.tone)
     return map
   }, [data.groups])
-  const sessions = results.filter((result) => result.kind !== "workspace")
+  const matches = results.filter(result => result.kind !== "workspace")
+  const windowed = useSearchWindow(matches, query, data.selectedDeviceId)
+  const sessions = windowed.rows
   const workspaces = results.filter((result) => result.kind === "workspace")
   const openResult = (result: PiSidebarSearchResult) => {
     if (result.kind === "workspace") {
@@ -61,6 +72,7 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
   }
   const options: Option[] = [
     ...sessions.map((result) => ({ id: `sb-search-s-${result.id}`, run: () => openResult(result) })),
+    ...(windowed.more ? [{ id: "sb-search-more", run: windowed.reveal }] : []),
     ...workspaces.map((result) => ({ id: `sb-search-w-${result.id}`, run: () => openResult(result) })),
     ...(body?.hits ?? []).map((hit) => ({
       id: `sb-search-b-${hit.id}`,
@@ -70,28 +82,18 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
       },
     })),
   ]
-  // Reset highlight to first item when query changes (tracked by query, no effect needed)
-  const [activeState, setActiveState] = useState({ query, index: 0 })
-  const active = activeState.query === query ? activeState.index : 0
-  const setActive = (next: number | ((index: number) => number)) =>
-    setActiveState({ query, index: typeof next === "function" ? next(active) : next })
-  const activeId = options[Math.min(active, options.length - 1)]?.id
-  const listRef = useRef<HTMLDivElement | null>(null)
-  useEffect(() => {
-    if (!activeId) return
-    listRef.current?.querySelector(`[id="${CSS.escape(activeId)}"]`)?.scrollIntoView({ block: "nearest" })
-  }, [activeId])
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const nav = useSearchNavigation(options, data.search.query, data.selectedDeviceId, scrollRef)
+  const { activeId } = nav
   if (!data.search.open) return null
   const optionProps = (id: string, run: () => void) => ({
     id,
     role: "option" as const,
     "aria-selected": id === activeId,
     "data-active": id === activeId ? "" : undefined,
+    "data-key-peek": id === activeId && nav.keyPeek ? "" : undefined,
     tabIndex: -1,
-    onMouseMove: () => {
-      const index = options.findIndex((option) => option.id === id)
-      if (index >= 0 && index !== active) setActive(index)
-    },
+    onMouseMove: () => nav.point(id),
     onClick: run,
   })
   return (
@@ -102,7 +104,7 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
       aria-modal="true"
       aria-label={t("Search sessions")}
       onKeyDown={(event) => {
-        if (event.key === "Escape") {
+        if (event.key === "Escape" && !event.nativeEvent.isComposing) {
           event.stopPropagation()
           actions.closeSearch()
         }
@@ -113,7 +115,7 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
           <SearchIcon size={14} />
           <input
             autoFocus
-            value={data.search.query}
+            {...input}
             placeholder={t("Search sessions, workspaces…")}
             aria-label={t("Search sessions")}
             role="combobox"
@@ -121,18 +123,13 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
             aria-controls={options.length > 0 ? "sb-search-list" : undefined}
             aria-activedescendant={activeId}
             aria-autocomplete="list"
-            onChange={(event) => actions.setSearchQuery?.(event.target.value)}
+            onBlur={nav.blur}
             onKeyDown={(event) => {
-              if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-                if (options.length === 0) return
-                event.preventDefault()
-                const step = event.key === "ArrowDown" ? 1 : -1
-                setActive((index) => (Math.min(index, options.length - 1) + step + options.length) % options.length)
-                return
-              }
+              if (event.nativeEvent.isComposing || event.keyCode === 229) return
+              if (nav.move(event)) return
               if (event.key === "Enter") {
                 event.preventDefault()
-                options.find((option) => option.id === activeId)?.run()
+                options[nav.active]?.run()
               }
             }}
           />
@@ -141,7 +138,8 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
           <kbd className="sb-kbd">Esc</kbd>
         </button>
       </div>
-      <div className="sb-search-body" ref={listRef}>
+      <div className="sb-search-body" ref={scrollRef} onScroll={windowed.onScroll}>
+        <SearchOlderSessions data={data} actions={actions} />
         {query === "" ? (
           <p className="sb-search-empty">{t("Enter keywords to search session titles, workspaces, and directories")}</p>
         ) : (
@@ -160,6 +158,12 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
                         </span>
                       </div>
                     ))}
+                    {windowed.more ? (
+                      <div className="sb-search-result" data-more-matches="" {...optionProps("sb-search-more", windowed.reveal)}>
+                        {t("Show more matches")}
+                        <span className="pi-older-count">{sessions.length} / {matches.length}</span>
+                      </div>
+                    ) : null}
                   </div>
                 ) : null}
                 {workspaces.length > 0 ? (
@@ -190,8 +194,11 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
                       >
                         <span className="sb-search-marker" aria-hidden data-tone="idle" />
                         <span className="sb-search-result-text">
-                          <span className="sb-search-result-label">{hit.label}</span>
-                          <span className="sb-search-result-detail">{tpl`${hit.snippet ? `${hit.snippet} · ` : ""} found ${hit.matchCount} matches`}</span>
+                          <span className="sb-search-result-label">{highlight(hit.label, query)}</span>
+                          <span className="sb-search-result-detail sb-search-body-detail">
+                            {hit.snippet && <SearchSnippet text={hit.snippet} query={query} />}
+                            <span>{contentResultCount(hit.matchCount)}</span>
+                          </span>
                         </span>
                       </div>
                     ))}
@@ -199,8 +206,8 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
                 ) : null}
               </div>
             ) : null}
-            {results.length === 0 && !body ? <p className="sb-search-empty">{t("No sessions or workspaces match “")}{data.search.query.trim()}{t("”")}</p> : null}
-            {body && body.hits.length === 0 ? <p className="sb-search-bodyhead">{tpl`Body matches ${body.deviceName ? ` · ${body.deviceName}` : ""}`}</p> : null}
+            {results.length === 0 && !body && !data.search.older ? <p className="sb-search-empty">{t("No sessions or workspaces match “")}{data.search.query.trim()}{t("”")}</p> : null}
+            {body?.note && body.hits.length === 0 ? <p className="sb-search-bodyhead">{tpl`Body matches ${body.deviceName ? ` · ${body.deviceName}` : ""}`}</p> : null}
             {body?.note ? (
               <p className="sb-search-note" data-phase={body.phase} role="status">
                 {body.note}
@@ -208,6 +215,7 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
             ) : null}
           </>
         )}
+        <OlderSessions data={data} actions={actions} />
       </div>
     </div>
   )

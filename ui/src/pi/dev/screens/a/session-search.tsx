@@ -1,4 +1,4 @@
-import type { PiScreenMeta, PiScreenProps } from "@/pi/dev/registry"
+import type { PiScreenProps } from "@/pi/dev/registry"
 import {
   A_BODY_SEARCH,
   A_SEARCH_QUERY,
@@ -21,21 +21,6 @@ import {
 import { MOCK_NOW, mockDevice, mockSession, piSessionRow } from "@/pi/dev/fixtures/gallery/shared"
 import { PiRoot, PiTopBar } from "@/components/pi/shared"
 
-export const piScreen: PiScreenMeta = {
-  id: "session-search",
-  area: "a",
-  title: "Session search",
-  states: [
-    "No results (\"No matching sessions\" + \"Clear search\")",
-    "Body search running (Spinner + \"Searching on MacBook Pro…\")",
-    "Body search error (device offline / no running session / timeout / unsupported extension + Retry)",
-    "Truncated (\"Scanned 50/120 session files; results may be incomplete\")",
-    "Query under 2 chars (title filter only; hides \"Search inside messages\")",
-  ],
-  notes:
-    "C10 C11. Query \"keyboard\": 2 title matches (local filter on title / first message) + 2 content matches after clicking \"Search inside messages\" (search_session_bodies on MacBook Pro across 13 session files). Matched terms are bolded with no background highlight. Inferred: white bordered search input (design specifies borderless MenuSearch with bottom divider, which lacked contrast on the gray sidebar) and 2-line body match rows (title + snippet) with trailing \"N matches\".",
-}
-
 function sections(): PiSearchSection[] {
   const titles = aTitleMatches(A_SEARCH_QUERY).map((x) => ({ ...piSessionRow(x, MOCK_NOW), highlight: A_SEARCH_QUERY }))
   const device = mockDevice(mockSession(A_BODY_SEARCH.results[0]?.id ?? "")?.deviceId)
@@ -55,11 +40,11 @@ function sections(): PiSearchSection[] {
   ]
 }
 
-export default function Screen({ viewport, theme }: PiScreenProps) {
+export default function Screen({ viewport, theme, keyboard }: PiScreenProps) {
   const phone = viewport === "phone"
   const results = sections()
   return (
-    <PiRoot viewport={viewport} theme={theme} keyboard={piScreen.keyboard}>
+    <PiRoot viewport={viewport} theme={theme} keyboard={keyboard}>
       {phone ? (
         <APhoneList
           footer={null}

@@ -3,6 +3,7 @@ import tailwindcss from "@tailwindcss/vite"
 import react from "@vitejs/plugin-react"
 import { defineConfig, type Plugin } from "vite"
 import { piI18n } from "./i18n-plugin.ts"
+import { DATA_PROTOCOL } from "./src/relay/data/contract.generated.ts"
 
 /**
  * Build entry points (impl plan D1, D6):
@@ -29,8 +30,9 @@ const VENDOR_GROUPS = [
   },
   { name: "vendor-lucide", test: /node_modules[\\/]lucide-react[\\/]/ },
   { name: "vendor-marked", test: /node_modules[\\/]marked[\\/]/ },
-  // Separate relay protocol / crypto / transcript layer into a stable chunk so UI edits don't bust protocol cache and PiApp entry stays < 900KB
-  { name: "pi-relay", test: /[\\/]src[\\/]relay[\\/]/ },
+  // Group only the connection hook. Pulling in all its dependencies
+  // makes either login form download the session reader too.
+  { name: "pi-relay", test: /[\\/]src[\\/]relay[\\/]useRelay\.ts$/, includeDependenciesRecursively: false },
   // Note: do NOT add a `/node_modules[\\/]/` catch-all -- dynamic-import shiki grammars also live in node_modules,
   // and a catch-all pulls them into the initial load (measured vendor-misc 9.9MB). Unmatched small deps stay in entry.
 ]
@@ -75,13 +77,39 @@ function inlineEntryForFile(htmlName: string): Plugin {
   }
 }
 
+// Supply the hashed filename without initiating a download. A member can
+// prepare the Personal entry on focus or pointer intent from the Team page.
+function personalEntryHint(): Plugin {
+  return {
+    name: "pi-personal-entry-hint",
+    apply: "build",
+    transformIndexHtml(_html, { bundle }) {
+      const entry = Object.values(bundle ?? {}).find(item => item.type === "chunk" && item.name === "PiApp")
+      // An installer can check the actual viewer before switching sites,
+      // including an offline rollback with no source checkout available.
+      const info = (name: string, content: string) => ({ tag: "meta", attrs: { name, content }, injectTo: "head" as const })
+      const tags = [info("pi-relay-protocol", String(DATA_PROTOCOL))]
+      if (entry) tags.push(info("pi-personal-entry", entry.fileName))
+      return tags
+    },
+  }
+}
+
 export default defineConfig({
-  plugins: [...(gallery ? [] : [piI18n()]), react(), tailwindcss(), ...(gallery ? [inlineEntryForFile("gallery.html")] : [])],
+  worker: { format: "es" },
+  plugins: [...(gallery ? [] : [piI18n(), personalEntryHint()]), react(), tailwindcss(), ...(gallery ? [inlineEntryForFile("gallery.html")] : [])],
   // Use relative paths for gallery output so it opens from file:// (CLI --base still takes precedence)
   ...(gallery ? { base: "./" } : {}),
   resolve: {
+    // The ZIP builder links the installed node_modules into a private stage.
+    // Keep its paths relative to that stage so checkout depth cannot change
+    // vendor chunk ordering or invalidate unrelated browser cache entries.
+    preserveSymlinks: process.env.PI_RELEASE_STAGE === "1",
     alias: {
       "@": path.resolve(import.meta.dirname, "./src"),
+      ...(gallery ? {
+        "./highlightQueue.ts": path.resolve(import.meta.dirname, "./src/components/pi/conversation/highlightQueue.gallery.ts"),
+      } : {}),
     },
   },
   build: {

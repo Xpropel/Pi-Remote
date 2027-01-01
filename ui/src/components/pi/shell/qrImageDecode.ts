@@ -1,19 +1,10 @@
+import { LocalQrDecoder } from "./qrLocal.ts"
+
 export interface BarcodeDetectorLike {
   detect(source: ImageBitmapSource): Promise<Array<{ rawValue?: string }>>
 }
 
 type BarcodeDetectorCtor = new (opts?: { formats?: string[] }) => BarcodeDetectorLike
-
-export interface JsQrOptions {
-  inversionAttempts?: "dontInvert" | "onlyInvert" | "attemptBoth" | "invertFirst"
-}
-
-export type JsQrDecodeFn = (
-  data: Uint8ClampedArray,
-  width: number,
-  height: number,
-  options?: JsQrOptions,
-) => { data?: string } | null
 
 export interface QrCropPass {
   sx: number
@@ -67,27 +58,13 @@ export function createBarcodeDetector(): BarcodeDetectorLike | null {
   }
 }
 
-let cachedJsQr: JsQrDecodeFn | null | undefined
-
-export async function loadJsQr(): Promise<JsQrDecodeFn | null> {
-  if (cachedJsQr !== undefined) return cachedJsQr
-  try {
-    const mod = await import("jsqr")
-    const fn = (mod as unknown as { default?: JsQrDecodeFn }).default ?? (mod as unknown as JsQrDecodeFn)
-    cachedJsQr = typeof fn === "function" ? fn : null
-  } catch {
-    cachedJsQr = null
-  }
-  return cachedJsQr
-}
-
 function drawPassToCanvas(
   canvas: HTMLCanvasElement,
   ctx: CanvasRenderingContext2D,
   source: CanvasImageSource,
   pass: QrCropPass,
   padColor: string,
-): { width: number; height: number } {
+): void {
   const scale = Math.min(1, pass.maxEdge / Math.max(pass.sw, pass.sh))
   const dw = Math.max(1, Math.round(pass.sw * scale))
   const dh = Math.max(1, Math.round(pass.sh * scale))
@@ -101,7 +78,40 @@ function drawPassToCanvas(
   ctx.fillRect(0, 0, totalW, totalH)
   ctx.imageSmoothingEnabled = true
   ctx.drawImage(source, pass.sx, pass.sy, pass.sw, pass.sh, pass.pad, pass.pad, dw, dh)
-  return { width: totalW, height: totalH }
+}
+
+// Black padding only helps an inverted QR that touches an edge. An
+// unbroken light margin separates the content from any added quiet zone.
+function hasLightMargin(ctx: CanvasRenderingContext2D, pad: number) {
+  const w = ctx.canvas.width - 2 * pad
+  const h = ctx.canvas.height - 2 * pad
+  const edge = 8
+  if (w <= 2 * edge || h <= 2 * edge) return false
+  function light(x: number, y: number, width: number, height: number) {
+    const { data } = ctx.getImageData(x, y, width, height)
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i]! < 224 || data[i + 1]! < 224 || data[i + 2]! < 224) return false
+    }
+    return true
+  }
+  return light(pad, pad, w, edge) && light(pad, pad + h - edge, w, edge) &&
+    light(pad, pad, edge, h) && light(pad + w - edge, pad, edge, h)
+}
+
+// Native image loading and detection can remain pending while the app
+// is suspended. Let the owner release the URL, bitmap and canvas now.
+// A late fulfillment or rejection stays attached to the original attempt.
+async function whileActive<T>(work: Promise<T>, signal?: AbortSignal): Promise<T | null> {
+  if (!signal) return work
+  let cancel!: () => void
+  const stopped = new Promise<null>(resolve => { cancel = () => resolve(null) })
+  if (signal.aborted) cancel()
+  else signal.addEventListener("abort", cancel, { once: true })
+  try {
+    return await Promise.race([work, stopped])
+  } finally {
+    signal.removeEventListener("abort", cancel)
+  }
 }
 
 /**
@@ -113,13 +123,15 @@ export async function decodeQrFromImageSource(
   source: ImageBitmapSource & CanvasImageSource,
   width: number,
   height: number,
+  signal?: AbortSignal,
 ): Promise<string | null> {
-  if (!width || !height) return null
+  if (signal?.aborted || !width || !height) return null
 
   const detector = createBarcodeDetector()
   if (detector) {
     try {
-      const hits = await detector.detect(source)
+      const hits = await whileActive(detector.detect(source), signal)
+      if (!hits || signal?.aborted) return null
       const direct = hits.find((h) => h.rawValue)?.rawValue?.trim()
       if (direct) return direct
     } catch {
@@ -127,81 +139,75 @@ export async function decodeQrFromImageSource(
     }
   }
 
+  if (signal?.aborted) return null
   const canvas = document.createElement("canvas")
   const ctx = canvas.getContext("2d", { willReadFrequently: true })
   if (!ctx) return null
 
   const passes = planQrScanPasses(width, height)
-  const jsQrFn = await loadJsQr()
-
-  for (let i = 0; i < passes.length; i += 1) {
-    const pass = passes[i]!
-    const { width: cw, height: ch } = drawPassToCanvas(canvas, ctx, source, pass, "#ffffff")
-
-    // First retry native BarcodeDetector on the padded canvas (helps tight-cropped QRs)
-    if (detector && i === 0) {
-      try {
-        const hits = await detector.detect(canvas)
-        const val = hits.find((h) => h.rawValue)?.rawValue?.trim()
-        if (val) return val
-      } catch {
-        /* continue to jsQR */
+  const full = passes[0]!
+  // Start with the smaller full-frame pass for software detection. Keep
+  // the original resolution for the native retry and small or distant codes.
+  const smaller = passes[1]
+  if (!detector && smaller && smaller.sw === full.sw && smaller.sh === full.sh) {
+    passes[0] = smaller
+    passes[1] = full
+  }
+  let retryBlack = true
+  const decoder = new LocalQrDecoder()
+  signal?.addEventListener("abort", decoder.dispose, { once: true })
+  try {
+    for (const pass of passes) {
+      if (signal?.aborted) return null
+      drawPassToCanvas(canvas, ctx, source, pass, "#ffffff")
+      // A native retry with a quiet zone can read tight crops. It doesn't
+      // need to start the worker or fetch the JavaScript decoder.
+      if (detector && pass === full) {
+        try {
+          const hits = await whileActive(detector.detect(canvas), signal)
+          if (!hits || signal?.aborted) return null
+          const val = hits.find((h) => h.rawValue)?.rawValue?.trim()
+          if (val) return val
+        } catch {
+          /* continue to jsQR */
+        }
       }
-    }
-
-    if (jsQrFn) {
       try {
-        const img = ctx.getImageData(0, 0, cw, ch)
-        const hit = jsQrFn(img.data, cw, ch, { inversionAttempts: "attemptBoth" })
-        const val = hit?.data?.trim()
+        const val = await decoder.decode(ctx, { inversionAttempts: "attemptBoth" })
+        if (signal?.aborted) return null
         if (val) return val
+        if (pass === full) retryBlack = !hasLightMargin(ctx, full.pad)
       } catch {
         /* try next pass */
       }
     }
+
+    if (signal?.aborted || !retryBlack) return null
+    // In jsQR 1.4, onlyInvert doesn't build an inverted matrix. invertFirst
+    // works for edge-to-edge dark terminal codes with a black quiet zone.
+    drawPassToCanvas(canvas, ctx, source, full, "#000000")
+    const result = await decoder.decode(ctx, { inversionAttempts: "invertFirst" })
+    return signal?.aborted ? null : result
+  } catch {
+    return null
+  } finally {
+    signal?.removeEventListener("abort", decoder.dispose)
+    decoder.dispose()
+    canvas.width = canvas.height = 0
   }
-
-  // Final pass with black quiet-zone padding for edge-to-edge inverted dark terminal QR crops
-  if (jsQrFn) {
-    try {
-      const { width: cw, height: ch } = drawPassToCanvas(canvas, ctx, source, passes[0]!, "#000000")
-      const img = ctx.getImageData(0, 0, cw, ch)
-      const hit = jsQrFn(img.data, cw, ch, { inversionAttempts: "onlyInvert" })
-      const val = hit?.data?.trim()
-      if (val) return val
-    } catch {
-      /* ignore */
-    }
-  }
-
-  return null
-}
-
-function loadHtmlImageFromFile(file: File): Promise<{ img: HTMLImageElement; cleanup: () => void }> {
-  return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(file)
-    const img = new Image()
-    const cleanup = () => URL.revokeObjectURL(url)
-    img.onload = () => resolve({ img, cleanup })
-    img.onerror = () => {
-      cleanup()
-      reject(new Error("Failed to load image"))
-    }
-    img.src = url
-  })
 }
 
 /**
  * Decode a QR code locally from a user-selected image File (album photo / screenshot).
  * Never uploads the image anywhere; cleans up ImageBitmap / ObjectURL handles immediately.
  */
-export async function decodeQrFromImageFile(file: File): Promise<string | null> {
-  if (!file) return null
+export async function decodeQrFromImageFile(file: File, signal?: AbortSignal): Promise<string | null> {
+  if (!file || signal?.aborted) return null
   if (typeof createImageBitmap === "function") {
     try {
       const bitmap = await createImageBitmap(file)
       try {
-        return await decodeQrFromImageSource(bitmap, bitmap.width, bitmap.height)
+        return await decodeQrFromImageSource(bitmap, bitmap.width, bitmap.height, signal)
       } finally {
         try {
           bitmap.close()
@@ -213,12 +219,22 @@ export async function decodeQrFromImageFile(file: File): Promise<string | null> 
       /* fall back to HTMLImageElement */
     }
   }
+  if (signal?.aborted) return null
   try {
-    const { img, cleanup } = await loadHtmlImageFromFile(file)
+    const img = new Image()
+    const url = URL.createObjectURL(file)
     try {
-      return await decodeQrFromImageSource(img, img.naturalWidth || img.width, img.naturalHeight || img.height)
+      const loaded = new Promise<boolean>(resolve => {
+        img.onload = () => resolve(true)
+        img.onerror = () => resolve(false)
+        img.src = url
+      })
+      if (!await whileActive(loaded, signal) || signal?.aborted) return null
+      return await decodeQrFromImageSource(img, img.naturalWidth || img.width, img.naturalHeight || img.height, signal)
     } finally {
-      cleanup()
+      img.onload = img.onerror = null
+      URL.revokeObjectURL(url)
+      img.removeAttribute("src")
     }
   } catch {
     return null

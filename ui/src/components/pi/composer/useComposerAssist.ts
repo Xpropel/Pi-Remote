@@ -118,6 +118,8 @@ export function useComposerAssist(o: ComposerAssistOptions) {
     }
     if ((event.key === "Enter" && !o.phone) || event.key === "Tab") {
       event.preventDefault()
+      // A held IME confirmation must not also pick the newly matched row.
+      if (event.key === "Enter" && event.repeat) return true
       select(activeIndex)
       return true
     }

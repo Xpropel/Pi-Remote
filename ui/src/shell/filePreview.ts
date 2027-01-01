@@ -6,6 +6,8 @@
  * with shell/agentWindow.ts and legacy Inspector; new UI opens PaneContainer's file pane (reads via `get_file`, cwd jail on backend).
  */
 
+import { hasAsciiControl } from "../lib/plainText.ts"
+
 export interface FileTarget {
   /** File path stripped of line numbers / protocol (passed to `get_file`). */
   path: string
@@ -275,7 +277,7 @@ const SCHEME_PREFIX = /^[a-z][a-z0-9+.-]*:/i
 const WINDOWS_DRIVE_PREFIX = /^[a-z]:[/\\]/i
 const DOMAIN_FIRST_SEG =
   /^(?:(?:[a-z0-9-]+\.)+(?:com|net|org|io|dev|app|ai|cn|edu|gov|co|me|xyz|tv|gg|info|biz|pro|us|uk|de|fr|jp|eu|au|ca|ch|nl|se|no|fi|dk|pl|cz|ru|tw|hk|sg|kr|br|mx|tech|site|cloud|space|online|blog|page|link|run|build|tools|so|to|ly|fm|im|vc|am)|\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?)$/i
-const SHELL_META = /[|&;<>$`*?{}\[\]()=!\u0000-\u001f]/
+const SHELL_META = /[|&;<>$`*?{}[\]()=!]/
 const DOTFILE = /^\.(?=[A-Za-z])[A-Za-z0-9._-]*$/
 
 function unwrapQuotes(raw: string): string {
@@ -351,13 +353,13 @@ export function normalizeFileTarget(value: unknown): string {
 }
 
 /**
- * Structured `path` from tool cards: reject only empty strings, newlines, and URLs; allow extensionless files.
+ * Structured `path` from tool cards: reject empty strings, NUL, newlines, and URLs; allow extensionless files.
  * Spaces are allowed because tool parameters are structured input, not natural language.
  */
 export function filePathTarget(value: unknown): string | null {
   const text = normalizeFileTarget(value)
   if (!text || text.length > 240) return null
-  if (/[\r\n\u0000]/.test(text)) return null
+  if (text.includes("\0") || /[\r\n]/.test(text)) return null
   if (URL_PREFIX.test(text)) return null
   return text
 }
@@ -396,7 +398,7 @@ export function looksLikeFilePath(value: string, options?: { allowSpaces?: boole
   const text = filePathTarget(value)
   if (!text) return false
   if (!options?.allowSpaces && /\s/.test(text)) return false
-  if (SHELL_META.test(text)) return false
+  if (hasAsciiControl(text) || SHELL_META.test(text)) return false
   if (text.startsWith("-")) return false
   if (text.startsWith("//")) return false
   if (startsWithDomainSegment(text)) return false
@@ -560,7 +562,10 @@ export function resolveRelativeFilePath(baseFilePath: string, rawTarget: string)
   return formatFileTarget(joined || parsed.path, parsed.line, parsed.endLine)
 }
 
+export interface FileRefOrigin { itemKey: string; blockIndex: number }
+
 export interface FileRefItemLike {
+  key?: string
   kind: string
   blocks?: readonly {
     kind: string
@@ -568,13 +573,14 @@ export interface FileRefItemLike {
   }[]
 }
 
-function toolPathsFromItems(items: readonly FileRefItemLike[]): string[] {
+function toolPathsFromItems(items: readonly FileRefItemLike[], start: number, end: number, before?: number): string[] {
   const out: string[] = []
   const seen = new Set<string>()
-  for (let i = items.length - 1; i >= 0; i--) {
+  for (let i = end; i >= start; i--) {
     const item = items[i]
     if (!item || item.kind !== "assistant" || !Array.isArray(item.blocks)) continue
-    for (let j = item.blocks.length - 1; j >= 0; j--) {
+    const limit = i === end && before != null ? Math.min(before, item.blocks.length) : item.blocks.length
+    for (let j = limit - 1; j >= 0; j--) {
       const block = item.blocks[j]
       if (!block || block.kind !== "tool" || !block.input || typeof block.input !== "object") continue
       const input = block.input
@@ -593,39 +599,41 @@ function toolPathsFromItems(items: readonly FileRefItemLike[]): string[] {
   return out
 }
 
-/**
- * Resolve short filenames / suffix paths against tool-call paths in the current session (e.g. `PiApprovalCard.tsx` -> `ui/src/.../PiApprovalCard.tsx`).
- * Explicit relative (`./`, `../`) and absolute paths stay unchanged; preserves original line range on match.
- */
-export function resolveFileRefFromItems(rawTarget: string, items: readonly FileRefItemLike[]): string {
+/** Resolve only at click time. Never let a later message (or later tool in
+ * the same streaming reply) reinterpret an earlier citation. Prefer this
+ * turn, then look back through older turns when no local match exists. */
+export function fileRefChoices(rawTarget: string, items: readonly FileRefItemLike[], origin?: FileRefOrigin): string[] {
   const parsed = parseFileTarget(rawTarget)
-  if (!parsed) return rawTarget
-  const normReq = normalizeSlash(parsed.path)
-  if (isAbsoluteFilePath(normReq) || normReq.startsWith("./") || normReq.startsWith("../")) {
-    return formatFileTarget(parsed.path, parsed.line, parsed.endLine)
+  if (!parsed) return [rawTarget]
+  const format = (path: string) => formatFileTarget(path, parsed.line, parsed.endLine)
+  const original = [format(parsed.path)]
+  const requested = normalizeSlash(parsed.path)
+  if (isAbsoluteFilePath(requested) || requested.startsWith("./") || requested.startsWith("../")) return original
+  const end = origin ? items.findIndex(item => item.key === origin.itemKey) : items.length - 1
+  if (end < 0) return original
+  let start = end
+  while (start > 0 && items[start - 1].kind !== "user") start--
+
+  function matches(paths: string[]) {
+    const candidates = paths.map(path => ({ path, name: normalizeSlash(path).replace(/^(?:\.\/)+/, "") }))
+    const exact = candidates.find(c => c.name === requested)
+    if (exact) return [format(exact.path)]
+    const suffix = candidates.filter(c => c.name.endsWith("/" + requested))
+    if (suffix.length) return suffix.map(c => format(c.path))
+    const folded = requested.toLowerCase()
+    return candidates.filter(c => {
+      const name = c.name.toLowerCase()
+      return name === folded || name.endsWith("/" + folded)
+    }).map(c => format(c.path))
   }
-  const candidates = toolPathsFromItems(items)
-  if (candidates.length === 0) return formatFileTarget(parsed.path, parsed.line, parsed.endLine)
-  // 1. Exact match.
-  for (const cand of candidates) {
-    const normCand = normalizeSlash(cand).replace(/^(?:\.\/)+/, "")
-    if (normCand === normReq) return formatFileTarget(cand, parsed.line, parsed.endLine)
-  }
-  // 2. Case-sensitive suffix match (prefer most recently touched file).
-  const suffix = `/${normReq}`
-  for (const cand of candidates) {
-    const normCand = normalizeSlash(cand).replace(/^(?:\.\/)+/, "")
-    if (normCand.endsWith(suffix)) return formatFileTarget(cand, parsed.line, parsed.endLine)
-  }
-  // 3. Case-insensitive suffix fallback (common on Windows paths).
-  const suffixLower = suffix.toLowerCase()
-  const reqLower = normReq.toLowerCase()
-  for (const cand of candidates) {
-    const normCand = normalizeSlash(cand).replace(/^(?:\.\/)+/, "").toLowerCase()
-    if (normCand === reqLower || normCand.endsWith(suffixLower)) {
-      return formatFileTarget(cand, parsed.line, parsed.endLine)
-    }
-  }
-  return formatFileTarget(parsed.path, parsed.line, parsed.endLine)
+  const current = matches(toolPathsFromItems(items, start, end, origin?.blockIndex))
+  if (current.length) return current
+  const previous = matches(toolPathsFromItems(items, 0, start - 1))
+  return previous.length ? previous : original
 }
 
+/** Callers without a picker may only expand unambiguous references. */
+export function resolveFileRefFromItems(rawTarget: string, items: readonly FileRefItemLike[], origin?: FileRefOrigin): string {
+  const choices = fileRefChoices(rawTarget, items, origin)
+  return choices.length === 1 ? choices[0] : rawTarget
+}

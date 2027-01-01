@@ -143,7 +143,11 @@ test("all extension/src/*.ts modules exist, are cleanly sized (<= 1500 lines), a
   assert.equal(typeof ext.default, "function", "pi-remote-sync.ts must default-export extension factory");
 
   const srcExports = Object.keys(srcMod);
-  assert.ok(srcExports.length >= 150, `expected >= 150 exports from src/index.ts, got ${srcExports.length}`);
+  assert.equal("settingsWritePatch" in srcMod, false, "profile changes are owned by attach");
+  assert.equal("modelsReadConfig" in srcMod, false, "provider credentials stay on the computer");
+  assert.equal("usageScanSnapshot" in srcMod, false, "device usage is owned by attach");
+  assert.equal("mcpReadConfigList" in srcMod, false, "saved MCP settings remain on the computer");
+  assert.equal(typeof srcMod.Bridge.prototype.cmdGetMcpRuntime, "function");
   for (const key of srcExports) {
     assert.ok(key in ext, `assembled extension/pi-remote-sync.ts missing export "${key}"`);
   }
@@ -163,10 +167,7 @@ test("all extension/src/*.ts modules exist, are cleanly sized (<= 1500 lines), a
     "projectEvent",
     "buildDialogOpen",
     "approvalGateDecision",
-    "settingsWritePatch",
-    "modelsReadConfig",
-    "mcpReadConfigList",
-    "usageScanSnapshot",
+    "modelPreferences",
     "PY_PTY_SCRIPT",
     "buildShellEnv",
     "resolveInteractiveShell",
@@ -225,7 +226,13 @@ test("E2EE shell: full encrypted PTY lifecycle (open, sealed output, sealed inpu
     opened = bridge.cmdShellOpen({ enc: 1, cols: 80, rows: 24 });
     assert.equal(opened.enc, 1, "shell_open reply must advertise enc: 1");
     assert.equal(opened.buffer, "", "shell_open reply must never carry plaintext buffer");
-    assert.equal(opened.bufferEnc, "", "fresh shell_open bufferEnc starts empty");
+    const coords = { shellId: opened.shellId, inputId: opened.inputId, seq: 1 };
+    assert.match(opened.inputId, /^[a-f0-9]{32}$/);
+    const initial = JSON.parse(ext.decryptTextCt(rck, opened.bufferEnc));
+    assert.deepEqual(initial, { type: "shell.buffer", room: roomId, ...coords, seq: 0, data: "" });
+    const input = (data, extra = {}) => ext.encryptTextCt(rck, JSON.stringify({
+      type: "shell.input", room: roomId, ...coords, data, ...extra,
+    }));
     assert.equal(opened.reused, false);
     assert.equal(bridge.activeShell?.encrypted, true);
 
@@ -237,22 +244,29 @@ test("E2EE shell: full encrypted PTY lifecycle (open, sealed output, sealed inpu
 
     // Tampered ciphertext must be rejected with bad_args
     assert.throws(
-      () => bridge.cmdShellInput({ shellId: opened.shellId, enc: 1, ct: "AAAA" }),
+      () => bridge.cmdShellInput({ ...coords, enc: 1, ct: "AAAA" }),
       (e) => e instanceof ext.RemoteError && e.code === "bad_args" && e.message === "Failed to decrypt shell input",
     );
 
     // Decrypted input > 65536 chars must be rejected with bad_args
-    const oversizeCt = ext.encryptTextCt(rck, "x".repeat(65537));
+    for (const changed of [{ type: "shell.output" }, { room: "elsewhere" }, { seq: 2 },
+        { inputId: crypto.randomBytes(16).toString("hex") }, { shellId: "sh_other" }]) {
+      assert.throws(() => bridge.cmdShellInput({ ...coords, enc: 1, ct: input("sample", changed) }),
+        e => e.code === "bad_args");
+    }
+    const oversizeCt = input("x".repeat(65537));
     assert.throws(
-      () => bridge.cmdShellInput({ shellId: opened.shellId, enc: 1, ct: oversizeCt }),
+      () => bridge.cmdShellInput({ ...coords, enc: 1, ct: oversizeCt }),
       (e) => e instanceof ext.RemoteError && e.code === "bad_args" && /maximum chunk size/.test(e.message),
     );
 
     // Sealed input succeeds and executes in the shell (powershell.exe on win32, POSIX sh elsewhere)
     const cmdLine = process.platform === "win32" ? `Write-Output '${MARKER}'\r\n` : `printf '%s\\n' '${MARKER}'\n`;
-    const sealedCmd = ext.encryptTextCt(rck, cmdLine);
-    const inpRes = bridge.cmdShellInput({ shellId: opened.shellId, enc: 1, ct: sealedCmd });
-    assert.deepEqual(inpRes, { ok: true });
+    const sealedCmd = input(cmdLine);
+    const inpRes = bridge.cmdShellInput({ ...coords, enc: 1, ct: sealedCmd });
+    assert.deepEqual(inpRes, { ok: true, ...coords });
+    assert.throws(() => bridge.cmdShellInput({ ...coords, enc: 1, ct: sealedCmd }), e => e.code === "session_switched");
+    assert.throws(() => bridge.cmdShellInput({ ...coords, seq: 3, enc: 1, ct: input("x", { seq: 3 }) }), e => e.code === "session_switched");
 
     const decryptedAll = () => {
       const chunks = sent.filter((f) => f.event?.type === "shell_output");
@@ -262,7 +276,9 @@ test("E2EE shell: full encrypted PTY lifecycle (open, sealed output, sealed inpu
         assert.equal(typeof f.event.ct, "string", "encrypted shell_output must carry ct");
         const plain = ext.decryptTextCt(rck, f.event.ct);
         assert.notEqual(plain, null, "shell_output ct must decrypt cleanly with room RCK");
-        return plain;
+        const { type, room, shellId, seq, data } = JSON.parse(plain);
+        assert.deepEqual({ type, room, shellId, seq }, { type: "shell.output", room: roomId, shellId: opened.shellId, seq: f.event.seq });
+        return data;
       }).join("");
     };
 
@@ -279,8 +295,11 @@ test("E2EE shell: full encrypted PTY lifecycle (open, sealed output, sealed inpu
     assert.equal(reused.enc, 1);
     assert.equal(reused.buffer, "", "reused encrypted shell must NEVER return plaintext buffer");
     assert.ok(typeof reused.bufferEnc === "string" && reused.bufferEnc.length > 0, "reused encrypted shell must return sealed bufferEnc");
-    const decryptedBuf = ext.decryptTextCt(rck, reused.bufferEnc);
-    assert.ok(decryptedBuf && decryptedBuf.includes(MARKER), "decrypted bufferEnc must contain prior shell output");
+    assert.notEqual(reused.inputId, opened.inputId);
+    const decryptedBuf = JSON.parse(ext.decryptTextCt(rck, reused.bufferEnc));
+    assert.equal(decryptedBuf.seq, reused.seq);
+    assert.equal(decryptedBuf.inputId, reused.inputId);
+    assert.ok(decryptedBuf.data.includes(MARKER), "decrypted bufferEnc must contain prior shell output");
 
     // noteRoomCrypto on an already-encrypted shell keeps the shell running!
     bridge.noteRoomCrypto({ enc: 1, msgCount: 0 });
@@ -302,7 +321,7 @@ test("E2EE shell: full encrypted PTY lifecycle (open, sealed output, sealed inpu
     );
     assert.equal(JSON.stringify(sent).includes("SHOULD_NEVER_LEAK_STALE"), false, "stale output must never appear on wire");
     assert.throws(
-      () => bridge.cmdShellInput({ shellId: opened.shellId, enc: 1, ct: sealedCmd }),
+      () => bridge.cmdShellInput({ ...coords, enc: 1, ct: sealedCmd }),
       (e) => e instanceof ext.RemoteError && e.code === "unsupported" && e.message === "Encrypted shell requires encrypted input",
     );
   } finally {
@@ -335,7 +354,8 @@ test("E2EE shell: plaintext room migrating to encrypted still closes pre-existin
       flush() {},
     };
     bridge.migrationPending = { roomId, msgCount: 1, lastHash: "ab" };
-    bridge.handle({ type: "migration_result", room: roomId, ok: true });
+    bridge.migrationTrailerSent = true;
+    bridge.handle({ type: "migration_result", room: roomId, ok: true, msgCount: 1, lastHash: "ab" });
     assert.equal(bridge.activeShell, null, "migration_result ok must close pre-existing plaintext shell");
     assert.equal(killed, true);
   } finally {
@@ -403,6 +423,6 @@ test("Windows PTY shell hides console window and tears down entire process tree 
   const ptySrc = fs.readFileSync(path.join(REPO, "extension", "src", "pty-shell.ts"), "utf8");
   assert.match(ptySrc, /spawn\(shell,\s*\["-NoLogo"\],\s*\{[^}]*windowsHide:\s*true/);
   assert.match(ptySrc, /spawnSync\("taskkill",\s*\["\/PID",\s*String\(s\.proc\.pid\),\s*"\/T",\s*"\/F"\],\s*\{[^}]*windowsHide:\s*true/);
-  const diagSrc = fs.readFileSync(path.join(REPO, "extension", "src", "diag.ts"), "utf8");
-  assert.match(diagSrc, /timeout:\s*10000,\s*env:\s*environ,\s*windowsHide:\s*true/);
+  const launchSrc = fs.readFileSync(path.join(REPO, "deploy", "lib", "attach-launch.cjs"), "utf8");
+  assert.match(launchSrc, /timeout:\s*10000,\s*env:\s*environ,\s*windowsHide:\s*true/);
 });

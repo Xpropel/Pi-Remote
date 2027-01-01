@@ -1,3 +1,4 @@
+import { entryCopyText } from "../ui/src/chat/entryCopy.ts"
 // S3 round 2: cards in stream (code block, diff card, terminal card) share one geometry; unlabeled code block,
 // terminal card collapse on completion, running -> done transitions (no jump, thinking timer, collapse when done); s3-markdown fixture
 // S3 round 3: failed terminal card expansion (liveExpandedOf); human-readable error line (status -> reason, raw in detail); retried turn folding
@@ -17,7 +18,7 @@ let liveExpandedOf, turnStartOf, httpStatusOf, turnErrorOf
 let retryTurnOf, runningTurnOf, splitTurns, turnDurationOf, turnViewsOf
 let APPROVAL_ANNOUNCE_IDLE, approvalAnnounceStep
 let APPROVAL_REASON_WAIT_MS, approvalEndedOf, endedReceiptView
-let dialogCardState, settlePendingStarts, piAgo, piAgoEn, piThinkSeconds
+let dialogCardState, settlePendingStarts, nextReplyTime, piAgo, piAgoEn, piThinkSeconds
 try {
   ;({ liveExpandedOf, turnStartOf } = await import("../ui/src/pi/model/transcriptView.ts"))
   ;({ httpStatusOf, turnErrorOf } = await import("../ui/src/pi/model/turnError.ts"))
@@ -26,7 +27,7 @@ try {
   ;({ APPROVAL_REASON_WAIT_MS, approvalEndedOf, endedReceiptView } = await import("../ui/src/pi/model/approvalReceipt.ts"))
   ;({ dialogCardState } = await import("../ui/src/pi/model/dialogCard.ts"))
   ;({ settlePendingStarts } = await import("../ui/src/relay/devices.ts"))
-  ;({ piAgo, piAgoEn, piThinkSeconds } = await import("../ui/src/components/pi/shared/format.ts"))
+  ;({ nextReplyTime, piAgo, piAgoEn, piThinkSeconds } = await import("../ui/src/components/pi/shared/format.ts"))
 } finally {
   if (_prevNav) Object.defineProperty(globalThis, "navigator", _prevNav)
   else delete globalThis.navigator
@@ -179,6 +180,20 @@ describe("human-readable error lines: status -> short reason, raw body in detail
     assert.equal(e.text, "Error in this turn:API key is invalid or expired (401)")
     assert.equal(e.error, true)
     assert.equal(e.detail, '401:\n{\n  "message": "Incorrect API key provided",\n  "type": "invalid_api_key"\n}')
+  })
+  test("older provider errors are masked before both short text and expandable details are rendered", () => {
+    for (const raw of [
+      "Authorization: Bearer example-diagnostic-value",
+      '401: {"message":"Invalid api key","apiKey":"example-diagnostic-value"}',
+      "fetch failed for https://example.invalid/path?token=example-diagnostic-value",
+    ]) {
+      const entry = { type: "message", message: { role: "assistant", content: [], errorMessage: raw } }
+      assert.doesNotMatch(entryCopyText(entry), /example-diagnostic-value/)
+      assert.equal(entryCopyText({ ...entry, message: { ...entry.message, content: raw } }), raw)
+      const shown = err(raw)
+      assert.equal(shown.error, true)
+      assert.doesNotMatch(JSON.stringify(shown), /example-diagnostic-value/)
+    }
   })
   test("429 distinguishes rate limit vs quota; 5xx maps error / unavailable / busy / timeout", () => {
     assert.equal(err("429 You exceeded your current quota, please check your plan and billing details.").text, "Error in this turn:Insufficient account quota (429)")
@@ -411,7 +426,7 @@ describe("round 4: thinking renders as Markdown", () => {
     assert.match(prose, /const LookContext = createContext<MarkdownLook>\(REPLY_LOOK\)/)
     assert.match(prose, /const \{ components \} = useContext\(LookContext\)/)
     assert.match(prose, /const THINKING_LOOK: MarkdownLook = \{ components: THINKING_COMPONENTS, openCode: \(text\) => <ThinkingCode text=\{text\} \/> \}/)
-    assert.match(prose, /\{tail\.open != null && look\.openCode\(tail\.open, tail\.lang\)\}/)
+    assert.match(prose, /\{tail\.open != null && look\.openCode\(tail\.open, tail\.lang, activeBase \+ lineBreaks\(tail\.head\) \+ 1\)\}/)
     assert.match(entry, /<LookContext\.Provider value=\{THINKING_LOOK\}>/)
     assert.match(entry, /const body = streaming \? <StreamingMarkdown text=\{text\} \/> : <MarkdownBlock content=\{cut \? closeOpenMarkdown\(text\) : text\} \/>/)
     // Font size/color follow kit thinking block (--cw-thinking-body), not AgentProse
@@ -471,7 +486,7 @@ describe("round 4: partial inline markers (closeOpenInline)", () => {
   test("applies only to truncated tail / cut stopReasons; leaves normal replies untouched", () => {
     const prose = code(read(`${CONV}/PiProse.tsx`))
     assert.match(prose, /return \{ head: closeOpenMarkdown\(split\.tail\), open: null, lang: "plain" \}/)
-    assert.match(prose, /<MarkdownBlock content=\{cut \? closeOpenMarkdown\(markdown\) : markdown\} \/>/)
+    assert.match(prose, /<MarkdownBlock content=\{cut \? closeOpenMarkdown\(markdown\) : markdown\} lineOffset=\{lineOffset\} \/>/)
     assert.match(transcript, /const CUT_STOPS = new Set\(\["aborted", "error", "length"\]\)/)
     assert.match(transcript, /if \(item\.live \|\| !CUT_STOPS\.has\(item\.stopReason \?\? ""\)\) return -1/)
     assert.match(transcript, /if \(b\.kind !== "text" && b\.kind !== "thinking"\) return -1/)
@@ -498,7 +513,7 @@ describe("round 4: terminal pane", () => {
 
   test("unloaded session empty states say 'Session hasn’t loaded yet' in terminal and changes panes", () => {
     assert.match(container, /const unloaded = !sessionLoaded\(relay\)/)
-    assert.match(container, /<PiChangesPane files=\{files\} total=\{total\} variant=\{variant\} unloaded=\{unloaded\}(?: onOpenFile=\{[^}]+\})? \/>/)
+    assert.match(container, /<PiChangesPane key=\{JSON\.stringify\(\[relay\.settingsSession\?\.id, relay\.roomId, relay\.historyEpoch\]\)\} files=\{files\} total=\{total\} variant=\{variant\} unloaded=\{unloaded\}(?: onOpenFile=\{[^}]+\})? \/>/)
     assert.match(container, /actions=\{terminalActions\} unloaded=\{unloaded\} \/>/)
     assert.match(code(read(`${CONV}/PiChangesPane.tsx`)), /\{unloaded \? t\("Session hasn’t loaded yet"\) : t\("No files edited in this session yet"\)\}/)
   })
@@ -593,7 +608,10 @@ describe("round 5: turn duration with steered queued message", () => {
     assert.equal(runningTurnOf(more, true), 0)
     assert.equal(runningTurnOf(splitTurns([user("u1", T0), sleepCall(), user("u2", T0 + 96_002)]), true), 1, "accepted by pi counts as running")
     assert.equal(runningTurnOf(splitTurns([user("u1", T0), sleepCall(), user("u2", undefined, { status: "awaiting" }), reply("a2", T0 + 96_300, 0, undefined, [], { live: true })]), true), 1, "turn with reply runs normally")
-    assert.match(transcript, /const runningTurn = runningTurnOf\(turns, running != null\)/)
+    const earlier = splitTurns([user("past", T0), reply("past-answer", T0 + 100, 3000, "stop")])
+    assert.equal(runningTurnOf(earlier, true, 1), -1, "no live affordance on an older page")
+    assert.equal(retryTurnOf(earlier, false, 1), -1, "no retry for the clipped page's final reply")
+    assert.equal(retryTurnOf(earlier, false, 0), 0, "retry returns at the real tail")
     assert.match(transcript, /const isRunningTurn = ti === runningTurn/)
     assert.match(transcript, /const duration = isRunningTurn \? null : turnDurationOf\(turns, ti\)/)
   })
@@ -883,7 +901,7 @@ describe("round 5: streaming completion for strikethrough, links, and tables (cl
     const prose = code(read(`${CONV}/PiProse.tsx`))
     assert.match(prose, /if \(!last\.raw\.includes\("\\n"\)\) return \{ head, open: null, lang: "plain" \}/)
     assert.match(prose, /const lang = last\.lang\?\.trim\(\)\.split\(\/\\s\+\/\)\[0\] \|\| "plain"/)
-    assert.match(prose, /openCode: \(text, lang\) => <PiCodeBlock code=\{text\} lang=\{lang\} streaming \/>/)
+    assert.match(prose, /openCode: \(text, lang, line\) => <PiCodeBlock key=\{line\} code=\{text\} lang=\{lang\} sourceLine=\{line\} streaming \/>/)
     assert.match(codeBlock, /const viaShiki = route\.via === "shiki" && !streaming/)
     assert.match(codeBlock, /useCachedHighlightLines\(viaShiki \? text : null, viaShiki \? route\.lang : null\)/)
   })
@@ -979,6 +997,22 @@ describe("stream English status and compact terminal card regressions", () => {
     assert.equal(piAgo(now - 5 * 60_000, now), "5 minutes ago")
   })
 
+  test("reply labels only wake at a display boundary, then stop after a week", () => {
+    const at = Date.UTC(2026, 9, 25, 12)
+    const minute = 60_000, hour = 60 * minute, day = 24 * hour
+    for (const [elapsed, boundary] of [
+      [-3000, minute], [0, minute], [minute - 1, minute], [minute, 2 * minute],
+      [hour - 1, hour], [hour, 2 * hour], [day - 1, day], [day, 2 * day], [7 * day - 1, 7 * day],
+    ]) {
+      const next = nextReplyTime(at, at + elapsed)
+      assert.equal(next, at + boundary)
+      assert.equal(piAgoEn(at, at + elapsed), piAgoEn(at, next - 1))
+      assert.notEqual(piAgoEn(at, next - 1), piAgoEn(at, next))
+    }
+    assert.equal(nextReplyTime(at, at + 7 * day), null)
+    assert.equal(nextReplyTime(0, at), null)
+  })
+
   test("piThinkSeconds formats compact English duration", () => {
     assert.equal(piThinkSeconds(6_000), "6s")
     assert.equal(piThinkSeconds(72_000), "1m 12s")
@@ -1025,13 +1059,28 @@ describe("stream English status and compact terminal card regressions", () => {
     assert.match(approvalCard, /disabled=\{sending \|\| \(kind === "input" && !text\.trim\(\)\)\}/)
     const approvalContainer = code(read("ui/src/pi/containers/ApprovalContainer.tsx"))
     assert.match(approvalContainer, /onEnableRemoteAnswer=\{canEnableRemoteAnswer \? \(\) => writePrefs\(\{ dialogRemote: true \}\) : undefined\}/)
+  })
+
+  test("mounting settings and reconnecting to a new room never apply another room's approval policy", async () => {
     const settingsHost = code(read("ui/src/pi/hooks/PiSettingsHost.tsx"))
-    const effect = settingsHost.match(/\}, \[(canSync,[^\]]+)\]\)/)
-    assert.ok(effect)
-    const deps = new Set(effect[1].split(",").map(k => k.trim()))
-    for (const field of ["canSync", "runCommand", "relay.roomId", "revision", "effectiveScope", "allowlistKey"]) {
-      assert.ok(deps.has(field), "reflect a different room, host process or approval preference: " + field)
-    }
-    assert.match(settingsHost, /sent\.current\.get\(revision\)\?\.policy === current\.policy/)
+    assert.doesNotMatch(settingsHost, /(?:get|set)_approval_policy/)
+    const { RoomPolicyEditor } = await import("../ui/src/relay/data/roomPolicy.ts")
+    const editor = new RoomPolicyEditor()
+    const calls = []
+    const link = (address, scope) => ({
+      address, grant: {}, current: () => true, denied: () => assert.fail("unexpected denial"),
+      read() { calls.push(address); return { revision: address.repeat(32), scope, allowlist: [] } },
+      save() { assert.fail("automatic policy update") },
+    })
+    const settle = () => new Promise(resolve => setImmediate(resolve))
+    const leave = editor.connect(link("a", "workspace"))
+    await settle()
+    assert.ok(editor.edit({ scope: "full", allowlist: ["draft only"] }))
+    leave()
+    editor.connect(link("b", "read-only"))
+    await settle()
+    assert.deepEqual(calls, ["a", "b"])
+    assert.deepEqual(editor.snapshot().draft, { scope: "read-only", allowlist: [] })
+    assert.equal(editor.snapshot().phase, "ready")
   })
 })

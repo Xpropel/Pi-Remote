@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { RoomStore, hashOf } = require("../relay/store");
+const { loadHashes } = require("../relay/store/recovery");
 const { snapshotBodyFrom } = require("../relay/wire");
 const id = "notes";
 const MB = 1024 * 1024;
@@ -40,6 +41,14 @@ function exact(store, entries, options) {
   const snap = store.snapshot(id, options);
   assert.equal(snap.truncated, false);
   assert.deepEqual(snap.items, entries.map(x => JSON.stringify(x)));
+}
+
+function measureReads(t, run) {
+  const read = t.mock.method(fs, "readSync");
+  try {
+    const value = run();
+    return { value, bytes: read.mock.calls.reduce((sum, call) => sum + call.result, 0) };
+  } finally { read.mock.restore(); }
 }
 
 test("large messages survive bounded checkpoints, cold-open hashes, complete reads and a truncated host continuation", async t => {
@@ -83,6 +92,378 @@ test("snapshot byte and item limits count deliverable records, not the hot copy,
   assert.deepEqual(tail.items, original.slice(-4).map(x => JSON.stringify(x)));
 });
 
+test("append alignment reads a long remote suffix once within the existing disk budget", t => {
+  const { open, file } = fixture(t);
+  const store = open({ cacheSize: 2, segmentMaxBytes: 0 });
+  const messages = batch(9, 256);
+  store.seedOrMerge(id, messages);
+  const base = { rev: store.info(id).rev, count: 1, hash: hashOf(messages[0]) };
+  for (let i = 0; i < 450; i++) {
+    store.record(id, { type: "remote_message", cid: "send" + i, at: i + 1, text: "x".repeat(5200) });
+  }
+  store.flushAll();
+  const bytes = fs.statSync(file(".jsonl")).size;
+  assert.ok(bytes < 8 * MB);
+  const parse = t.mock.method(JSON, "parse");
+  const hashes = measureReads(t, () => store.tailHashes(id, messages.length));
+  parse.mock.restore();
+  assert.deepEqual(hashes.value, messages.map(hashOf));
+  assert.ok(hashes.bytes <= bytes, "each byte should be visited at most once");
+  assert.ok(parse.mock.callCount() < 20, "skip remote payloads while finding message anchors");
+  const result = store.appendMessages(id, base, [...messages.slice(1), msg(9)]);
+  assert.ok(result.ok);
+  assert.equal(result.merged, 1);
+  assert.equal(store.info(id).msgCount, 10);
+});
+
+test("a restored checkpoint keeps envelope anchors beyond the last eight messages", async t => {
+  const { open } = fixture(t);
+  const options = { segmentMaxBytes: 0 };
+  const store = open(options);
+  assert.ok(store.setEncMeta(id, { ackFp: "a".repeat(16), rckWrap: "fixture" }));
+  const envelopes = Array.from({ length: 13 }, (_, n) => ({
+    enc: 1, role: "assistant", h: n.toString(16).padStart(64, "0"), ct: "item-" + n,
+  }));
+  const original = envelopes.slice(0, -1);
+  store.seedOrMerge(id, original);
+  const base = { rev: store.info(id).rev, count: 1, hash: original[0].h };
+  assert.ok(store._writeCheckpoint(store.rooms.get(id)));
+  await store.close();
+
+  const resumed = open(options);
+  await ready(resumed);
+  assert.deepEqual(resumed.tailHashes(id, original.length), original.map(m => m.h));
+  const changed = envelopes.slice(1);
+  changed[1] = { ...changed[1], h: "f".repeat(64) };
+  assert.equal(resumed.appendMessages(id, base, changed).reason, "anchor_mismatch");
+  const result = resumed.appendMessages(id, base, envelopes.slice(1));
+  assert.ok(result.ok);
+  assert.equal(result.merged, 1);
+  exact(resumed, envelopes);
+});
+
+test("reverse reads exclude system rows from both alignment and replay, including sealed messages", t => {
+  const { open, dir } = fixture(t);
+  const store = open({ cacheSize: 2, segmentMaxBytes: 0 });
+  for (const sealed of [false, true]) {
+    const key = sealed ? "sealed" : "plain";
+    const meta = { k: "meta", seq: 0, rev: key };
+    if (sealed) Object.assign(meta, { enc: 1, ackFp: "a".repeat(16), rckWrap: "fixture" });
+    const messages = batch(12, 32).map((m, i) => sealed
+      ? { enc: 1, role: m.role, h: i.toString(16).padStart(64, "0"), ct: "item-" + i }
+      : m);
+    messages[4].role = "system";
+    const rows = messages.map((m, i) => ({ k: "msg", seq: i + 1, ...(sealed ? m : { m }) }));
+    fs.writeFileSync(path.join(dir, key + ".jsonl"), [meta, ...rows].map(r => JSON.stringify(r) + "\n").join(""));
+    const expected = messages.filter(m => m.role !== "system");
+    assert.equal(store.info(key).msgCount, expected.length);
+    assert.deepEqual(store.tailHashes(key, expected.length), expected.map(m => sealed ? m.h : hashOf(m)));
+    const snap = store.snapshot(key);
+    assert.equal(snap.truncated, false);
+    assert.deepEqual(snap.items, expected.map(m => JSON.stringify(m)));
+  }
+});
+
+test("damaged message bodies stay incomplete across cold scans, disk backfill and restarts", async t => {
+  const { open, dir } = fixture(t);
+  for (const [name, invalid] of [
+    ["missing", { k: "msg" }], ["null", { k: "msg", m: null }], ["array", { k: "msg", m: [] }],
+    ["remote", { k: "remote", text: null }],
+    ["sealed", { k: "msg", enc: 1, role: "assistant", h: "a".repeat(64) }],
+    ["sealed-remote", { k: "remote", enc: 1, ct: "fixture", h: "short" }],
+  ]) {
+    const sealed = invalid.enc === 1;
+    const envelope = n => ({ enc: 1, h: String(n).repeat(64), ct: "item-" + n });
+    const message = n => sealed ? { enc: 1, role: "assistant", h: String(n).repeat(64), ct: "item-" + n } : msg(n, 64);
+    const row = seq => ({ k: "msg", seq, ...(sealed ? message(seq) : { m: message(seq) }) });
+    const remote = (seq, cid) => ({ k: "remote", seq, cid, at: seq, ...(sealed ? envelope(seq) : { text: cid }) });
+    const rows = [
+      { k: "meta", seq: 0, rev: name, ...(sealed ? { enc: 1, ackFp: "a".repeat(16), rckWrap: "fixture" } : {}) },
+      row(1), remote(2, "old"), { seq: 3, ...invalid }, remote(4, "pending"),
+      { k: "drop", seq: 0, ref: 2 }, { k: "toolmeta", seq: 0, toolCallId: "done", endedAt: 7 },
+      row(5), row(6),
+    ];
+    const target = path.join(dir, name + ".jsonl");
+    const original = rows.map(r => JSON.stringify(r) + "\n").join("");
+    fs.writeFileSync(target, original);
+    for (const asyncOpen of [false, true]) {
+      const store = open({ cacheSize: asyncOpen ? 20 : 1, syncScanMaxBytes: asyncOpen ? 0 : MB, ckptMinBytes: 1 });
+      assert.equal(store.info(name).indexing, asyncOpen);
+      await store.whenIndexed(name);
+      const info = store.info(name);
+      assert.ok(info.indexFailed && info.historyIncomplete, name);
+      assert.equal(info.seq, 6);
+      assert.equal(info.msgCount, 3);
+      assert.equal(store.toolEnd(name, "done").endedAt, 7);
+      assert.deepEqual(store.rooms.get(name).pendingRemotes.map(r => r.cid), ["pending"]);
+      const snap = store.snapshot(name, { since: { rev: name, seq: 4 } });
+      const wire = JSON.parse("{" + snapshotBodyFrom(snap) + "}");
+      assert.ok(wire.truncated && wire.historyIncomplete && !wire.delta);
+      const pending = { role: "user", remote: true, timestamp: 4, cid: "pending",
+        ...(sealed ? envelope(4) : { content: [{ type: "text", text: "pending" }] }) };
+      assert.deepEqual(wire.messages, [message(1), pending, message(5), message(6)]);
+      const base = { rev: info.rev, count: info.msgCount, hash: info.lastHash };
+      assert.deepEqual(store.appendMessages(name, base, [message(7)]), { ok: false, reason: "history_incomplete" });
+      await store.close();
+      assert.equal(fs.readFileSync(target, "utf8"), original);
+      assert.equal(fs.existsSync(path.join(dir, name + ".ckpt.json")), false);
+    }
+  }
+});
+
+test("invalid sealed messages in a legacy manifest fall back to the intact log", async t => {
+  const { open, file } = fixture(t);
+  const opts = { segmentMaxBytes: 400 };
+  const store = open(opts);
+  assert.ok(store.setEncMeta(id, { ackFp: "a".repeat(16), rckWrap: "fixture" }));
+  const messages = Array.from({ length: 7 }, (_, i) => ({
+    enc: 1, role: "assistant", h: String(i).repeat(64), ct: "item-" + i,
+  }));
+  write(store, messages);
+  await store.close();
+  const path = file(".index.json");
+  const manifest = JSON.parse(fs.readFileSync(path));
+  const entry = manifest.segments.at(-1).state.recent.at(-1);
+  entry.j = JSON.stringify({ ...JSON.parse(entry.j), h: 42 });
+  fs.writeFileSync(path, JSON.stringify(manifest));
+  const reader = open(opts);
+  assert.equal((await ready(reader)).indexFailed, false);
+  exact(reader, messages);
+});
+
+test("legacy wrapper fields stay out of viewer JSON on both cached and backfilled messages", async t => {
+  const { open, file } = fixture(t);
+  for (const sealed of [false, true]) {
+    const meta = { k: "meta", seq: 0, rev: "older" };
+    if (sealed) Object.assign(meta, { enc: 1, ackFp: "b".repeat(16), rckWrap: "fixture" });
+    const messages = batch(3, 16).map((m, i) => sealed
+      ? { enc: 1, role: "assistant", h: String(i).repeat(64), ct: "item-" + i }
+      : m);
+    const rows = messages.map((m, i) => ({
+      k: "msg", seq: i + 1, ...(sealed ? m : { m }),
+      ...(i === 0 ? { legacy: { key: 1 } } : i === 1 ? { echoRef: 0 } : {}),
+    }));
+    fs.writeFileSync(file(".jsonl"), [meta, ...rows].map(row => JSON.stringify(row) + "\n").join(""));
+    for (const cacheSize of [1, 10]) {
+      const store = open({ cacheSize, segmentMaxBytes: 0 });
+      const snap = store.snapshot(id);
+      assert.equal(snap.truncated, false);
+      const wire = JSON.parse("{" + snapshotBodyFrom(snap) + "}");
+      assert.deepEqual(wire.messages, messages);
+      await store.close();
+    }
+  }
+});
+
+test("a reverse alignment window must stop at an unreadable message", t => {
+  const { open, file } = fixture(t);
+  const messages = batch(12, 48);
+  const rows = messages.map((m, i) => ({ k: "msg", seq: i + 1, m }));
+  delete rows[3].m;
+  fs.writeFileSync(file(".jsonl"), rows.map(row => JSON.stringify(row) + "\n").join(""));
+  const store = open({ cacheSize: 1, segmentMaxBytes: 0 });
+  assert.deepEqual(store.tailHashes(id, messages.length), messages.slice(4).map(hashOf));
+  const base = { rev: store.info(id).rev, count: 1, hash: hashOf(messages[0]) };
+  const overlap = [...messages.slice(1, 3), ...messages.slice(4), msg(12)];
+  assert.deepEqual(store.appendMessages(id, base, overlap), { ok: false, reason: "history_incomplete" });
+});
+
+test("legacy checkpoint anchors keep only the valid suffix after an invalid sealed hash", () => {
+  const valid = "d".repeat(64);
+  for (const bad of [42, "invalid", null]) {
+    const recent = ["e".repeat(64), bad, valid].map(h => ({
+      k: "msg", j: JSON.stringify({ enc: 1, role: "assistant", h, ct: "fixture" }),
+    }));
+    assert.deepEqual(loadHashes({ recent }), [valid]);
+  }
+});
+
+for (const sealed of [false, true]) {
+  test("cache eviction preserves an original after a same-size in-place restore of the " + (sealed ? "sealed" : "active") + " file", async t => {
+    const { open, file } = fixture(t);
+    const target = file(sealed ? ".0001.jsonl" : ".jsonl");
+    const original = batch(3, 32, 10);
+    const changed = batch(3, 32, 20);
+    const before = transcript("saved", original.slice(0, 2));
+    const after = transcript("saved", changed.slice(0, 2));
+    assert.equal(Buffer.byteLength(before), Buffer.byteLength(after));
+    if (sealed) fs.writeFileSync(file(".jsonl"), transcript(null, original.slice(2), 3));
+    const time = new Date(1700000000000);
+    fs.writeFileSync(target, before);
+    fs.utimesSync(target, time, time);
+    let busy = true;
+    const store = open({ cacheInUse: () => busy, cacheTotalMaxBytes: 1 });
+    const expected = sealed ? original : original.slice(0, 2);
+    exact(store, expected);
+    await store.settleCache();
+    const old = fs.statSync(target);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    fs.writeFileSync(target, after);
+    fs.utimesSync(target, time, time);
+    const current = fs.statSync(target);
+    assert.equal(current.ino, old.ino);
+    assert.equal(current.mtimeMs, old.mtimeMs);
+    assert.notEqual(current.ctimeMs, old.ctimeMs);
+    busy = false;
+    store.releaseCache(id);
+    await store.settleCache();
+    assert.equal(store.cacheStats().evicted, 0);
+    assert.equal(store.evictIdle(-1), 0);
+    exact(store, expected);
+    assert.equal(fs.readFileSync(target, "utf8"), after);
+  });
+}
+
+test("a short truncated replay compares only the possible overlap and still requires a pinned suffix", t => {
+  const { open } = fixture(t);
+  const store = open({ persist: false });
+  const messages = batch(250, 256);
+  store.seedOrMerge(id, messages);
+  const tail = messages.slice(-12);
+  const parse = t.mock.method(JSON, "parse");
+  const result = store.seedOrMerge(id, [...tail, msg(250)], { truncated: true });
+  parse.mock.restore();
+  assert.equal(result.merged, 1);
+  assert.ok(parse.mock.callCount() <= tail.length + 2, "do not decode the unrelated prefix");
+  assert.equal(store.seedOrMerge(id, [msg(250)], { truncated: true }).reason, "history_conflict");
+});
+
+test("continuous snapshots track a sequence range without adding every cached row to a set", t => {
+  const { open } = fixture(t);
+  const store = open({ persist: false });
+  const messages = batch(2000, 32);
+  store.seedOrMerge(id, messages);
+  const since = { rev: store.info(id).rev, seq: 500 };
+  const add = Set.prototype.add;
+  let added = 0;
+  const tracker = t.mock.method(Set.prototype, "add", function (key) {
+    if (Number.isSafeInteger(key)) added++;
+    return add.call(this, key);
+  });
+  const snap = store.snapshot(id, { since });
+  tracker.mock.restore();
+  assert.ok(snap.delta && !snap.truncated);
+  assert.deepEqual(snap.items, messages.slice(500).map(m => JSON.stringify(m)));
+  assert.equal(added, 0);
+});
+
+test("repeated backfill skips the unchanged hot suffix and retains the complete split record", t => {
+  const { open } = fixture(t);
+  const store = open({ cacheSize: 2600, segmentMaxBytes: 0 });
+  const messages = batch(2605, 300);
+  messages[4].content = "中🧭\n".repeat(43000);
+  store.seedOrMerge(id, messages);
+  const since = { rev: store.info(id).rev, seq: 4 };
+  const first = measureReads(t, () => store.snapshot(id, { since }));
+  assert.ok(first.value.delta && !first.value.truncated);
+  assert.deepEqual(first.value.items, messages.slice(4).map(m => JSON.stringify(m)));
+
+  const parse = t.mock.method(JSON, "parse");
+  const full = measureReads(t, () => store.snapshot(id));
+  parse.mock.restore();
+  assert.ok(!full.value.delta && !full.value.truncated);
+  assert.deepEqual(full.value.items, messages.map(m => JSON.stringify(m)));
+  assert.ok(full.bytes < first.bytes / 2, "skip the cached blocks");
+  assert.ok(parse.mock.callCount() <= 6, "only the five older messages need decoding");
+  const next = msg(2605, 80);
+  store.record(id, { type: "message_end", message: next });
+  exact(store, [...messages, next]);
+});
+
+test("reverse hints preserve byte limits and recheck cache cutoffs and file versions", t => {
+  const { file } = fixture(t);
+  const { visitReverse } = require("../relay/store/reverse");
+  const { fileStamp } = require("../relay/store/pressure");
+  const name = file(".jsonl");
+  const head = JSON.stringify({ k: "msg", seq: 1, m: msg(1, 32) }) + "\n";
+  const tail = [
+    { k: "remote", seq: 2, text: "still pending" },
+    { k: "msg", seq: 3, m: msg(3, 700000) },
+  ].map(row => JSON.stringify(row) + "\n").join("");
+  fs.writeFileSync(name, head + tail);
+  const stamp = fileStamp(name);
+  const ranges = [{ file: name, bytes: stamp.size, stamp }];
+  const read = (before = 3, budget = stamp.size, messagesOnly = false) => {
+    const ids = [];
+    const result = visitReverse(ranges, before, 0, budget, row => {
+      ids.push(row.seq);
+      return true;
+    }, { messagesOnly });
+    return { ...result, ids };
+  };
+  assert.deepEqual(read(3, stamp.size, true).ids, [1]);
+  assert.deepEqual(read().ids, [2, 1]);
+  const bytes = Buffer.byteLength(tail);
+  // A complete line needs its leading separator unless it starts the file.
+  for (const budget of [0, 100, 256 * 1024, bytes]) {
+    assert.deepEqual(read(3, budget), { ids: [], scanned: budget, more: true });
+  }
+  assert.deepEqual(read(3, bytes + 1), { ids: [2], scanned: bytes + 1, more: true });
+  assert.deepEqual(read(4).ids, [3, 2, 1]);
+  assert.deepEqual(read().ids, [2, 1]);
+
+  const original = fs.readSync;
+  const change = t.mock.method(fs, "readSync", function (...args) {
+    const n = original.apply(this, args);
+    fs.utimesSync(name, 1700000000, 1700000000);
+    return n;
+  }, { times: 1 });
+  assert.throws(() => read(), /changed during read/);
+  change.mock.restore();
+  assert.throws(() => read(), /changed before read/);
+});
+
+test("repeated backfill keeps distinct neighbors around damaged, duplicate and system rows", t => {
+  const { open, file } = fixture(t);
+  const row = seq => ({ k: "msg", seq, m: msg(seq, 20) });
+  const rows = [
+    { k: "meta", seq: 0, rev: "original" }, row(1),
+    { k: "msg", seq: 2, m: { role: "system", content: "omit" } },
+    { k: "remote", seq: 3, text: "settled" }, { k: "drop", seq: 0, ref: 3 },
+    row(4), row(4), { k: "msg", seq: 5, m: null }, row(6), row(6), row(7),
+  ];
+  fs.writeFileSync(file(".jsonl"), rows.map(r => JSON.stringify(r) + "\n").join(""));
+  const store = open({ cacheSize: 1, segmentMaxBytes: 0 });
+  for (let i = 0; i < 2; i++) {
+    const snap = store.snapshot(id);
+    assert.ok(snap.truncated && snap.historyIncomplete);
+    assert.deepEqual(snap.items, [1, 4, 6, 7].map(seq => JSON.stringify(row(seq).m)));
+  }
+});
+
+test("a capped delta reuses the full snapshot suffix for both item and byte limits", t => {
+  const { open } = fixture(t);
+  const store = open({ cacheSize: 2, segmentMaxBytes: 0 });
+  const messages = batch(120, 4096);
+  store.seedOrMerge(id, messages);
+  const since = { rev: store.info(id).rev, seq: 5 };
+  const suffix = messages.slice(-70);
+  for (const limits of [{ limit: suffix.length }, { maxBytes: Buffer.byteLength(JSON.stringify(suffix)) - 2 }]) {
+    const full = measureReads(t, () => store.snapshot(id, limits));
+    assert.ok(full.bytes > 0 && full.value.truncated);
+    assert.deepEqual(full.value.items, suffix.map(m => JSON.stringify(m)));
+    const resumed = measureReads(t, () => store.snapshot(id, { ...limits, since }));
+    assert.deepEqual(resumed.value, full.value);
+    assert.equal(snapshotBodyFrom(resumed.value), snapshotBodyFrom(full.value));
+    assert.equal(resumed.bytes, full.bytes, "a full suffix does not need a second disk scan");
+  }
+});
+
+test("a gap in a delta still recovers the available history before its requested base", t => {
+  const { open } = fixture(t);
+  const store = open({ cacheSize: 2, maxRoomFileBytes: 500, segmentMaxBytes: 0 });
+  const saved = batch(2, 20);
+  const live = batch(3, 512, 2);
+  store.seedOrMerge(id, saved);
+  const since = { rev: store.info(id).rev, seq: 1 };
+  // The first unsaved message falls out of the cache after hitting the file cap.
+  write(store, live);
+  assert.ok(store.info(id).fileCapped);
+  const snap = store.snapshot(id, { since });
+  assert.ok(snap.truncated && !snap.delta);
+  assert.deepEqual(snap.items, [...saved, ...live.slice(-2)].map(m => JSON.stringify(m)));
+});
+
 test("an optional checkpoint cannot shut off persistence for a message that still fits", t => {
   const { open, file } = fixture(t);
   const store = open({ maxRoomFileBytes: 4800, ckptMinBytes: 1, ckptIntervalBytes: 1 });
@@ -97,8 +478,29 @@ test("only a sealed segment remains after interrupted rotation, including async 
   const history = batch(4);
   const store = open();
   write(store, history);
+  // Exercise the actual rotation. A bare manual rename is ambiguous
+  // with a legacy room whose id ends in ".0001".
+  const rename = fs.renameSync;
+  const stop = t.mock.method(fs, "renameSync", (from, to) => {
+    rename(from, to);
+    if (to === file(".0001.jsonl")) throw new Error("stop after rename");
+  });
+  try { assert.throws(() => store._sealSegment(store.rooms.get(id)), /stop after rename/); }
+  finally { stop.mock.restore(); }
   await store.close();
-  fs.renameSync(file(".jsonl"), file(".0001.jsonl"));
+  assert.equal(fs.existsSync(file(".jsonl")), false);
+  assert.equal(fs.existsSync(file(".0001.jsonl")), true);
+  const index = JSON.parse(fs.readFileSync(file(".index.json"), "utf8"));
+  assert.equal(index.room, id);
+  assert.equal(index.segments[0].file, id + ".0001.jsonl");
+  assert.equal(index.segments[0].bytes, fs.statSync(file(".0001.jsonl")).size);
+  const saved = open();
+  exact(saved, history);
+  await saved.close();
+  // Also exercise the required async rescan when the optional cached
+  // checkpoint is absent. Keep the segment ownership and size intact.
+  index.segments[0].state = null;
+  fs.writeFileSync(file(".index.json"), JSON.stringify(index));
   const again = open({ syncScanMaxBytes: 0 });
   assert.equal(again.info(id).indexing, true);
   again.record(id, { type: "message_end", message: msg(4) });
@@ -110,6 +512,97 @@ test("only a sealed segment remains after interrupted rotation, including async 
   await ready(read);
   exact(read, batch(5));
 });
+
+for (const fault of ["publish", "short", "rename"]) {
+  test("an interrupted first rotation leaves the active file usable after " + fault + " failure", async t => {
+    const { open, file } = fixture(t);
+    const history = batch(4);
+    const writer = open();
+    write(writer, history);
+    const original = fs.readFileSync(file(".jsonl"));
+    const rename = fs.renameSync, writeFile = fs.writeFileSync;
+    let hit = false;
+    const broken = t.mock.method(fs, "renameSync", (from, to) => {
+      if (to === file(fault === "publish" ? ".index.json" : ".0001.jsonl") && fault !== "short") {
+        hit = true;
+        throw Object.assign(new Error("unavailable"), { code: "EIO" });
+      }
+      return rename(from, to);
+    });
+    const shrink = t.mock.method(fs, "writeFileSync", (name, bytes, ...args) => {
+      if (fault === "short" && typeof bytes === "string" && bytes.includes('"segments"')) {
+        hit = true;
+        bytes = bytes.slice(0, 4);
+      }
+      return writeFile(name, bytes, ...args);
+    });
+    try { write(writer, [msg(4)]); }
+    finally { broken.mock.restore(); shrink.mock.restore(); }
+    assert.equal(hit, true);
+    assert.equal(fs.existsSync(file(".0001.jsonl")), false);
+    assert.ok(fs.readFileSync(file(".jsonl")).subarray(0, original.length).equals(original));
+    await writer.close();
+    const restored = open();
+    exact(restored, batch(5));
+    write(restored, [msg(5)]);
+    await restored.close();
+    assert.equal(fs.existsSync(file(".0001.jsonl")), true);
+    exact(open(), batch(6));
+  });
+}
+
+test("a failed directory sync of the first segment index keeps appending to the original file", async t => {
+  const { open, file, dir } = fixture(t);
+  const store = open();
+  write(store, batch(4));
+  const original = store._fsyncDir;
+  let attempted = false;
+  const sync = t.mock.method(store, "_fsyncDir", function (name, opts) {
+    if (name === dir && fs.existsSync(file(".index.json")) && !fs.existsSync(file(".0001.jsonl"))) {
+      attempted = true;
+      if (opts?.strict) throw Object.assign(new Error("flush failed"), { code: "EIO" });
+      return false;
+    }
+    return original.call(this, name, opts);
+  });
+  try { write(store, [msg(4)]); } finally { sync.mock.restore(); }
+  assert.ok(attempted);
+  assert.equal(fs.existsSync(file(".0001.jsonl")), false);
+  await store.close();
+  exact(open(), batch(5));
+});
+
+for (const issue of ["incomplete", "directory"]) {
+  test("prewarm " + issue + " failure cannot publish an unverified first segment", async t => {
+    const { open, file, dir } = fixture(t);
+    const original = batch(12, 1100);
+    const active = transcript("first", original);
+    fs.writeFileSync(file(".jsonl"), active);
+    const openHandle = fs.promises.open;
+    let hit = false;
+    const fault = t.mock.method(fs.promises, "open", async (name, ...args) => {
+      if (issue === "directory" && name === dir && fs.existsSync(file(".index.json"))) {
+        return {
+          async sync() { hit = true; throw Object.assign(new Error("flush failed"), { code: "EIO" }); },
+          async close() {},
+        };
+      }
+      const handle = await openHandle(name, ...args);
+      if (issue === "incomplete" && name.startsWith(file(".index.json."))) {
+        const write = handle.writeFile.bind(handle);
+        handle.writeFile = text => { hit = true; return write(text.slice(0, 4)); };
+      }
+      return handle;
+    });
+    const store = open({ prewarm: true, prewarmMinBytes: 1, syncScanMaxBytes: 1 });
+    try { await store.prewarmReady(); } finally { fault.mock.restore(); }
+    assert.ok(hit);
+    assert.equal(fs.existsSync(file(".0001.jsonl")), false);
+    assert.equal(fs.readFileSync(file(".jsonl"), "utf8"), active);
+    await store.close();
+    exact(open(), original);
+  });
+}
 
 test("a malformed message in an optional manifest cannot poison the snapshot wire format", async t => {
   const { open, file } = fixture(t);
@@ -263,6 +756,128 @@ test("prewarming respects the number of attempts and keeps the newest fitting ro
   assert.ok(store.cacheStats().warmBytes <= 14000);
   assert.equal(store._roomDirs.size, 0);
   assert.equal(store.info(id + "7").seq, 4);
+});
+
+test("a current checkpoint avoids reading older manifest snapshots during speculative prewarm only", async t => {
+  const { open, file } = fixture(t);
+  const prior = open();
+  const messages = batch(18);
+  write(prior, messages);
+  assert.ok(prior._writeCheckpoint(prior.rooms.get(id)));
+  const tail = msg(18, 100);
+  write(prior, [tail]);
+  await prior.close();
+  const manifest = file(".index.json");
+  assert.ok(JSON.parse(fs.readFileSync(manifest)).segments.length > 2);
+
+  const read = fs.readFileSync;
+  let reads = 0;
+  t.mock.method(fs, "readFileSync", function (name) {
+    if (name === manifest) reads++;
+    return read.apply(this, arguments);
+  });
+  const store = open({ prewarm: true, prewarmMinBytes: 1024 });
+  await store.prewarmReady();
+  assert.equal(store._prewarmed.size, 0);
+  assert.equal(reads, 0, "a verified checkpoint already bounds the tail");
+  assert.equal((await ready(store)).msgCount, messages.length + 1);
+  assert.ok(reads > 0, "opening the room still loads its manifest");
+  exact(store, [...messages, tail]);
+});
+
+test("prewarming repairs an oversized manifest even when a checkpoint covers the transcript", async t => {
+  const { open, file } = fixture(t);
+  const prior = open();
+  const messages = batch(10);
+  write(prior, messages);
+  assert.ok(prior._writeCheckpoint(prior.rooms.get(id)));
+  await prior.close();
+  const manifest = file(".index.json");
+  fs.truncateSync(manifest, 8 * MB + 1);
+  const store = open({ prewarm: true, prewarmMinBytes: 1024 });
+  await store.prewarmReady();
+  assert.equal(store._prewarmed.has(id), true);
+  assert.ok(fs.statSync(manifest).size < MB);
+  assert.ok(JSON.parse(fs.readFileSync(manifest)).segments.every(segment => segment.state));
+  exact(store, messages);
+});
+
+test("prewarming verifies the checkpoint before skipping a segmented room", async t => {
+  const { open, file } = fixture(t);
+  const prior = open();
+  const messages = batch(10);
+  write(prior, messages);
+  assert.ok(prior._writeCheckpoint(prior.rooms.get(id)));
+  await prior.close();
+  const pointer = file(".ckpt.json");
+  const bad = { ...JSON.parse(fs.readFileSync(pointer)), sum: "0".repeat(40) };
+  fs.writeFileSync(pointer, JSON.stringify(bad));
+  const store = open({ prewarm: true, prewarmMinBytes: 1024 });
+  await store.prewarmReady();
+  assert.equal(store._prewarmed.has(id), true);
+  assert.notEqual(JSON.parse(fs.readFileSync(pointer)).sum, bad.sum);
+  exact(store, messages);
+});
+
+test("restoring long checkpoint ranges only materializes the newest superseded IDs", t => {
+  const { open, file } = fixture(t);
+  const store = open({ supersededMax: 4 });
+  for (const ranges of [
+    [[1, 100000], [100010, 100011]],
+    [[100010, 100011], [6, 100000], [1, 10], [1, 10]],
+  ]) {
+    const room = store._newRoom(id, file(".jsonl"));
+    const initial = store._statePayload(room);
+    const record = {
+      ...initial,
+      rev: "legacy",
+      maxSeq: 100015,
+      superseded: ranges,
+      pending: [1, 7, 99999, 100005, 100010, 100015].map(seq => ({ seq, text: String(seq) })),
+    };
+    assert.equal(store._stateRecValid(record), null);
+    const original = JSON.stringify(record);
+    let ids = room.superseded;
+    let peak = 0;
+    Object.defineProperty(room, "superseded", {
+      get() { return ids; },
+      set(value) { peak = Math.max(peak, value.size); ids = value; },
+    });
+    store._applyStateRec(room, record);
+    assert.deepEqual([...room.superseded], [99999, 100000, 100010, 100011]);
+    assert.deepEqual(room.pendingRemotes.map(row => row.seq), [100005, 100015]);
+    assert.equal(JSON.stringify(record), original, "do not mutate reusable segment states");
+    assert.ok(peak <= 4, "the room must never hold the entire historical set");
+  }
+});
+
+test("prewarm keeps a pending echo when a smaller recovery window replaces an older checkpoint", async t => {
+  const { open, file } = fixture(t);
+  const prior = open({ segmentMaxBytes: 0, cacheSize: 2, supersededMax: 20 });
+  for (let seq = 1; seq <= 13; seq++) {
+    const text = "send-" + seq;
+    prior.record(id, { type: "remote_message", text, at: seq, cid: text });
+    if (seq <= 12) prior.markRemoteFailed(id, text, text);
+  }
+  assert.ok(prior._writeCheckpoint(prior.rooms.get(id)));
+  const lastRow = () => JSON.parse(fs.readFileSync(file(".jsonl"), "utf8").trimEnd().split("\n").at(-1));
+  assert.deepEqual(lastRow().superseded, [[1, 12]]);
+  const tail = msg(14, 1500);
+  write(prior, [tail]);
+  await prior.close();
+
+  const options = { segmentMaxBytes: 0, cacheSize: 2, supersededMax: 4, ckptIntervalBytes: 1 };
+  const store = open({ ...options, prewarm: true, prewarmMinBytes: 1024 });
+  await store.prewarmReady();
+  assert.ok(store._prewarmed.has(id));
+  assert.deepEqual(lastRow().superseded, [[9, 12]]);
+  for (const active of [store, open(options)]) {
+    assert.equal((await ready(active)).seq, 14);
+    assert.deepEqual(active.tailHashes(id), [hashOf(tail)]);
+    assert.deepEqual(active.rooms.get(id).pendingRemotes.map(row => row.cid), ["send-13"]);
+    assert.deepEqual([...active.rooms.get(id).superseded], [9, 10, 11, 12]);
+    await active.close();
+  }
 });
 
 test("a short backward read must not truncate complete messages before the torn tail", t => {
@@ -430,6 +1045,62 @@ for (const fault of ["short", "grew", "changed"]) {
     assert(fs.readFileSync(target, "utf8").startsWith(expected.slice(0, valid.length)));
   });
 }
+
+test("cold input trims the hot cache once per slice and preserves its exact UTF-8 suffix", t => {
+  const { open, file } = fixture(t);
+  const store = open({ cacheSize: 12, cacheMaxBytes: 1200 });
+  const room = store._newRoom(id, file(".jsonl"));
+  const ctx = store._newIndexCtx();
+  const feed = store._lineFeeder(room, ctx);
+  const messages = batch(500, 4);
+  const line = (m, seq) => JSON.stringify({ k: "msg", seq, m }) + "\n";
+  const input = Buffer.from(messages.map((m, i) => line(m, i + 1)).join(""));
+  let trims = 0;
+  for (const method of ["shift", "splice"]) {
+    const remove = room.recent[method];
+    room.recent[method] = function (...args) {
+      trims++;
+      return remove.apply(this, args);
+    };
+  }
+  const check = expected => {
+    const json = expected.map(m => JSON.stringify(m));
+    assert.deepEqual(room.recent.map(entry => entry.json), json);
+    assert.equal(room.recentBytes, json.reduce((sum, value) => sum + Buffer.byteLength(value), 0));
+  };
+  feed(input, true);
+  check(messages.slice(-12));
+  assert.ok(trims <= 1, "evictions must not shift the retained window for every row");
+
+  const large = { ...msg(501), content: "👋".repeat(400) };
+  const split = Buffer.from(line(large, 501));
+  feed(split.subarray(0, 300), true);
+  check(messages.slice(-12));
+  feed(split.subarray(300), true);
+  check([large]); // A single entry can exceed the byte cap.
+  const tail = batch(5, 0, 502).map(m => ({ ...m, content: "汉".repeat(100) }));
+  feed(Buffer.from(tail.map((m, i) => line(m, i + 502)).join("")));
+  check(tail.slice(-3));
+  store._finishIndex(room, ctx);
+  assert.equal(room.seq, 506);
+  assert.equal(room.indexPartial, false);
+});
+
+test("an interrupted cold slice leaves only its bounded, ordered hot cache", t => {
+  const { open, file } = fixture(t);
+  const store = open({ cacheSize: 3 });
+  const room = store._newRoom(id, file(".jsonl"));
+  const feed = store._lineFeeder(room, store._newIndexCtx());
+  const ingest = store._ingestLine;
+  store._ingestLine = function (...args) {
+    if (room.seq === 8) throw new Error("interrupted scan");
+    ingest.apply(this, args);
+  };
+  const data = transcript("partial", batch(12, 100));
+  assert.throws(() => feed(Buffer.from(data)), /interrupted scan/);
+  assert.deepEqual(room.recent.map(entry => entry.seq), [6, 7, 8]);
+  assert.equal(room.recentBytes, room.recent.reduce((n, entry) => n + Buffer.byteLength(entry.json), 0));
+});
 
 test("cold input slices keep the same first and trailing alignment anchors through remote echoes", t => {
   const { open, file } = fixture(t);
@@ -1011,11 +1682,13 @@ test("return checks stay bounded when an entire volume disappears", async t => {
   }
   t.mock.timers.tick(2000);
   assert.equal(store._returnChecks, 8);
+  assert.equal(store.retryingRooms, items.length);
   for (const room of store.rooms.values()) fs.renameSync(room.file + ".held", room.file);
   await store.close();
   suspended.reject(Object.assign(new Error("unmounted"), { code: "ENOENT" }));
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(store._returnChecks, 0);
+  assert.equal(store.retryingRooms, 0);
   assert.equal(store._retryBytes, 0);
   const reader = open({ segmentMaxBytes: 0 });
   for (const key of items) assert.deepEqual(reader.recent(key).messages, [msg(1), msg(2)]);

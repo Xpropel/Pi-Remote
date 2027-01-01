@@ -1,27 +1,93 @@
-import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { Fragment, lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { GhostIconButton, MenuSearch, SyntaxTokens, tokenizeLines } from "@/components/kit"
 import { Check, ChevronRight, ClipboardCopy, Code2, Copy, Download, Eye, FileText, FolderOpen, RefreshCw } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
 import { piBaseName, piBytes } from "@/components/pi/shared/format"
 import { PiSegmentedControl } from "@/components/pi/shared/PiSegmentedControl"
+import { LoadFailure } from "@/components/pi/shared/LoadFailure"
 import { PiSpinner } from "@/components/pi/shared/PiSpinner"
 import { hapticSelection, hapticSuccess } from "@/platform/haptics"
-import { fileLangLabelOf, highlightLangOfPath, highlightRouteOf } from "@/pi/model/highlight"
+import { canHighlightSource, fileLangLabelOf, highlightLangOfPath, highlightRouteOf } from "@/pi/model/highlight"
 import { resolveRelativeFilePath } from "@/shell/filePreview"
 import { PiTranscriptActionsContext, type PiTranscriptActions } from "./actions"
 import { piCopyText, PI_COPIED_MS } from "./clipboard"
 import { PiHighlightTokens } from "./PiCodeBlock"
-import { PiProse } from "./PiProse"
-import { useCachedHighlightLines } from "./useCachedHighlightLines"
+import { useCachedHighlightLines, useCodeColors } from "./useCachedHighlightLines"
 import { T_SECONDARY, TOUCH_44 } from "./styles"
 import type { PiFileResult } from "@/components/pi/shared/types"
 import { t } from "../../../i18n/index.ts"
+
+const PiProse = lazy(() => import("./PiProse").then(
+  module => ({ default: module.PiProse }),
+  () => ({ default: () => <LoadFailure /> }),
+))
 
 export interface PiCodeHighlightRange {
   /** 1-based start line (inclusive) */
   start: number
   /** 1-based end line (inclusive) */
   end: number
+}
+
+const SOURCE_BLOCK_LINES = 96
+
+// Keep full source text in a small number of native text nodes. A visible
+// mobile block may wrap, so derive its gutter from the real line positions.
+// Never replace the source when a search or a drag brings a block on screen.
+const TEXT_RUN_LINES = SOURCE_BLOCK_LINES * 2
+const PACKED_LINES = 12_000
+
+function numberSourceBlocks(root: HTMLElement, wrap: boolean) {
+  const observer = new ResizeObserver(entries => {
+    if (!root.isConnected) return
+    const step = parseFloat(getComputedStyle(root).lineHeight)
+    const range = root.ownerDocument.createRange()
+    const updates: Array<{ gutter: HTMLElement; text: string }> = []
+    for (const entry of entries) {
+      const element = entry.target as HTMLElement
+      const gutter = element.previousElementSibling as HTMLElement | null
+      if (!gutter || !entry.contentRect.height || !root.contains(element)) continue
+      const first = Number(element.dataset.firstLine)
+      const count = Number(element.dataset.sourceLines)
+      const labels: string[] = []
+      const height = entry.contentRect.height
+      const text = element.firstChild
+      if (wrap && step > 0 && height > count * step + 1 && text?.nodeType === Node.TEXT_NODE) {
+        const value = text.textContent ?? ""
+        const top = element.getBoundingClientRect().top
+        let offset = 0
+        for (let i = 0; i < count; i++) {
+          let y = height - step
+          if (offset < value.length) {
+            range.setStart(text, offset)
+            range.setEnd(text, offset + 1)
+            y = range.getBoundingClientRect().top - top
+          }
+          const row = Math.max(labels.length, Math.round(Math.min(height, y) / step))
+          labels[row] = String(first + i)
+          offset = value.indexOf("\n", offset) + 1
+        }
+      } else {
+        for (let i = 0; i < count; i++) labels.push(String(first + i))
+      }
+      updates.push({ gutter, text: labels.join("\n") })
+    }
+    // Finish all layout reads before writing labels. The source text
+    // and its native selection remain untouched, including on rotation.
+    for (const { gutter, text } of updates) {
+      if (gutter.textContent !== text) gutter.textContent = text
+    }
+  })
+  for (const element of root.querySelectorAll("[data-first-line]")) observer.observe(element)
+  return () => observer.disconnect()
+}
+
+function offscreenSource(count: number) {
+  return {
+    contentVisibility: "auto",
+    containIntrinsicInlineSize: "auto none",
+    containIntrinsicBlockSize: "auto calc(var(--cw-leading-code) * " + count + ")",
+  } as const
 }
 
 export interface PiCodeViewProps {
@@ -46,14 +112,17 @@ export interface PiCodeViewProps {
  */
 export function PiCodeView({ text, lang, wrap, highlightRange, focusKey, className }: PiCodeViewProps) {
   const rootRef = useRef<HTMLDivElement>(null)
-  const lines = useMemo(() => text.replace(/\n$/, "").split("\n"), [text])
+  const lines = useMemo(() => text.replace(/\r\n?/g, "\n").replace(/\n$/, "").split("\n"), [text])
   const route = highlightRouteOf(lang)
-  const kitLang = route.via === "kit" ? route.lang : "text"
-  const tokens = useMemo(() => tokenizeLines(lines, kitLang), [lines, kitLang])
-  const shiki = useCachedHighlightLines(route.via === "shiki" ? lines.join("\n") : null, route.via === "shiki" ? route.lang : null)
+  const eligible = useMemo(() => canHighlightSource(text, lang ?? ""), [text, lang])
+  const kitLang = eligible && route.via === "kit" ? route.lang : null
+  const tokens = useMemo(() => kitLang ? tokenizeLines(lines, kitLang) : null, [lines, kitLang])
+  const shikiLang = eligible && route.via === "shiki" ? route.lang : null
+  const shiki = useCachedHighlightLines(shikiLang ? lines.join("\n") : null, shikiLang)
   const gutter = `${Math.max(2, String(lines.length).length) + 1}ch`
   // Ignore shiki output if line count disagrees with lines (should not happen) to avoid misaligned line numbers
-  const shikiLines = shiki && shiki.length === lines.length ? shiki : null
+  const paint = useCodeColors(rootRef, shiki?.length === lines.length)
+  const shikiLines = paint ? shiki : null
   const highlightStart = highlightRange?.start
   const highlightEnd = highlightRange?.end
   useEffect(() => {
@@ -62,12 +131,115 @@ export function PiCodeView({ text, lang, wrap, highlightRange, focusKey, classNa
     const row = rootRef.current?.querySelector<HTMLElement>(`[data-pi-line="${clamped}"]`)
     row?.scrollIntoView?.({ block: "center", behavior: "auto" })
   }, [focusKey, highlightStart, highlightEnd, lines.length])
-  // Render a single space on empty lines to preserve line height (matching token-count check)
-  const lineNode = (i: number): ReactNode => {
-    if (shikiLines) return shikiLines[i].length > 0 ? <PiHighlightTokens line={shikiLines[i]} /> : " "
-    const kit = tokens[i] ?? []
-    return kit.length > 0 ? <SyntaxTokens tokens={kit} /> : " "
-  }
+  const pages = useMemo(() => {
+    // Keep real empty rows in a multi-line text selection. An empty
+    // span would disappear and a space would add a character to the copy.
+    const lineNode = (i: number): ReactNode => {
+      if (!lines[i]) return <br />
+      if (shikiLines?.[i]?.length) return <PiHighlightTokens line={shikiLines[i]} />
+      const kit = tokens?.[i]
+      return kit?.length ? <SyntaxTokens tokens={kit} /> : lines[i]
+    }
+    const numberStyle = { width: gutter, boxSizing: "content-box" as const }
+    const renderLine = (i: number) => {
+      const lineNo = i + 1
+      const highlighted = highlightStart != null && lineNo >= highlightStart && lineNo <= (highlightEnd ?? highlightStart)
+      return (
+        <div
+          key={i}
+          data-pi-line={lineNo}
+          data-highlighted={highlighted ? "true" : undefined}
+          className={cn(
+            "flex",
+            highlighted && "bg-[color-mix(in_srgb,var(--cw-blue)_14%,transparent)] shadow-[inset_2px_0_0_var(--cw-blue)]",
+          )}
+        >
+          <span
+            aria-hidden
+            className={cn(
+              "shrink-0 pr-3 text-right tabular-nums select-none",
+              highlighted ? "font-medium text-(--cw-blue)" : "text-(--cw-diff-lineno)",
+            )}
+            style={numberStyle}
+          >
+            {lineNo}
+          </span>
+          <span className={cn("min-w-0 flex-1", wrap ? "break-all whitespace-pre-wrap" : "whitespace-pre")}>{lineNode(i)}</span>
+        </div>
+      )
+    }
+    if (lines.length <= SOURCE_BLOCK_LINES * 4) return lines.map((_, i) => renderLine(i))
+    // Keep every source line in the DOM for find, accessibility and native
+    // selection. Avoid laying out offscreen blocks until they get close.
+    // Render the citation and its neighbors immediately for a stable jump.
+    const focus = Math.min(highlightStart ?? 1, lines.length) - 1
+    const target = Math.floor(focus / SOURCE_BLOCK_LINES)
+    // A very long, initially offscreen desktop row can establish the
+    // horizontal scrollbar. Keep its block measured, even on a deep jump.
+    let longest = 0
+    if (!wrap) {
+      for (let i = 1; i < lines.length; i++) {
+        if (lines[i].length > lines[longest].length) longest = i
+      }
+    }
+    if (lines.length > PACKED_LINES && typeof ResizeObserver !== "undefined") {
+      const blocks: ReactNode[] = []
+      // A real row at the citation gives scrollIntoView an exact target
+      // before the observer runs. Source outside this window is packed.
+      const begin = Math.max(0, focus - SOURCE_BLOCK_LINES / 2)
+      const end = Math.min(lines.length, focus + SOURCE_BLOCK_LINES / 2)
+      const selectedThrough = highlightEnd ?? highlightStart ?? 0
+      for (let start = 0; start < lines.length;) {
+        if (start >= begin && start < end) {
+          blocks.push(renderLine(start))
+          start++
+          continue
+        }
+        const stop = Math.min(start + TEXT_RUN_LINES, start < begin ? begin : lines.length,
+          start < selectedThrough ? selectedThrough : lines.length)
+        const selected = highlightStart != null && start >= highlightStart - 1 && start < selectedThrough
+        const text = lines.slice(start, stop).join("\n")
+        blocks.push(
+          <div
+            key={start}
+            className={cn("flex", selected && "bg-[color-mix(in_srgb,var(--cw-blue)_14%,transparent)]")}
+            style={!wrap && start <= longest && longest < stop ? undefined : offscreenSource(stop - start)}
+          >
+            <span
+              aria-hidden
+              className={cn("h-0 shrink-0 whitespace-pre pr-3 text-right tabular-nums select-none",
+                selected ? "text-(--cw-blue)" : "text-(--cw-diff-lineno)")}
+              style={numberStyle}
+            />
+            <span
+              data-first-line={start + 1}
+              data-source-lines={stop - start}
+              className={cn("min-w-0 flex-1", wrap ? "break-all whitespace-pre-wrap" : "whitespace-pre")}
+            >{text}{!lines[stop - 1] && <br />}</span>
+          </div>,
+        )
+        start = stop
+      }
+      return blocks
+    }
+    const widthBlock = wrap ? -1 : Math.floor(longest / SOURCE_BLOCK_LINES)
+    return Array.from({ length: Math.ceil(lines.length / SOURCE_BLOCK_LINES) }, (_, index) => {
+      const start = index * SOURCE_BLOCK_LINES
+      const count = Math.min(SOURCE_BLOCK_LINES, lines.length - start)
+      return (
+        <div
+          key={index}
+          style={index === widthBlock || Math.abs(target - index) <= 1 ? undefined : offscreenSource(count)}
+        >
+          {Array.from({ length: count }, (_, offset) => renderLine(start + offset))}
+        </div>
+      )
+    })
+  }, [lines, tokens, shikiLines, gutter, wrap, highlightStart, highlightEnd])
+  useEffect(() => {
+    const el = rootRef.current
+    if (el && lines.length > PACKED_LINES && typeof ResizeObserver !== "undefined") return numberSourceBlocks(el, !!wrap)
+  }, [lines.length, pages, wrap])
   return (
     <div
       ref={rootRef}
@@ -81,33 +253,7 @@ export function PiCodeView({ text, lang, wrap, highlightRange, focusKey, classNa
       )}
     >
       <div className={cn(wrap ? "" : "w-max min-w-full")}>
-        {lines.map((_, i) => {
-          const lineNo = i + 1
-          const highlighted = highlightStart != null && lineNo >= highlightStart && lineNo <= (highlightEnd ?? highlightStart)
-          return (
-            <div
-              key={i}
-              data-pi-line={lineNo}
-              data-highlighted={highlighted ? "true" : undefined}
-              className={cn(
-                "flex",
-                highlighted && "bg-[color-mix(in_srgb,var(--cw-blue)_14%,transparent)] shadow-[inset_2px_0_0_var(--cw-blue)]",
-              )}
-            >
-              <span
-                aria-hidden
-                className={cn(
-                  "shrink-0 pr-3 text-right tabular-nums select-none",
-                  highlighted ? "font-medium text-(--cw-blue)" : "text-(--cw-diff-lineno)",
-                )}
-                style={{ width: gutter, boxSizing: "content-box" }}
-              >
-                {lineNo}
-              </span>
-              <span className={cn("min-w-0 flex-1", wrap ? "break-all whitespace-pre-wrap" : "whitespace-pre")}>{lineNode(i)}</span>
-            </div>
-          )
-        })}
+        {pages}
       </div>
     </div>
   )
@@ -122,6 +268,7 @@ export interface PiFileToolbarProps {
   variant: "desktop" | "phone"
   /** Interactive (P5.4): download button (generated locally in browser, never sent to server) */
   onDownload?: () => void
+  downloading?: boolean
   /** Interactive: open/switch file inline */
   onOpenPath?: (path: string) => void
   /** Interactive: bypass 5-minute temporary cache and re-fetch latest file from device */
@@ -142,6 +289,7 @@ export function PiFileToolbar({
   file,
   variant,
   onDownload,
+  downloading,
   onOpenPath,
   onRefresh,
   markdownPreview,
@@ -181,6 +329,7 @@ export function PiFileToolbar({
     })
   }
   const binary = file.encoding === "base64"
+  const downloadLabel = file.truncated ? t("Download preview only") : t("Download file")
   // "3 KB · TypeScript": specific MIME matches the table first; generic types (e.g. text/plain) fall back to file extension ("Python", "Go", "Shell", PLAN 4.4)
   const meta = `${piBytes(file.size)} · ${fileLangLabelOf(file.mime, file.path)}`
   return (
@@ -324,7 +473,15 @@ export function PiFileToolbar({
             className={cn(phone && TOOLBAR_TOUCH, copiedContent && "text-(--cw-green) hover:text-(--cw-green)")}
             onClick={() => copyFeedback(file.text, "content")}
           />
-          <GhostIconButton label={t("Download file")} title={t("Download file")} icon={<Download />} className={cn(phone && TOOLBAR_TOUCH)} onClick={onDownload} />
+          <GhostIconButton
+            label={downloadLabel}
+            title={downloadLabel}
+            disabled={downloading}
+            aria-busy={downloading}
+            icon={<Download />}
+            className={cn(phone && TOOLBAR_TOUCH)}
+            onClick={onDownload}
+          />
         </span>
       </div>
       {openForm && onOpenPath && (
@@ -430,6 +587,7 @@ export interface PiFilePaneProps {
   truncatedNote?: string
   /** Interactive (P5.4): download button in built-in toolbar */
   onDownload?: () => void
+  downloading?: boolean
   /** Interactive: open/switch file callback for built-in toolbar */
   onOpenPath?: (path: string) => void
   /** Interactive: refresh callback for built-in toolbar */
@@ -456,6 +614,7 @@ export function PiFilePane({
   toolbar = true,
   truncatedNote = t("Showing only the first 256 KB"),
   onDownload,
+  downloading,
   onOpenPath,
   onRefresh,
   highlightRange,
@@ -482,6 +641,7 @@ export function PiFilePane({
           file={file}
           variant={variant}
           onDownload={onDownload}
+          downloading={downloading}
           onOpenPath={onOpenPath}
           onRefresh={onRefresh}
           markdownPreview={markdownPreview}
@@ -502,14 +662,18 @@ export function PiFilePane({
               <>
                 {" "}
                 ·{" "}
-                <button type="button" className={cn("text-(--cw-link) hover:underline", TOUCH_44)} onClick={onDownload}>{t("Download")}</button>
+                <button type="button" className={cn("text-(--cw-link) hover:underline", TOUCH_44)} onClick={onDownload} disabled={downloading}>
+                  {file.truncated ? t("Download preview only") : t("Download")}
+                </button>
               </>
             )}
           </div>
         ) : markdownPreview ? (
           <div data-pi-part="file-markdown" className={phone ? "px-4 py-3" : "px-5 py-4"}>
             <PiTranscriptActionsContext.Provider value={previewActions}>
-              <PiProse markdown={file.text} />
+              <Suspense fallback={<PiSpinner live size={18} />}>
+                <PiProse markdown={file.text} />
+              </Suspense>
             </PiTranscriptActionsContext.Provider>
           </div>
         ) : (

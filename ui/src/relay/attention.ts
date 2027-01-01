@@ -118,9 +118,20 @@ function dialogWaitingText(kind: string): string {
 
 /** Snapshot -> pending list. Sole attention derivation across the UI; counts only read its length. */
 export function attentionItemsOf(snapshot: AttentionSnapshot): AttentionItem[] {
+  // An absent inbox still needs room waiting summaries. An explicitly
+  // empty one is authoritative, even when the roster contains old prompts.
+  if (snapshot.inbox?.length === 0 && !snapshot.dialogs.length && !snapshot.uiPrompt &&
+      !snapshot.turnEnd && !snapshot.roomTurnEnds?.length &&
+      (!snapshot.selectedDevice || snapshot.selectedDevice.online)) return []
+
   const items: AttentionItem[] = []
-  const roomsById = new Map(snapshot.rooms.map((room) => [room.id, room]))
-  const currentRoom = snapshot.currentRoomId ? roomsById.get(snapshot.currentRoomId) : undefined
+  const roomsById = new Map<string, RoomInfo>()
+  let currentRoomId = snapshot.currentRoomId
+  for (const room of snapshot.rooms) {
+    if (!room.previewOnly) roomsById.set(room.id, room)
+    else if (room.id === currentRoomId) currentRoomId = ""
+  }
+  const currentRoom = currentRoomId ? roomsById.get(currentRoomId) : undefined
   const currentDeviceId = currentRoom?.deviceId ?? snapshot.selectedDevice?.id ?? null
 
   // 1) Unresolved dialogs (current room, O1 multi-slot): one entry per dialog; shrinks automatically on dialog_close.
@@ -129,9 +140,9 @@ export function attentionItemsOf(snapshot: AttentionSnapshot): AttentionItem[] {
     items.push({
       // Room-scoped, matching the relay inbox ledger key shape: bridge
       // dialogIds are per-process counters and repeat across rooms.
-      key: snapshot.currentRoomId ? `dialog:${snapshot.currentRoomId}:${dialog.dialogId}` : `dialog:${dialog.dialogId}`,
+      key: currentRoomId ? `dialog:${currentRoomId}:${dialog.dialogId}` : `dialog:${dialog.dialogId}`,
       kind: "waiting",
-      roomId: snapshot.currentRoomId,
+      roomId: currentRoomId,
       deviceId: currentDeviceId,
       dialogId: dialog.dialogId,
       title: attentionRoomTitle(currentRoom),
@@ -142,11 +153,11 @@ export function attentionItemsOf(snapshot: AttentionSnapshot): AttentionItem[] {
   }
 
   // 2) Legacy ui_prompt signal: fallback only when dialogs is empty so the same popup isn't double-counted.
-  if (snapshot.dialogs.length === 0 && snapshot.uiPrompt && snapshot.currentRoomId) {
+  if (snapshot.dialogs.length === 0 && snapshot.uiPrompt && currentRoomId) {
     items.push({
-      key: `prompt:${snapshot.currentRoomId}`,
+      key: `prompt:${currentRoomId}`,
       kind: "waiting",
-      roomId: snapshot.currentRoomId,
+      roomId: currentRoomId,
       deviceId: currentDeviceId,
       dialogId: null,
       title: attentionRoomTitle(currentRoom),
@@ -175,7 +186,7 @@ export function attentionItemsOf(snapshot: AttentionSnapshot): AttentionItem[] {
         })
         continue
       }
-      if (entry.kind !== "waiting" || entry.roomId === snapshot.currentRoomId) continue
+      if (entry.kind !== "waiting" || entry.roomId === currentRoomId) continue
       const room = roomsById.get(entry.roomId)
       const deviceId = entry.deviceId ?? (room ? roomDeviceId(room) : null)
       if (entry.subkind === "dialog" || entry.subkind === "ask") {
@@ -210,7 +221,7 @@ export function attentionItemsOf(snapshot: AttentionSnapshot): AttentionItem[] {
       }
     }
   } else for (const room of snapshot.rooms) {
-    if (!room.online || room.id === snapshot.currentRoomId) continue
+    if (room.previewOnly || !room.online || room.id === currentRoomId) continue
     const deviceId = roomDeviceId(room)
     for (const waiting of room.waiting ?? []) {
       const key = `dialog:${room.id}:${waiting.dialogId}`
@@ -253,7 +264,7 @@ export function attentionItemsOf(snapshot: AttentionSnapshot): AttentionItem[] {
   }
   if (snapshot.turnEnd && snapshot.turnEnd.roomId) otherEnds.set(snapshot.turnEnd.roomId, snapshot.turnEnd)
   for (const end of otherEnds.values()) {
-    if (end.roomId === snapshot.currentRoomId) continue
+    if (end.roomId === currentRoomId) continue
     const room = roomsById.get(end.roomId)
     items.push({
       key: `turn:${end.roomId}:${end.seq}`,
@@ -274,7 +285,7 @@ export function attentionItemsOf(snapshot: AttentionSnapshot): AttentionItem[] {
     items.push({
       key: `device:${device.id}`,
       kind: "device-offline",
-      roomId: snapshot.currentRoomId,
+      roomId: currentRoomId,
       deviceId: device.id,
       dialogId: null,
       title: device.name || t("Device"),
@@ -315,9 +326,40 @@ export function attentionCountByDevice(items: readonly AttentionItem[]): Map<str
  * Most urgent item for a room (sidebar session row status dot): list is already priority-sorted, so take the first hit.
  * Excludes device-offline items (their roomId only points to the active room; device status renders in group headers).
  */
-export function attentionForRoom(items: readonly AttentionItem[], roomId: string): AttentionItem | null {
+export function attentionForRoom(items: readonly AttentionItem[], roomId: string, deviceId?: string): AttentionItem | null {
   if (!roomId) return null
-  return items.find((item) => item.roomId === roomId && item.kind !== "device-offline") ?? null
+  return items.find(item => item.roomId === roomId && item.kind !== "device-offline" &&
+    (!deviceId || !item.deviceId || item.deviceId === deviceId)) ?? null
+}
+
+export type AttentionLookup = (roomId: string, deviceId?: string) => AttentionItem | null
+
+/** Index the first applicable signal once per list. A signal without a
+ * device applies to all remaining copies, preserving the input priority. */
+export function indexRoomAttention(items: readonly AttentionItem[]): AttentionLookup {
+  if (!items.length) return () => null
+  type Signals = { first: AttentionItem; fallback?: AttentionItem; others?: Map<string, AttentionItem> }
+  const byRoom = new Map<string, Signals>()
+  for (const item of items) {
+    if (!item.roomId || item.kind === "device-offline") continue
+    const signals = byRoom.get(item.roomId)
+    if (!signals) {
+      byRoom.set(item.roomId, { first: item })
+    } else if (signals.first.deviceId && !signals.fallback && item.deviceId !== signals.first.deviceId) {
+      if (!item.deviceId) signals.fallback = item
+      else {
+        signals.others ??= new Map()
+        if (!signals.others.has(item.deviceId)) signals.others.set(item.deviceId, item)
+      }
+    }
+  }
+  return (roomId, deviceId) => {
+    const signals = byRoom.get(roomId)
+    if (!signals) return null
+    const { first } = signals
+    if (!deviceId || !first.deviceId || deviceId === first.deviceId) return first
+    return signals.others?.get(deviceId) ?? signals.fallback ?? null
+  }
 }
 
 /* ── Other-room turn edge tracking (B-1 fix) ────────────────────────────────
@@ -398,12 +440,14 @@ export function trackRoomListEdges(
   now = Date.now(),
   hasLedger = false,
 ): RoomTurnTracker {
-  const draft = draftOf(tracker)
+  let draft: RoomTurnDraft | undefined
   const seen = new Set<string>()
   for (const room of rooms) {
     if (!room || !room.id) continue
     seen.add(room.id)
-    const prev = draft.busy.get(room.id)
+    const prev = (draft ?? tracker).busy.get(room.id)
+    if (prev === room.busy) continue
+    draft ??= draftOf(tracker)
     if (prev === undefined) draft.busy.set(room.id, room.busy)
     else if (prev && !room.busy) {
       // The inbox and room_attention carry the authoritative result.
@@ -417,14 +461,19 @@ export function trackRoomListEdges(
       settle(draft, room.id, currentRoomId, now)
     } else if (!prev && room.busy) rise(draft, room.id)
   }
-  for (const roomId of [...draft.busy.keys()]) {
+  // Every ID in seen now has a baseline. Only a larger map can
+  // contain a vanished room, including a replacement of equal size.
+  const busy = (draft ?? tracker).busy
+  if (busy.size === seen.size) return draft ?? tracker
+  for (const roomId of busy.keys()) {
     if (seen.has(roomId)) continue
+    draft ??= draftOf(tracker)
     draft.busy.delete(roomId)
     draft.errored.delete(roomId)
     draft.aborted.delete(roomId)
     draft.ends.delete(roomId)
   }
-  return draft
+  return draft ?? tracker
 }
 
 /** Minimal shape for an other-room event frame (compatible with useRelay room_event.event). */
@@ -512,12 +561,29 @@ export function trackRoomOfflineEdge(tracker: RoomTurnTracker, roomId: string): 
   return draft
 }
 
-/** Clear on enter: once the user enters the room, drop its unread record so it won't resurrect on leave. */
+/** A withdrawn scope clears all of its results. An inbox removal only
+ * clears receipts up to its own timestamp. Copy the result table at most
+ * once, even for a device with thousands of conversations. */
+export function forgetRoomTurnEnds(
+  tracker: RoomTurnTracker,
+  removals: Iterable<string | { roomId: string; at: number }>,
+): RoomTurnTracker {
+  if (!tracker.ends.size) return tracker
+  let ends: Map<string, AttentionTurnEnd> | undefined
+  for (const removal of removals) {
+    const id = typeof removal === "string" ? removal : removal.roomId
+    const prior = (ends ?? tracker.ends).get(id)
+    if (!prior || (typeof removal !== "string" && !(prior.at <= removal.at))) continue
+    ends ??= new Map(tracker.ends)
+    ends.delete(id)
+    if (!ends.size) break
+  }
+  return ends ? { ...tracker, ends } : tracker
+}
+
+/** Clear on enter without altering the busy baseline or pending markers. */
 export function forgetRoomTurnEnd(tracker: RoomTurnTracker, roomId: string): RoomTurnTracker {
-  if (!roomId || !tracker.ends.has(roomId)) return tracker
-  const draft = draftOf(tracker)
-  draft.ends.delete(roomId)
-  return draft
+  return roomId && tracker.ends.has(roomId) ? forgetRoomTurnEnds(tracker, [roomId]) : tracker
 }
 
 /* ── relay turn-summary seeds (R3-1 recovery channel) ────────────────────────
@@ -572,16 +638,17 @@ export function seedRoomTurnEnds(
   seeds: readonly RoomTurnSeed[],
   currentRoomId: string,
 ): RoomTurnTracker {
-  let draft: RoomTurnDraft | null = null
+  let ends: Map<string, AttentionTurnEnd> | undefined
+  let seq = tracker.seq
   for (const seed of seeds) {
     if (!seed || !seed.roomId || seed.roomId === currentRoomId) continue
     if (seed.kind !== "done" && seed.kind !== "error") continue
-    const prev = (draft ?? tracker).ends.get(seed.roomId)
+    const prev = (ends ?? tracker.ends).get(seed.roomId)
     // First arrival / equal timestamp wins; overwrite only when relay provides a strictly newer settle time.
     if (prev && prev.at >= seed.at) continue
-    if (!draft) draft = draftOf(tracker)
-    draft.seq += 1
-    draft.ends.set(seed.roomId, { seq: draft.seq, at: seed.at, roomId: seed.roomId, error: seed.kind === "error" })
+    ends ??= new Map(tracker.ends)
+    seq += 1
+    ends.set(seed.roomId, { seq, at: seed.at, roomId: seed.roomId, error: seed.kind === "error" })
   }
-  return draft ?? tracker
+  return ends ? { ...tracker, ends, seq } : tracker
 }

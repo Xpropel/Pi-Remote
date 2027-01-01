@@ -10,47 +10,16 @@ const { spawnSync } = require("node:child_process");
 const DEPLOY = path.join(__dirname, "..", "deploy");
 const read = (name) => fs.readFileSync(path.join(DEPLOY, name), "utf8").replace(/\r\n/g, "\n");
 
-function psBodies(name) {
-  const out = {};
-  for (const m of read(name).matchAll(/\$(\w+)Body = @'\n([\s\S]*?)\n'@/g)) out[m[1].toUpperCase()] = m[2];
-  return out;
+function relayBody(name) {
+  const text = read("lib/relay-release.sh");
+  const start = text.indexOf(name + "() (\n");
+  assert.ok(start >= 0);
+  const firstLine = text.indexOf("\n", start) + 1;
+  const end = text.indexOf("\n)\n", firstLine);
+  assert.ok(end > firstLine);
+  return text.slice(firstLine, end);
 }
 
-function psRelayBodies() {
-  return psBodies("deploy-relay.ps1");
-}
-
-function shBodies(name) {
-  const out = {};
-  for (const m of read(name).matchAll(/^IFS= read -r -d '' (\w+)_BODY <<'\1_BODY' \|\| true\n([\s\S]*?)\n\1_BODY$/gm)) out[m[1]] = m[2];
-  return out;
-}
-
-function psFunction(source, name) {
-  const start = source.indexOf(`function ${name}`);
-  assert.ok(start >= 0, `PowerShell function ${name} not found`);
-  return braceBlockFrom(source, start);
-}
-
-function braceBlockFrom(source, start) {
-  const open = source.indexOf("{", start);
-  assert.ok(open >= 0, "opening brace { not found");
-  let depth = 0;
-  for (let i = open; i < source.length; i++) {
-    if (source[i] === "{") depth++;
-    else if (source[i] === "}") {
-      depth--;
-      if (depth === 0) return source.slice(open, i + 1);
-    }
-  }
-  assert.fail("PowerShell code block is not closed");
-  return "";
-}
-
-/**
- * Static check for .ps1: BOM, no CR, paired here-strings, and balanced brackets outside strings/comments.
- * Baseline structural check when PowerShell is unavailable; a separate ParseFile test runs when pwsh is present.
- */
 function assertPs1Structure(name) {
   const src = read(name);
   assert.equal(src.includes("\r"), false, name + " must not contain CR");
@@ -128,35 +97,40 @@ function assertPs1Structure(name) {
 
 const hasPwsh = spawnSync("pwsh", ["-NoProfile", "-Command", "exit 0"], { encoding: "utf8" }).status === 0;
 
-test("deploy-relay: .sh and .ps1 remote scripts are byte-for-byte identical (including hardened RESTART)", () => {
-  const ps = psRelayBodies();
-  const sh = shBodies("deploy-relay.sh");
-  assert.deepEqual(Object.keys(ps).sort(), ["FINALIZE", "PREP", "PROMOTE", "RESTART", "ROLLBACK", "VERIFY"]);
-  assert.deepEqual(Object.keys(sh).sort(), Object.keys(ps).sort());
-  for (const key of Object.keys(ps)) {
-    assert.equal(sh[key], ps[key], key + " differs between .sh and .ps1");
+test("both deploy entry points use one installer, the same runtime manifest and one checksummed archive", () => {
+  for (const name of ["deploy-relay.sh", "deploy-relay.ps1"]) {
+    const src = read(name);
+    assert.match(src, /lib\/relay-release\.sh/);
+    assert.match(src, /relay-files\.txt/);
+    assert.match(src, /sha256/i);
+    assert.match(src, /StrictHostKeyChecking=yes/);
+    assert.doesNotMatch(src, /\.env\.example|md5sum|\/tmp\/pi-deploy-relay\.sh/);
   }
-  // RESTART hardening must be synced to Windows: fail fast instead of swallowing errors with || true and printing a false OK.
-  assert.doesNotMatch(ps.RESTART, /\|\| true/, "RESTART must not swallow failures with || true");
-  const okAt = ps.RESTART.indexOf('echo "OK code_owned_by_root"');
-  assert.ok(okAt > 0);
-  assert.ok(ps.RESTART.lastIndexOf("FAIL perms_") < okAt, "OK must only appear after all permission checks");
+  const installer = read("lib/relay-release.sh");
+  assert.match(installer, /flock -n/);
+  assert.match(installer, /require\("\.\/catalogWorker\.js"\)/);
+  const update = installer.slice(installer.indexOf("flock -n 9"));
+  const rollback = installer.slice(installer.indexOf("restore_release() {"), installer.indexOf("finish() {"));
+  assert.match(installer, /save_running_release\(\) \{\s+mv relay relay.cur\s+restore_on_failure=1\s+chmod 700 relay.cur\s+backup_unit\s+\}/);
+  assert.ok(update.indexOf('check_release "$3"') >= 0 && update.indexOf("save_running_release") > update.indexOf('check_release "$3"'));
+  assert.ok(rollback.indexOf('check_recovery_copy "$src"') >= 0 &&
+    rollback.indexOf("save_running_release") > rollback.indexOf('check_recovery_copy "$src"') &&
+    rollback.indexOf('install_unit "$candidate/.previous-service"') > rollback.indexOf("save_running_release"));
+  assert.ok(installer.indexOf("verify_release 5") < installer.indexOf("mv relay.cur relay.prev"));
+  assert.match(installer, /trap finish EXIT/);
+  assert.match(installer, /restore_release/);
+  assert.match(installer, /install_unit "\$candidate\/\.previous-service"/);
 });
 
-test("deploy-web: four remote scripts in .sh and .ps1 are byte-for-byte identical", () => {
-  const ps = psBodies("deploy-web.ps1");
-  const sh = shBodies("deploy-web.sh");
-  assert.deepEqual(Object.keys(ps).sort(), ["PERMS", "RESTORE", "SNAPSHOT", "WEB"]);
-  assert.deepEqual(Object.keys(sh).sort(), Object.keys(ps).sort());
-  for (const key of Object.keys(ps)) {
-    assert.equal(sh[key], ps[key], key + " differs between .sh and .ps1");
+test("web deployment uses one shared client and one remote installer on both platforms", () => {
+  for (const file of ["deploy-web.ps1", "deploy-web.sh"]) {
+    assert.match(read(file), /lib\/web-deploy\.cjs/);
+    assert.doesNotMatch(read(file), /pi-web-dist\.tar|web\.next|ssh -G|:7002/);
   }
-  // Regression guard: Windows must also snapshot before deploy, restore on failure, and keep lazy chunks world-readable.
-  assert.match(ps.SNAPSHOT, /cp -a web web\.prev/);
-  assert.match(ps.RESTORE, /mv "\$src" web/);
-  assert.match(ps.PERMS, /chmod -R a\+rX,go-w web/);
-  assert.match(ps.PERMS, /find web -type f -not -perm -004 -print/);
-  assert.match(ps.PERMS, /find web -type d -not -perm -001 -print/);
+  const body = read("lib/web-deploy.cjs");
+  assert.match(body, /StrictHostKeyChecking=yes/);
+  assert.match(body, /UserKnownHostsFile=/);
+  assert.match(body, /web-deploy-host\.cjs/);
 });
 
 test("PowerShell deploy scripts: BOM, here-strings, balanced brackets/quotes (static check without pwsh)", () => {
@@ -175,131 +149,71 @@ test("PowerShell deploy scripts: validate syntax with ParseFile when pwsh is ava
   }
 });
 
-test("PowerShell embedded remote scripts: intact here-strings and bash -n passes", { skip: process.platform === "win32" }, () => {
-  const expected = {
-    "deploy-relay.ps1": ["FINALIZE", "PREP", "PROMOTE", "RESTART", "ROLLBACK", "VERIFY"],
-    "deploy-web.ps1": ["PERMS", "RESTORE", "SNAPSHOT", "WEB"],
+test("deployment requires a healthy JSON response matching the exact protocol", { skip: process.platform === "win32" }, t => {
+  const dir = makeTemp(t, "pi-verify-");
+  fs.mkdirSync(path.join(dir, "data/accounts"), { recursive: true });
+  const bin = makeBin(dir, {
+    curl: `#!/bin/sh
+for arg; do url=$arg; done
+printf '%s' "$url" > "$REQUEST_URL"
+printf '%s' "$HEALTH"
+case "$*" in *--write-out*) printf '\\n%s' "$HTTP_CODE" ;; esac
+exit "$TRANSFER_STATUS"
+`,
+    sleep: "#!/bin/sh\nexit 0\n",
+  });
+  const request = path.join(dir, "request");
+  const envFile = path.join(dir, "service.env");
+  const run = (health, wanted = "5", overrides = {}) => runBody(relayBody("verify_release"), {
+    ...process.env, PATH: bin + path.delimiter + process.env.PATH, HEALTH: health, REQUEST_URL: request,
+    HTTP_CODE: "200", TRANSFER_STATUS: "0", PI_REMOTE_ENV_FILE: envFile, PI_REMOTE_VIEWER_PORT: "",
+    app: dir, PI_REMOTE_SERVICE_NODE: process.execPath,
+    ...overrides,
+  }, [wanted]);
+  const ok = run('{"proto":5, "ok": true}');
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, /^HTTP_CODE=200$/m);
+  assert.match(ok.stdout, /^OK healthz_proto=5$/m);
+  for (const body of ["<html>old index</html>", '{"ok":false,"proto":5}', '{"ok":true,"proto":50}',
+    '{"ok":true,"proto":4}', '{"ok":true,"proto":"5"}', '{"ok":true,"details":{"proto":5}}']) {
+    const result = run(body);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stdout, /^FAIL healthz_proto_not_5$/m);
+  }
+  assert.equal(run('{"ok":true,"proto":4}', "").status, 0, "an explicit rollback checks the restored service");
+  assert.notEqual(run("index", "").status, 0);
+  const body = '{"ok":true,"proto":5}';
+  for (const overrides of [{ HTTP_CODE: "302" }, { TRANSFER_STATUS: "18" }]) {
+    const result = run(body, "5", overrides);
+    assert.notEqual(result.status, 0, "only a complete HTTP 200 is a successful probe");
+    assert.doesNotMatch(result.stdout, /HTTP_CODE=200/);
+  }
+  const config = path.join(dir, "relay/config.json");
+  fs.mkdirSync(path.dirname(config));
+  fs.writeFileSync(config, '\uFEFF{"viewerPort":7200}');
+  const check = (port, overrides = {}) => {
+    assert.equal(run(body, "5", overrides).status, 0);
+    assert.equal(fs.readFileSync(request, "utf8"), "http://127.0.0.1:" + port + "/healthz");
   };
-  for (const [name, keys] of Object.entries(expected)) {
-    const bodies = psBodies(name);
-    assert.deepEqual(Object.keys(bodies).sort(), keys);
-    for (const [key, body] of Object.entries(bodies)) {
-      assert.ok(body.length > 0, `${name} ${key} body must not be empty`);
-      const r = spawnSync("/bin/bash", ["-n"], { input: body, encoding: "utf8" });
-      assert.equal(r.status, 0, `${name} ${key}: ${r.stderr}`);
-    }
-  }
+  check(7200);
+  fs.writeFileSync(envFile, "PI_REMOTE_VIEWER_PORT=7201\nPI_REMOTE_VIEWER_PORT='7202'\n");
+  check(7202);
+  check(7203, { PI_REMOTE_VIEWER_PORT: "7203" });
+  fs.unlinkSync(request);
+  fs.writeFileSync(envFile, "PI_REMOTE_VIEWER_PORT=70000\n");
+  assert.notEqual(run(body).status, 0);
+  assert.equal(fs.existsSync(request), false);
+  fs.unlinkSync(envFile);
+  const privateValue = "sensitive-invalid-setting";
+  fs.writeFileSync(config, privateValue);
+  const invalid = run(body);
+  assert.notEqual(invalid.status, 0);
+  assert.ok(!(invalid.stdout + invalid.stderr).includes(privateValue));
+  assert.equal(fs.existsSync(request), false);
+  check(7204, { PI_REMOTE_VIEWER_PORT: "7204" });
 });
 
-test("deploy-relay.ps1: RESTART failure skips OK; verification failure auto-rolls back and exits 1", () => {
-  const src = read("deploy-relay.ps1");
-  const ps = psRelayBodies();
-  assert.equal(ps.RESTART, shBodies("deploy-relay.sh").RESTART, "RESTART must match .sh");
-  assert.doesNotMatch(ps.RESTART, /\|\| true/);
-  assert.match(ps.RESTART, /chmod 600 "\$envfile" \|\| \{ echo "FAIL perms_env_mode \$envfile"; exit 1; \}/);
-  assert.match(ps.RESTART, /chown root:root "\$app" \|\| \{ echo "FAIL perms_app_owner \$app"; exit 1; \}/);
-  assert.match(ps.RESTART, /systemctl restart pi-remote\.service/);
-  const okAt = ps.RESTART.indexOf('echo "OK code_owned_by_root"');
-  assert.ok(okAt > 0);
-  assert.ok(ps.RESTART.lastIndexOf("FAIL perms_") < okAt, "failure exit must precede OK");
-
-  const auto = psFunction(src, "Invoke-AutoRollback");
-  assert.match(auto, /Invoke-RemoteBash \$rollbackBody/, "auto-rollback must execute ROLLBACK body");
-  assert.match(auto, /Invoke-RemoteBash \$verifyBody/, "auto-rollback must re-run loopback check");
-  assert.match(auto, /Get-LoopbackCode \$verifyResult/);
-  assert.match(auto, /if \(\$verifyResult\.Exit -ne 0 -or \$code -ne "200"\)/, "post-rollback check requires HTTP 200 only");
-  assert.match(auto, /exit 1/);
-
-  const restartAt = src.indexOf("$restartResult = Invoke-RemoteBash $restartBody");
-  const restartIf = src.indexOf("if ($restartResult.Exit -ne 0)", restartAt);
-  assert.ok(restartAt > 0 && restartIf > restartAt, "restart result must check Exit");
-  const restartBlock = braceBlockFrom(src, restartIf);
-  assert.match(restartBlock, /Invoke-AutoRollback "Service restart or permission normalization failed"/, "restart failure must auto-rollback");
-  assert.doesNotMatch(restartBlock, /DONE\. Relay updated/, "failure path must not print success");
-
-  const verifyAt = src.indexOf("$verifyResult = Invoke-RemoteBash", restartAt);
-  const verifyIf = src.indexOf("if ($verifyResult.Exit -ne 0 -or $verifyCode -ne \"200\")", verifyAt);
-  assert.ok(verifyAt > restartAt && verifyIf > verifyAt, "port verification must check Exit and HTTP 200");
-  const verifyBlock = braceBlockFrom(src, verifyIf);
-  assert.match(verifyBlock, /Invoke-AutoRollback "Port verification failed/, "verification failure must auto-rollback");
-  assert.match(verifyBlock, /wantProto/, "failure message must include target protocol version");
-  assert.doesNotMatch(verifyBlock, /DONE\. Relay updated/, "verification failure must not print success");
-  assert.ok(src.indexOf("Write-RemoteReport (Invoke-RemoteBash $finalizeBody)") > verifyIf);
-});
-
-test("deploy-web.ps1: snapshot/restore/perms match .sh; extract/perms/verify failures auto-restore", () => {
-  const src = read("deploy-web.ps1");
-  const ps = psBodies("deploy-web.ps1");
-  const sh = shBodies("deploy-web.sh");
-  for (const key of ["SNAPSHOT", "RESTORE", "PERMS", "WEB"]) {
-    assert.equal(ps[key], sh[key], key + " must match .sh");
-  }
-  const restore = psFunction(src, "Restore-Web");
-  assert.match(restore, /Invoke-WebRemote \$restoreBody/, "restore must execute RESTORE body");
-  assert.match(restore, /Invoke-WebRemote \$permsBody/, "restore must re-apply readable permissions");
-  assert.match(restore, /web\.prev/, "message must mention web.prev rollback path");
-
-  const snapshotAt = src.indexOf("$snapshotResult = Invoke-WebRemote $snapshotBody");
-  const webAt = src.indexOf("$webResult = Invoke-WebRemote $webBody");
-  const permsAt = src.indexOf("$permsResult = Invoke-WebRemote $permsBody", webAt);
-  assert.ok(snapshotAt > 0, "must snapshot before deploy");
-  assert.ok(webAt > snapshotAt, "extract/swap only after snapshot succeeds");
-  assert.ok(permsAt > webAt, "normalize permissions after swap");
-
-  const webIf = src.indexOf("if ($webResult.Exit -ne 0)", webAt);
-  const webBlock = braceBlockFrom(src, webIf);
-  assert.match(webBlock, /Restore-Web \| Out-Null/, "extract/swap failure must restore");
-  assert.match(webBlock, /throw "Deploy failed: attempted to restore previous version/);
-
-  const permsIf = src.indexOf("if ($permsResult.Exit -ne 0)", permsAt);
-  const permsBlock = braceBlockFrom(src, permsIf);
-  assert.match(permsBlock, /Restore-Web \| Out-Null/, "permission failure must restore");
-  assert.match(permsBlock, /throw "Deploy failed: attempted to restore previous version/);
-
-  // Lazy chunk: pick a non index-* chunk from build output and include it in remote HTTP verification
-  assert.match(src, /Where-Object \{ \$_.Name -like "\*\.js" -and \$_.Name -notlike "index-\*" \}/);
-  assert.match(src, /\$paths \+= "\/assets\/\$lazy"/, "lazy chunk must be included in verification URLs");
-
-  const failedAt = src.indexOf("if ($failed -ne 0)");
-  const failedBlock = braceBlockFrom(src, failedAt);
-  assert.match(failedBlock, /Restore-Web \| Out-Null/, "verification failure must restore");
-  assert.match(failedBlock, /throw "\$failed URL\(s\) failed verification; attempted to restore previous version/);
-  assert.ok(src.indexOf('Write-Host "DONE. Open') > failedAt, "DONE may only print after verification passes");
-});
-
-test("deploy-relay loopback verification: old index 200 fails on deploy, still accepted on rollback", { skip: process.platform === "win32" }, (t) => {
-  const body = shBodies("deploy-relay.sh").VERIFY;
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-verify-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  fs.mkdirSync(path.join(dir, "bin"));
-  // Fake curl: /healthz returns $HEALTH (old relay returned index HTML here), root returns 200; fake sleep is a no-op
-  fs.writeFileSync(path.join(dir, "bin", "curl"), '#!/bin/sh\ncase "$*" in\n  *healthz*) printf "%s" "$HEALTH" ;;\n  *) printf 200 ;;\nesac\n', { mode: 0o755 });
-  fs.writeFileSync(path.join(dir, "bin", "sleep"), "#!/bin/sh\n", { mode: 0o755 });
-  const run = (prefix, health) =>
-    spawnSync("/bin/bash", ["-c", prefix + body], {
-      env: { ...process.env, PATH: path.join(dir, "bin") + path.delimiter + process.env.PATH, HEALTH: health },
-      encoding: "utf8",
-    });
-  const v4 = '{"ok":true,"proto":4,"version":"4.0.0","uptimeSec":3}';
-  const oldIndex = "<!doctype html><html><body><div id=\"root\"></div></body></html>";
-
-  let r = run("want_proto=4\n", v4);
-  assert.match(r.stdout, /^HTTP_CODE=200$/m);
-  assert.match(r.stdout, /^OK healthz_proto=4$/m);
-
-  r = run("want_proto=4\n", oldIndex);
-  assert.match(r.stdout, /^FAIL healthz_proto_not_4$/m);
-  assert.notEqual(r.status, 0);
-
-  r = run("want_proto=40\n", v4);
-  assert.match(r.stdout, /^FAIL healthz_proto_not_40$/m, "4 must not match 40");
-
-  r = run("", oldIndex);
-  assert.match(r.stdout, /^HTTP_CODE=200$/m);
-  assert.doesNotMatch(r.stdout, /healthz_proto/);
-});
-
-const SH_SCRIPTS = ["start-pi.sh", "attach.sh", "sync-extension.sh", "deploy-relay.sh", "deploy-web.sh", "linux/push.sh", "darwin/supervise-attach.sh"];
+const SH_SCRIPTS = ["lib/relay-release.sh", "start-pi.sh", "attach.sh", "sync-extension.sh", "deploy-relay.sh", "deploy-web.sh", "linux/push.sh", "darwin/supervise-attach.sh"];
 
 test("shell scripts: LF, executable, bash 3.2 syntax passes", { skip: process.platform === "win32" }, () => {
   for (const name of SH_SCRIPTS) {
@@ -330,7 +244,14 @@ function sandbox(unitText) {
   }
   fs.writeFileSync(path.join(root, "deploy", "pi-remote.service"), unitText ?? read("pi-remote.service"), "utf8");
   fs.writeFileSync(path.join(root, "deploy", "known_hosts"), "", "utf8");
-  for (const f of ["server.js", "store.js", "index.js", "protocol.json"]) fs.writeFileSync(path.join(root, "relay", f), "// x\n", "utf8");
+  fs.mkdirSync(path.join(root, "deploy/lib"));
+  for (const name of ["lib/relay-release.sh", "lib/web-deploy.cjs", "lib/web-deploy-host.cjs", "relay-files.txt"]) {
+    fs.copyFileSync(path.join(DEPLOY, name), path.join(root, "deploy", name));
+  }
+  for (const f of read("relay-files.txt").trim().split("\n")) {
+    fs.mkdirSync(path.dirname(path.join(root, "relay", f)), { recursive: true });
+    fs.copyFileSync(path.join(DEPLOY, "..", "relay", f), path.join(root, "relay", f));
+  }
   const calls = path.join(root, "calls.log");
   for (const tool of ["ssh", "scp", "npm", "curl"]) {
     fs.writeFileSync(path.join(root, "bin", tool), `#!/bin/sh\necho "${tool} $*" >> '${calls}'\nexit 1\n`, { mode: 0o755 });
@@ -407,18 +328,14 @@ function runBody(body, env, args = []) {
 }
 
 test("deploy-relay RESTART (same body in .sh and .ps1): no || true in permission normalization, fails non-zero without false OK", { skip: process.platform === "win32" }, (t) => {
-  const body = psRelayBodies().RESTART;
-  assert.equal(body, shBodies("deploy-relay.sh").RESTART, "Windows RESTART must match .sh");
+  const body = relayBody("restart_release");
   assert.doesNotMatch(body, /\|\| true/, "permission/ownership normalization must not swallow failures with || true");
   for (const name of [
     "FAIL perms_env_mode",
     "FAIL perms_unit_mode",
     "FAIL perms_app_owner",
-    "FAIL perms_tree_owner",
-    "FAIL perms_norm_dir",
-    "FAIL perms_norm_script",
-    "FAIL perms_norm_exec",
-    "FAIL perms_norm_file",
+    "FAIL perms_package_owner",
+    "FAIL perms_package_mode",
     "FAIL perms_data_owner",
     "FAIL perms_config_mode",
   ]) {
@@ -443,7 +360,7 @@ test("deploy-relay RESTART (same body in .sh and .ps1): no || true in permission
   const bin = makeBin(dir, {
     chown: '#!/bin/sh\nif [ "${FAIL_CHOWN:-0}" = 1 ]; then echo "chown: simulated failure" >&2; exit 1; fi\nexit 0\n',
     useradd: "#!/bin/sh\nexit 0\n",
-    "id": "#!/bin/sh\nexit 1\n",
+    "id": '#!/bin/sh\ncase "$1" in -u|-g) printf "1000\\n";; *) exit 1;; esac\n',
     stat: '#!/bin/sh\nif [ "$1" = "-c" ]; then printf "600\\n"; exit 0; fi\nexec /usr/bin/stat "$@"\n',
     systemctl: '#!/bin/sh\n[ "$1" = "is-active" ] && echo active\nexit 0\n',
     sleep: "#!/bin/sh\nexit 0\n",
@@ -471,252 +388,13 @@ test("deploy-relay RESTART (same body in .sh and .ps1): no || true in permission
   assert.doesNotMatch(r.stdout, /OK service_user/);
 });
 
-test("deploy-web (same body in .sh and .ps1): snapshot/restore and lazy chunk permissions", { skip: process.platform === "win32" }, (t) => {
-  const bodies = psBodies("deploy-web.ps1");
-  const sh = shBodies("deploy-web.sh");
-  for (const key of ["SNAPSHOT", "RESTORE", "PERMS", "WEB"]) {
-    assert.equal(bodies[key], sh[key], key + " must match .sh");
-  }
-  for (const key of ["SNAPSHOT", "RESTORE", "PERMS", "WEB"]) assert.ok(bodies[key], key);
-  const src = read("deploy-web.sh");
-  const failAt = src.indexOf('if [ "$failed" -ne 0 ]');
-  assert.ok(failAt > 0, "verification failure branch must exist");
-  assert.ok(src.indexOf("restore_web || true", failAt) > failAt, "verification failure must restore previous version");
-  assert.match(bodies.SNAPSHOT, /cp -a web web\.prev/, "must keep full previous site before deploy");
-  assert.match(bodies.PERMS, /chmod -R a\+rX,go-w web/, "web/ must apply chmod recursively");
-  assert.match(bodies.PERMS, /assets/, "permission check must cover lazy chunks");
-  assert.doesNotMatch(bodies.PERMS, /chmod[^\n]*\|\| true/);
-
-  const dir = makeTemp(t, "pi-web-bodies-");
-  const app = path.join(dir, "app");
-  fs.mkdirSync(path.join(app, "web", "assets"), { recursive: true });
-  fs.writeFileSync(path.join(app, "web", "index.html"), "old-index\n");
-  fs.writeFileSync(path.join(app, "web", "assets", "lazy-old.js"), "old-chunk\n");
-  fs.chmodSync(path.join(app, "web", "assets", "lazy-old.js"), 0o600);
-  const env = { ...process.env, PI_REMOTE_APP_DIR: app };
-  let r = runBody(bodies.SNAPSHOT, env);
-  assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /OK web_prev_kept/);
-  assert.equal(fs.readFileSync(path.join(app, "web.prev", "index.html"), "utf8"), "old-index\n");
-
-  // Simulate new version swapped in: restore must bring back full previous site
-  fs.rmSync(path.join(app, "web"), { recursive: true, force: true });
-  fs.mkdirSync(path.join(app, "web", "assets"), { recursive: true });
-  fs.writeFileSync(path.join(app, "web", "index.html"), "new-index\n");
-  fs.writeFileSync(path.join(app, "web", "assets", "lazy-new.js"), "new-chunk\n");
-  r = runBody(bodies.RESTORE, env);
-  assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /OK web_restored/);
-  assert.equal(fs.readFileSync(path.join(app, "web", "index.html"), "utf8"), "old-index\n");
-  assert.equal(fs.existsSync(path.join(app, "web.prev")), false);
-  assert.equal(fs.readFileSync(path.join(app, "web.failed", "index.html"), "utf8"), "new-index\n");
-
-  // Permissions: lazy chunks must be readable by group/others and dir traversable
-  const bin = makeBin(dir, { chown: "#!/bin/sh\nexit 0\n" });
-  r = runBody(bodies.PERMS, { ...env, PATH: bin + path.delimiter + process.env.PATH });
-  assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /OK web_perms/);
-  const lazyMode = fs.statSync(path.join(app, "web", "assets", "lazy-old.js")).mode & 0o777;
-  assert.equal(lazyMode & 0o044, 0o044, "lazy chunk must be group/other readable");
-  assert.equal(fs.statSync(path.join(app, "web")).mode & 0o111, 0o111, "web directory must be traversable");
-});
-
-test("deploy-relay: auto-rolls back and exits non-zero on verify/restart failure", { skip: process.platform === "win32" }, (t) => {
-  const dir = makeTemp(t, "pi-relay-rollback-");
-  fs.mkdirSync(path.join(dir, "deploy"));
-  fs.mkdirSync(path.join(dir, "relay"));
-  fs.mkdirSync(path.join(dir, "bin"));
-  fs.mkdirSync(path.join(dir, "state"));
-  for (const name of ["deploy-relay.sh", "pi-remote.service"]) {
-    fs.copyFileSync(path.join(DEPLOY, name), path.join(dir, "deploy", name));
-  }
-  fs.chmodSync(path.join(dir, "deploy", "deploy-relay.sh"), 0o755);
-  fs.writeFileSync(path.join(dir, "deploy", "known_hosts"), "");
-  for (const f of ["server.js", "store.js", "index.js"]) fs.writeFileSync(path.join(dir, "relay", f), "// x\n");
-  fs.writeFileSync(path.join(dir, "relay", "protocol.json"), '{\n  "proto": 4\n}\n');
-  const calls = path.join(dir, "state", "calls.log");
-  writeExec(path.join(dir, "bin", "scp"), `#!/bin/sh\necho scp >> '${calls}'\nexit 0\n`);
-  const ssh = `#!/bin/bash
-root='${dir}'
-calls='${calls}'
-args="$*"
-case "$args" in
-  *md5sum*)
-    files="\${args##*md5sum }"
-    for f in $files; do
-      if command -v md5sum >/dev/null 2>&1; then h=$(md5sum "$root/relay/$f" | cut -d' ' -f1); else h=$(md5 -q "$root/relay/$f"); fi
-      printf '%s  %s\\n' "$h" "$f"
-    done
-    exit 0
-    ;;
-esac
-body=$(cat)
-case "$body" in
-  *staging_ready*)
-    echo prep >> "$calls"
-    printf 'OK staging_ready\\nOK data_accounts_kept\\n'
-    ;;
-  *promoted*)
-    echo promote >> "$calls"
-    printf 'OK promoted\\n'
-    ;;
-  *code_owned_by_root*)
-    echo restart >> "$calls"
-    if [ "\${RESTART_FAILS:-0}" = 1 ]; then
-      printf 'FAIL perms_app_owner /opt/pi-remote/app\\n'
-      exit 1
-    fi
-    printf 'OK code_owned_by_root\\nOK service_user\\nactive\\n'
-    ;;
-  *rollback_from*)
-    echo rollback >> "$calls"
-    printf 'OK rollback_from relay.cur\\nOK data_accounts_kept\\nactive\\n'
-    ;;
-  *HTTP_CODE*)
-    echo verify >> "$calls"
-    if [ "\${VERIFY_FAILS:-0}" = 1 ]; then
-      case "$body" in
-        *want_proto=4*)
-          printf 'HTTP_CODE=200\\nFAIL healthz_proto_not_4\\n'
-          exit 1
-          ;;
-      esac
-    fi
-    printf 'HTTP_CODE=200\\nOK data_accounts_kept\\n'
-    ;;
-  *)
-    echo unknown >> "$calls"
-    exit 1
-    ;;
-esac
-`;
-  writeExec(path.join(dir, "bin", "ssh"), ssh);
-  const run = (flags, extra = []) =>
-    spawnSync("/bin/bash", [path.join(dir, "deploy", "deploy-relay.sh"), "--server", "root@1.2.3.4", ...extra], {
-      env: { ...process.env, PATH: path.join(dir, "bin") + path.delimiter + process.env.PATH, ...flags },
-      encoding: "utf8",
-    });
-  const callList = () =>
-    (fs.existsSync(calls) ? fs.readFileSync(calls, "utf8").trim().split("\n") : []).filter((x) => x && x !== "scp");
-  fs.writeFileSync(calls, "");
-
-  // 1) Permission normalization/restart failure: auto-rollback instead of leaving broken version live
-  let r = run({ RESTART_FAILS: "1", VERIFY_FAILS: "0" });
-  assert.notEqual(r.status, 0, "deploy failure must exit non-zero");
-  assert.deepEqual(callList(), ["prep", "promote", "restart", "rollback", "verify"]);
-  assert.match(r.stdout, /Automatically rolling back/, "must clearly report automatic rollback");
-  assert.match(r.stdout, /Automatically rolled back to pre-deploy version/);
-  assert.doesNotMatch(r.stdout, /DONE\. Relay updated/, "failure must not print success");
-
-  // 2) New version starts but /healthz proto mismatches: auto-rollback as well
-  fs.writeFileSync(calls, "");
-  r = run({ RESTART_FAILS: "0", VERIFY_FAILS: "1" });
-  assert.notEqual(r.status, 0);
-  assert.deepEqual(callList(), ["prep", "promote", "restart", "verify", "rollback", "verify"]);
-  assert.match(r.stdout, /Port verification failed/);
-  assert.match(r.stdout, /Automatically rolled back to pre-deploy version/);
-  assert.doesNotMatch(r.stdout, /DONE\. Relay updated/);
-
-  // 3) Manual --rollback stays independent of auto-rollback logic
-  fs.writeFileSync(calls, "");
-  r = run({ RESTART_FAILS: "0", VERIFY_FAILS: "0" }, ["--rollback"]);
-  assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.deepEqual(callList(), ["rollback", "verify"]);
-  assert.match(r.stdout, /DONE\. Relay code rolled back and restarted/);
-});
-
-test("linux/push.sh: stages build then swaps atomically; keeps old version on failure", { skip: process.platform === "win32" }, (t) => {
-  const body = shBodies("linux/push.sh").PUSH;
-  assert.ok(body);
-  assert.match(body, /staging="\$\{dir\}\.new\.\$\$"/, "must unpack to separate staging dir");
-  assert.match(body, /as_user tar -xf - -C "\$staging"/, "must not unpack directly into live dir");
-  assert.doesNotMatch(body, /as_user tar -xf - -C "\$dir"/, "must not unpack in place");
-  assert.match(body, /npm ci/, "install dependencies in staging dir");
-  assert.match(body, /mv "\$dir" "\$dir\.prev"/, "keep old version before swap");
-  assert.match(body, /mv "\$staging" "\$dir"/, "rename staging dir into place atomically");
-  assert.match(body, /trap 'rm -f "\$tar_in"; rm -rf "\$staging"' EXIT/, "clean up staging dir on failure");
-
-  const dir = makeTemp(t, "pi-push-body-");
-  const home = path.join(dir, "home");
-  fs.mkdirSync(home);
-  const target = path.join(home, "pi-remote");
-  fs.mkdirSync(path.join(target, "deploy"), { recursive: true });
-  fs.writeFileSync(path.join(target, "version.txt"), "old\n");
-  fs.writeFileSync(path.join(target, ".env"), "PI_REMOTE_RELAY=ws://old\n");
-  fs.chmodSync(path.join(target, ".env"), 0o644);
-  writeExec(path.join(target, "deploy", "sync-extension.sh"), "#!/bin/sh\nexit 0\n");
-
-  const kit = path.join(dir, "kit");
-  fs.mkdirSync(path.join(kit, "deploy", "linux"), { recursive: true });
-  fs.writeFileSync(path.join(kit, "version.txt"), "new\n");
-  fs.writeFileSync(path.join(kit, "package.json"), "{}\n");
-  fs.writeFileSync(path.join(kit, "package-lock.json"), "{}\n");
-  writeExec(path.join(kit, "deploy", "sync-extension.sh"), "#!/bin/sh\nexit 0\n");
-  fs.writeFileSync(path.join(kit, "deploy", "linux", "device.cjs"), "// stub\n");
-  const tarPath = path.join(home, "pi-remote-device-kit.tar");
-  const tar = spawnSync("tar", ["-cf", tarPath, "-C", kit, "."], { encoding: "utf8" });
-  assert.equal(tar.status, 0, tar.stderr);
-
-  const bin = makeBin(dir, {
-    npm: '#!/bin/sh\nif [ "${FAIL_NPM:-0}" = 1 ]; then exit 1; fi\nexit 0\n',
-    node: "#!/bin/sh\nexit 0\n",
-  });
-  const user = os.userInfo().username;
-  // Also verifies rejecting root by default when non-root; pass --allow-root equivalent when CI runs as root
-  const allowRoot = user === "root" ? "1" : "0";
-  const env = {
-    ...process.env,
-    HOME: home,
-    PATH: bin + path.delimiter + process.env.PATH,
-    FAIL_NPM: "0",
-  };
-
-  // Success: live dir swapped wholesale, previous kept in .prev/, .env preserved and tightened to 600
-  let r = runBody(body, env, [user, target, allowRoot]);
-  assert.equal(r.status, 0, r.stderr + r.stdout);
-  assert.equal(fs.readFileSync(path.join(target, "version.txt"), "utf8"), "new\n");
-  assert.equal(fs.readFileSync(path.join(target, ".env"), "utf8"), "PI_REMOTE_RELAY=ws://old\n");
-  assert.equal((fs.statSync(path.join(target, ".env")).mode & 0o777).toString(8), "600");
-  assert.equal(fs.readFileSync(path.join(home, "pi-remote.prev", "version.txt"), "utf8"), "old\n");
-  assert.match(r.stdout, /OK swapped /);
-  assert.match(r.stdout, /OK done /);
-
-  // npm failure: old dir untouched, never mixed
-  fs.rmSync(path.join(home, "pi-remote.prev"), { recursive: true, force: true });
-  fs.rmSync(path.join(target, "version.txt"));
-  fs.writeFileSync(path.join(target, "version.txt"), "old\n");
-  fs.chmodSync(path.join(target, ".env"), 0o644);
-  // Previous PUSH_BODY EXIT trap deleted the tar in $HOME, so repack before rerunning
-  const tar2 = spawnSync("tar", ["-cf", tarPath, "-C", kit, "."], { encoding: "utf8" });
-  assert.equal(tar2.status, 0, tar2.stderr);
-  r = runBody(body, { ...env, FAIL_NPM: "1" }, [user, target, allowRoot]);
-  assert.notEqual(r.status, 0);
-  assert.equal(fs.readFileSync(path.join(target, "version.txt"), "utf8"), "old\n", "old version must remain on failure");
-  assert.equal(fs.existsSync(path.join(home, "pi-remote.prev")), false, "must not swap on failure");
-  assert.equal((fs.statSync(path.join(target, ".env")).mode & 0o777).toString(8), "644", "must not modify old .env on failure");
-  assert.match(r.stdout, /FAIL npm_ci /);
-  assert.deepEqual(fs.readdirSync(home).filter((n) => n.startsWith("pi-remote.new.")), [], "staging dir must be cleaned up");
-
-  // Extension sync runs last after swap: failure must restore previous kit rather than leaving new one live
-  writeExec(path.join(kit, "deploy", "sync-extension.sh"), "#!/bin/sh\nexit 1\n");
-  const tar3 = spawnSync("tar", ["-cf", tarPath, "-C", kit, "."], { encoding: "utf8" });
-  assert.equal(tar3.status, 0, tar3.stderr);
-  r = runBody(body, { ...env, FAIL_NPM: "0" }, [user, target, allowRoot]);
-  assert.notEqual(r.status, 0);
-  assert.match(r.stdout, /FAIL extension_sync/);
-  assert.match(r.stdout, /OK restored /);
-  assert.equal(fs.readFileSync(path.join(target, "version.txt"), "utf8"), "old\n", "extension failure must restore old version");
-  assert.equal(fs.readFileSync(path.join(home, "pi-remote.failed", "version.txt"), "utf8"), "new\n", "new version kept in .failed/");
-});
-
-test("deploy-relay RESTART: a 600/700 tree is normalized, node_modules untouched, scripts stay executable", { skip: process.platform === "win32" }, (t) => {
-  const body = psRelayBodies().RESTART;
-  assert.equal(body, shBodies("deploy-relay.sh").RESTART, "RESTART must stay in sync with .sh");
-  // The normalization must prune node_modules: rewriting its modes once
-  // stripped the exec bits from its .bin shims and broke the build.
-  assert.match(body, /-name node_modules/, "normalization must exclude node_modules");
-  assert.match(body, /FAIL perms_norm_dir/);
-  assert.match(body, /FAIL perms_norm_file/);
+test("deploy-relay normalizes only staged code and leaves dependencies and other files untouched", { skip: process.platform === "win32" }, (t) => {
+  const prepare = relayBody("prepare_code");
+  const body = relayBody("restart_release");
+  assert.match(prepare, /FAIL perms_tree_owner/);
+  assert.match(prepare, /FAIL perms_norm_dir/);
+  assert.match(prepare, /FAIL perms_norm_file/);
+  assert.doesNotMatch(body, /find "\$app" /, "must never widen permissions across the installation");
 
   const mode = (p) => fs.statSync(p).mode & 0o777;
   const dir = makeTemp(t, "pi-restart-norm-");
@@ -757,7 +435,7 @@ test("deploy-relay RESTART: a 600/700 tree is normalized, node_modules untouched
   const bin = makeBin(dir, {
     chown: "#!/bin/sh\nexit 0\n",
     useradd: "#!/bin/sh\nexit 0\n",
-    id: "#!/bin/sh\nexit 1\n",
+    id: '#!/bin/sh\ncase "$1" in -u|-g) printf "1000\\n";; *) exit 1;; esac\n',
     stat: '#!/bin/sh\nif [ "$1" = "-c" ]; then printf "600\\n"; exit 0; fi\nexec /usr/bin/stat "$@"\n',
     systemctl: '#!/bin/sh\n[ "$1" = "is-active" ] && echo active\nexit 0\n',
     sleep: "#!/bin/sh\nexit 0\n",
@@ -770,85 +448,23 @@ test("deploy-relay RESTART: a 600/700 tree is normalized, node_modules untouched
     PI_REMOTE_UNIT_FILE: unit,
     PI_REMOTE_DROPIN_FILE: path.join(dir, "no-dropin.conf"),
   };
+  // Run exactly the staged-code operation before adding private settings.
+  fs.renameSync(cfg, path.join(dir, "private.json"));
+  const staged = runBody(`prepare_code() (\n${prepare}\n)\nprepare_code "$1"`, env, [path.join(app, "relay")]);
+  assert.equal(staged.status, 0, staged.stderr + staged.stdout);
+  fs.renameSync(path.join(dir, "private.json"), cfg);
   const r = runBody(body, env);
   assert.equal(r.status, 0, r.stderr + r.stdout);
   assert.match(r.stdout, /^OK code_owned_by_root$/m);
   assert.equal(mode(serverJs), 0o644, "600 code file must become readable (644)");
   assert.equal(mode(storeJs), 0o644);
   assert.equal(mode(subDir), 0o755, "700 dir must become traversable (755)");
-  assert.equal(mode(startSh), 0o755, "shell script must gain its exec bit (755)");
-  assert.equal(mode(toolBin), 0o755, "an already-executable payload keeps 755");
-  assert.equal(mode(pkgJson), 0o644);
+  assert.equal(mode(startSh), 0o600, "a private operator script must keep its original permissions");
+  assert.equal(mode(toolBin), 0o700, "keep an unrelated executable private");
+  assert.equal(mode(pkgJson), 0o640, "the service can read the runtime package manifest");
   assert.equal(mode(nmFile), 0o600, "node_modules is excluded: its files keep their modes");
   assert.equal(mode(nmShim), 0o755, "node_modules .bin shims keep their exec bits");
   assert.equal(mode(dataFile) & 0o077, 0, "data/ stays locked down (no group/other access)");
   assert.equal(mode(cfg), 0o640, "config.json is still re-tightened to 640 by its dedicated step");
   assert.equal(mode(envFile), 0o600, "env file still ends at 600");
-});
-
-test("linux/push.sh PUSH: a kit packed with 600/700 modes is normalized on install", { skip: process.platform === "win32" }, (t) => {
-  const body = shBodies("linux/push.sh").PUSH;
-  assert.ok(body);
-  assert.match(body, /OK perms_normalized/, "PUSH must normalize modes after extraction");
-  assert.match(body, /FAIL perms /, "normalization failure must abort before the swap");
-
-  const mode = (p) => fs.statSync(p).mode & 0o777;
-  const dir = makeTemp(t, "pi-push-norm-");
-  const home = path.join(dir, "home");
-  fs.mkdirSync(home);
-  const target = path.join(home, "pi-remote");
-  fs.mkdirSync(target, { recursive: true });
-  fs.writeFileSync(path.join(target, "version.txt"), "old\n");
-  fs.writeFileSync(path.join(target, ".env"), "PI_REMOTE_RELAY=ws://old\n");
-
-  // Build the kit, then squeeze every file to 600 and every dir to 700,
-  // like a tar packed from a macOS working copy.
-  const kit = path.join(dir, "kit");
-  const kitFile = (rel, text) => {
-    const p = path.join(kit, rel);
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, text);
-    return p;
-  };
-  kitFile("version.txt", "new\n");
-  kitFile("package.json", "{}\n");
-  kitFile("package-lock.json", "{}\n");
-  kitFile(".env.example", "PI_REMOTE_RELAY=\n");
-  kitFile(path.join("protocol", "v4.json"), "{}\n");
-  kitFile(path.join("extension", "pi-remote-sync.ts"), "// ext\n");
-  kitFile(path.join("deploy", "attach.cjs"), "// attach\n");
-  kitFile(path.join("deploy", "session-library.cjs"), "// lib\n");
-  kitFile(path.join("deploy", "attach.sh"), "#!/bin/sh\nexit 0\n");
-  kitFile(path.join("deploy", "start-pi.sh"), "#!/bin/sh\nexit 0\n");
-  kitFile(path.join("deploy", "sync-extension.sh"), "#!/bin/sh\nexit 0\n");
-  kitFile(path.join("deploy", "linux", "device.cjs"), "// stub\n");
-  kitFile(path.join("deploy", "linux", "device.sh"), "#!/bin/sh\nexit 0\n");
-  for (const rel of fs.readdirSync(kit, { recursive: true })) {
-    const p = path.join(kit, rel);
-    if (fs.statSync(p).isDirectory()) fs.chmodSync(p, 0o700);
-    else fs.chmodSync(p, 0o600);
-  }
-  const tarPath = path.join(home, "pi-remote-device-kit.tar");
-  const tar = spawnSync("tar", ["-cf", tarPath, "-C", kit, "."], { encoding: "utf8" });
-  assert.equal(tar.status, 0, tar.stderr);
-
-  const bin = makeBin(dir, {
-    npm: "#!/bin/sh\nexit 0\n",
-    node: "#!/bin/sh\nexit 0\n",
-  });
-  const user = os.userInfo().username;
-  const allowRoot = user === "root" ? "1" : "0";
-  const env = { ...process.env, HOME: home, PATH: bin + path.delimiter + process.env.PATH };
-  const r = runBody(body, env, [user, target, allowRoot]);
-  assert.equal(r.status, 0, r.stderr + r.stdout);
-  assert.match(r.stdout, /OK perms_normalized/);
-  assert.equal(fs.readFileSync(path.join(target, "version.txt"), "utf8"), "new\n");
-  assert.equal(mode(path.join(target, "package.json")), 0o644, "plain files land 644");
-  assert.equal(mode(path.join(target, "deploy", "attach.cjs")), 0o644);
-  assert.equal(mode(path.join(target, "deploy")), 0o755, "dirs land 755");
-  assert.equal(mode(path.join(target, "deploy", "linux")), 0o755);
-  assert.equal(mode(path.join(target, "deploy", "attach.sh")), 0o755, "shell entry points land executable");
-  assert.equal(mode(path.join(target, "deploy", "start-pi.sh")), 0o755);
-  assert.equal(mode(path.join(target, "deploy", "linux", "device.sh")), 0o755);
-  assert.equal(mode(path.join(target, ".env")), 0o600, ".env is copied in after normalization and stays 600");
 });

@@ -8,7 +8,7 @@
  * Switching theme also notifies the shell to swap --st-* tokens immediately; preference persists across reloads.
  */
 import type { CSSProperties } from "react"
-import { useSettings } from "../../SettingsContext.tsx"
+import { useSettings } from "../../useSettings.ts"
 import {
   SETTINGS_ACCENT_LABELS,
   SETTINGS_ACCENTS,

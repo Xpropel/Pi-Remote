@@ -48,7 +48,7 @@ export type PiDevice = {
   /** Connection window expiry timestamp (sent while window is online; null when offline or on older relays) */
   windowExpiresAt: number | null
   /** Auth mode of current online connection: token = device token, legacy = shared localToken; null when offline or on older relays */
-  auth: "token" | "key" | "legacy" | null
+  auth: "token" | "key" | "shared" | null
   pairRef?: string
   /** Device identity key fingerprint (when registered with crypto.auth) */
   keyFp?: string | null
@@ -170,6 +170,7 @@ export type PiProseNode =
 
 export type PiToolBlock = {
   kind: "tool"
+  truncated?: true
   id: string
   name: string
   argsText: string
@@ -210,6 +211,7 @@ export type PiSendStatus = "sending" | "awaiting" | "echoed" | "delivered"
 
 export type PiUserItem = {
   kind: "user"
+  truncated?: true
   key: string
   text: string
   images: PiImagePart[]
@@ -221,6 +223,7 @@ export type PiUserItem = {
   failed?: string
   from?: "local" | "remote"
   cid?: string
+  intent?: import("../../../relay/initialPrompt.ts").PromptIntent
   expectedSelection?: import("../../../relay/initialPrompt.ts").PromptSelection
   status?: PiSendStatus
   /** Display only: queued in local outbox while offline (§1.12); gray text below card reads "Waiting to reconnect" */
@@ -235,6 +238,7 @@ export type PiUserItem = {
 
 export type PiAssistantItem = {
   kind: "assistant"
+  truncated?: true
   key: string
   blocks: PiBlock[]
   model?: string
@@ -253,6 +257,7 @@ export type PiItem =
   | PiAssistantItem
   | {
       kind: "summary"
+      truncated?: true
       key: string
       title: string
       text: string
@@ -261,8 +266,8 @@ export type PiItem =
       tokensBefore?: number
       tokensAfter?: number
     }
-  | { kind: "bash"; key: string; command: string; output: string; label: string; timestamp?: number }
-  | { kind: "custom"; key: string; label: string; text: string; timestamp?: number }
+  | { kind: "bash"; key: string; command: string; output: string; label: string; timestamp?: number; truncated?: true }
+  | { kind: "custom"; key: string; label: string; text: string; timestamp?: number; truncated?: true }
   /**
    * Display only (from b/types.ts): in-stream status receipt, not a protocol entry; target for UI-layer events (compacting, auto-retry, rejected receipt, etc.).
    * Red text when tone=error; small leading Spinner when spinner=true.

@@ -12,6 +12,8 @@ const read = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8")
 const stripComments = (source) => source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "")
 
 const tools = await import("../ui/src/pi/settings/pages/dataTools.ts")
+const privacy = await import("../ui/src/pi/settings/pages/privacyData.ts")
+const model = await import("../ui/src/pi/settings/model.ts")
 const aboutData = await import("../ui/src/pi/settings/pages/aboutData.ts")
 
 const APPEARANCE = read("ui/src/pi/settings/pages/AppearancePage.tsx")
@@ -51,11 +53,11 @@ test("Appearance: light/dark, 5 accent dots, font size, density, motion, and UI 
 })
 
 test("Data & Privacy: privacyMode is local-writable, no read-only bridge rows left, export uses real command", () => {
-  assert.match(PRIVACY, /title=\{t\("Privacy mode"\)\}[\s\S]*?Redaction is local only and doesn't modify device data/)
+  assert.match(PRIVACY, /title=\{t\("Privacy mode"\)\}[\s\S]*?Blurs session titles and summaries on this device/)
   assert.match(PRIVACY, /label=\{t\("Privacy mode"\)\}/)
   assert.match(PRIVACY, /checked=\{prefs\.privacyMode\}/)
   assert.match(PRIVACY, /act\.setPref\("privacyMode"/)
-  assert.match(PRIVACY, /Redaction is local only and doesn't modify device data/)
+  assert.match(PRIVACY, /hides notification details[\s\S]*Open conversations remain visible/)
   assert.doesNotMatch(PRIVACY, /status="reserved"/)
   assert.doesNotMatch(PRIVACY, /writer\.save\("privacyMode"/, "privacyMode must not go through settings_set write bridge")
   assert.equal((PRIVACY.match(/status="bridge"/g) ?? []).length, 0, "PrivacyPage has no remaining read-only bridge rows")
@@ -68,9 +70,13 @@ test("Data & Privacy: privacyMode is local-writable, no read-only bridge rows le
   assert.match(PRIVACY, /images/)
   assert.match(PRIVACY, /blockImages/)
   assert.match(PRIVACY, /blockImagesPatch/)
-  assert.match(PRIVACY, /runCommand\("export_session"\)/)
-  assert.match(PRIVACY, /type="file"/)
-  assert.match(PRIVACY, /clearCacheStorage/)
+  const transfer = read("ui/src/pi/settings/pages/PrivacyTools.tsx")
+  assert.match(PRIVACY, /<PrivacyActions \/>/)
+  assert.match(PRIVACY, /<PrivacyStorage \/>/)
+  assert.match(transfer, /runCommand\("export_session", \{ maxChars: EXPORT_CHARS \}\)/)
+  assert.match(transfer, /type="file"/)
+  assert.match(transfer, /clearCacheStorage/)
+  assert.doesNotMatch(transfer, /console\.(log|info|debug|warn|error)/)
   assert.match(PRIVACY, /act\.setPref\("retention"/)
   assert.match(PRIVACY, /data-settings-page="privacy"/)
   assert.doesNotMatch(stripComments(PRIVACY), /pi_remote_pi_prefs|pi_remote_pi_settings_v2/, "page must not read/write storage keys directly")
@@ -80,14 +86,16 @@ test("Data & Privacy: privacyMode is local-writable, no read-only bridge rows le
 test("Usage Activity: real usage hook, 52-week heatmap, 880px column, no cost, live monthly budget card", () => {
   assert.match(USAGE, /useUsageActivity\(relay, \{ deviceId \}\)/)
   assert.match(USAGE, /from "@\/pi\/usage"/)
-  assert.match(USAGE, /addDaysToDayKey\(currentSunday, -51 \* 7\)/)
-  assert.match(USAGE, /addDaysToDayKey\(heatStart, 363\)/)
+  assert.match(USAGE, /<UsageHeatmap [^>]*weeks=\{52\}/)
+  const chart = read("ui/src/pi/usage/UsageHeatmap.tsx")
+  assert.match(chart, /heatmapWeekDates\(today, weeks\)/)
   assert.match(USAGE, /data-settings-page="usage"/)
   assert.doesNotMatch(USAGE, /status="reserved"/, "UsagePage no longer has reserved placeholders")
   assert.match(USAGE, /monthlyQuotaSummaryOf/)
   assert.match(USAGE, /monthlyTokenBudget/)
   assert.match(USAGE, /Monthly usage · provider/)
-  assert.match(USAGE, /usageCoverageText/)
+  assert.match(USAGE, /status\.coverage/)
+  assert.match(read("ui/src/pi/usage/activityStatus.ts"), /usageCoverageText\(snapshot\)/)
   const visible = stripComments(USAGE)
   assert.doesNotMatch(visible, /cost/i, "UsagePage intentionally omits cost")
   assert.match(USAGE, /device's local time zone/)
@@ -289,14 +297,17 @@ test("cache measure/clear removes only cache keys, preserving token, settings, o
   const session = make({ pi_remote_draft_images_v1: "img", pi_remote_tab_drafts_v1: "conflict" })
   assert.ok(tools.measureCacheBytes(local, session) > 0)
   assert.equal(tools.clearCacheStorage(local, session), true)
-  assert.equal(local.has("pi_remote_drafts_v1"), false)
+  assert.equal(local.has("pi_remote_drafts_v1"), true)
   assert.equal(local.has("pi_remote_slash_usage_v1"), false)
-  assert.equal(session.has("pi_remote_tab_drafts_v1"), false)
-  assert.equal(session.has("pi_remote_draft_images_v1"), false)
+  assert.equal(session.has("pi_remote_tab_drafts_v1"), true)
+  assert.equal(session.has("pi_remote_draft_images_v1"), true)
   for (const keep of ["pi_remote_pi_settings_v2", "pi_remote_pi_prefs", "pi_remote_viewer_token", "pi_remote_outbox_v1", "pi_remote_pi_sidebar_local"]) {
     assert.equal(local.has(keep), true, `clearCacheStorage deleted ${keep}`)
   }
   assert.equal(tools.clearCacheStorage(local, session), false, "second run has nothing left to delete")
+  assert.equal(tools.measureCacheBytes(local), 0, "a draft cannot inflate the removable byte count")
+  assert.equal(tools.clearCacheStorage(null), null)
+  assert.equal(tools.clearCacheStorage({ getItem: () => "locked", removeItem() {} }), null)
   assert.equal(tools.formatCacheSize(0), "About 0 KB")
   assert.equal(tools.formatCacheSize(1536), "About 2 KB")
   assert.equal(tools.formatCacheSize(1.5 * 1024 * 1024), "About 1.5 MB")
@@ -311,7 +322,7 @@ test("settings import: handles envelope, raw prefs, wrong version, bad JSON, and
   const plain = tools.parseSettingsImport(JSON.stringify({ density: "relaxed" }))
   assert.equal(plain.ok, true)
   assert.equal(plain.prefs.density, "relaxed")
-  assert.equal(plain.prefs.fontSize, "standard")
+  assert.equal(plain.prefs.fontSize, undefined, "missing fields must not override local settings")
   assert.equal(tools.parseSettingsImport(JSON.stringify({ v: 2, prefs: { fontSize: "large" } })).ok, false)
   assert.equal(tools.parseSettingsImport("{broken json").ok, false)
   assert.equal(tools.parseSettingsImport(JSON.stringify({ hello: "world" })).ok, false)
@@ -342,6 +353,126 @@ test("data export: settings + allowlisted session index + current session", () =
   assert.equal(file.text.includes("cwd"), false)
   assert.equal(file.text.includes("pi_remote_viewer_token"), false)
   assert.equal(/"access_?token"|"viewer_?token"|"authorization"/i.test(file.text), false)
+})
+
+test("settings export is a portable patch and never moves approval rules, account selection or destructive preferences", () => {
+  const deviceOnly = {
+    autoConnectDevice: true, micDevice: "Private device", defaultDeviceId: "Private computer",
+    dictationShortcut: "Private voice binding", speechToText: true, newSessionMode: "agent",
+    notifySystem: true, syncDeleteSession: true, approvalScope: "full", approvalUnlockHighRisk: true,
+    approvalUseAllowlist: true, approvalAllowlist: ["Private command"],
+  }
+  const prefs = model.normalizeSettingsPrefs({
+    ...deviceOnly, sendKey: "ctrl-enter", privacyMode: true, density: "compact",
+    shortcuts: { newSession: ["Ctrl", "N"] },
+  })
+  const own = tools.buildDataExport({ prefs, appVersion: "5.0.0" })
+  const saved = JSON.parse(own.text)
+  assert.equal("session" in saved || "sessionIndex" in saved, false)
+  assert.equal(own.text.includes("Private"), false)
+  const opened = tools.parseSettingsImport(own.text, prefs)
+  assert.equal(opened.ok, true)
+  assert.equal(opened.omitted, false)
+  assert.equal(opened.prefs.privacyMode, true)
+  for (const key of Object.keys(deviceOnly)) assert.equal(key in opened.prefs, false)
+  assert.deepEqual(privacy.preferenceChanges(prefs, opened.prefs), [])
+
+  const partial = tools.parseSettingsImport(JSON.stringify({ density: "relaxed", ...deviceOnly }), prefs)
+  assert.deepEqual(partial, { ok: true, omitted: true, prefs: { density: "relaxed" } })
+  assert.deepEqual(privacy.preferenceChanges(prefs, partial.prefs), [
+    { id: "density", label: "Interface density", before: "Compact", after: "Relaxed" },
+  ])
+  const shortcut = tools.parseSettingsImport(JSON.stringify({
+    shortcuts: { globalSearch: ["Ctrl", "G"], unknown: ["F7"] },
+  }), prefs)
+  assert.equal(shortcut.ok, true)
+  assert.equal(shortcut.omitted, true)
+  assert.deepEqual(shortcut.prefs.shortcuts.newSession, ["Ctrl", "N"])
+  assert.deepEqual(privacy.preferenceChanges(prefs, shortcut.prefs).map(change => change.id), ["globalSearch"])
+  for (const field of [
+    { density: "narrow" }, { fontSize: null }, { privacyMode: "false" }, { monthlyTokenBudget: -1 },
+    { shortcuts: ["N"] }, { shortcuts: { globalSearch: [] } }, { shortcuts: { queueSend: [" Ctrl ", "F1"] } },
+  ]) {
+    assert.equal(tools.parseSettingsImport(JSON.stringify({ sendKey: "enter", ...field }), prefs).ok, false)
+  }
+  assert.equal(tools.parseSettingsImport(JSON.stringify(deviceOnly)).ok, false)
+  assert.equal(tools.parseSettingsImport(JSON.stringify({ ...saved, app: "Other" })).ok, false)
+  assert.equal(tools.parseSettingsImport(" ".repeat(tools.MAX_IMPORT_BYTES + 1)).ok, false)
+})
+
+test("the import rejects a reviewed preference snapshot superseded between validation and the actual write", () => {
+  const reviewed = model.normalizeSettingsPrefs({ sendKey: "ctrl-enter", syncDeleteSession: false })
+  let raw = JSON.stringify({ v: 1, prefs: reviewed })
+  let reads = 0
+  let writes = 0
+  const storage = {
+    getItem() {
+      if (++reads === 2) raw = JSON.stringify({ v: 1, prefs: { ...reviewed, privacyMode: !reviewed.privacyMode } })
+      return raw
+    },
+    setItem() { writes++ },
+  }
+  const result = model.editSettingsLocal(storage, latest => ({ ...latest, density: "relaxed" }), 100, reviewed)
+  assert.equal(result.ok, false)
+  assert.equal(result.reason, "busy")
+  assert.equal(result.prefs.privacyMode, !reviewed.privacyMode)
+  assert.equal(writes, 0)
+})
+
+test("the selected computer is the only source of exportable metadata and synthetic previews cannot supply a name", () => {
+  const accessRevision = "a".repeat(32)
+  const view = {
+    authed: true, online: true, browserOnline: true, roomId: "one", roomCryptoStatus: "ready",
+    settingsSession: { id: 10 }, sidebarOwner: { accountId: "user", relayId: "local" },
+    selectedDeviceId: "pc", selectedDevice: { id: "pc", accountId: "user", sessionAccess: "all", accessRevision },
+    sessionsByDevice: { pc: [
+      { id: "one", firstMessage: "Private subject", cwd: "/private" },
+      { id: "two", name: "Saved name" },
+    ] },
+    listedSessions: [
+      { id: "one", accessRevision, title: "Private subject" },
+      { id: "two", accessRevision, title: "Private path" },
+      { id: "three", accessRevision: "b".repeat(32), title: "Stale" },
+    ],
+    rooms: [
+      { id: "one", deviceId: "other", name: "Private computer", online: true },
+      { id: "one", deviceId: "pc", name: "Private account", accountId: "other" },
+      { id: "one", deviceId: "pc", name: "Private preview", previewOnly: true },
+    ],
+  }
+  assert.equal(privacy.transferTarget(view).body, false)
+  const file = tools.buildDataExport({ appVersion: "5.0.0", sessions: privacy.indexForExport(view) })
+  assert.deepEqual(JSON.parse(file.text).sessionIndex, [
+    { id: "one", deviceId: "pc" }, { id: "two", deviceId: "pc", title: "Saved name" },
+  ])
+  assert.equal(file.text.includes("Private"), false)
+  assert.equal("settings" in JSON.parse(file.text), false)
+  view.rooms = [{ id: "one", deviceId: "pc", name: "Verified", accountId: "user", enc: true, online: true }]
+  assert.equal(privacy.transferTarget(view).body, true)
+  assert.equal(privacy.indexForExport(view)[0].title, "Verified")
+  view.roomCryptoStatus = "missing"
+  assert.equal(privacy.transferTarget(view).body, false)
+  view.selectedDevice.accountId = "other"
+  assert.deepEqual(privacy.indexForExport(view), [])
+  view.selectedDevice.accountId = "user"
+  delete view.selectedDevice.accessRevision
+  assert.deepEqual(privacy.indexForExport(view), [])
+})
+
+test("data bundles reject no selection, mark limited indexes, omit unsafe IDs and reject inconsistent branch replies", () => {
+  assert.throws(() => tools.buildDataExport({ appVersion: "5" }))
+  const sessions = Array.from({ length: 2002 }, (_, i) => ({ id: "r-" + i }))
+  sessions[2].id = "../private-path"
+  const saved = JSON.parse(tools.buildDataExport({ appVersion: "5", sessions }).text)
+  assert.equal(saved.sessionIndex.length, 1999)
+  assert.equal(saved.sessionIndexTruncated, true)
+  assert.equal(saved.sessionIndex.some(item => item.id.includes("/") || item.id === "r-2000"), false)
+  const short = { format: "text", text: "ok", truncated: false, chars: 2 }
+  assert.deepEqual(privacy.branchForExport(short), { text: "ok", truncated: false })
+  for (const reply of [{}, null, { error: "no_room" }, { ...short, chars: 3 }, { ...short, truncated: true },
+    { ...short, format: "html" }, { ...short, chars: "2" }]) assert.equal(privacy.branchForExport(reply), null)
+  const long = { ...short, text: "a".repeat(500_000), chars: 500_001, truncated: true }
+  assert.equal(privacy.branchForExport(long)?.truncated, true)
 })
 
 test("shared diagnostics drop untrusted values even in known fields and keep device relationships without identifiers", () => {

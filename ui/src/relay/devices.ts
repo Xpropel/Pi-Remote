@@ -1,3 +1,4 @@
+import { accessRevision, sessionAccess, type SessionAccess } from "./data/contract.generated.ts"
 import { hasTeamCredential } from "./credentials.ts"
 import { sessionTime } from "../i18n/relative.ts"
 /** Pure logic for device roster / session manifest (no React). Contract in DOC/50 and DOC/40. */
@@ -17,8 +18,7 @@ export const HARNESS_START_TIMEOUT_MS = 15_000
 /** Covers relay's 30s for switch/new/fork/clone plus 5s buffer. 16s would falsely fail mid-command and trigger a second real switch. */
 export const DEVICE_COMMAND_TIMEOUT_MS = 35_000
 export const GET_SESSIONS_TIMEOUT_MS = 10_000
-/** Pairing code TTL (protocol/v4.json limits.pairCodeTtlMs): fallback countdown when relay omits expiresAt */
-export const PAIR_CODE_TTL_MS = 600_000
+/** Pairing code TTL (protocol/v5.json limits.pairCodeTtlMs): fallback countdown when relay omits expiresAt */
 
 export const COPY = {
   deviceOffline: t("Device not connected: open the attach window on your computer first"),
@@ -38,34 +38,19 @@ export const COPY = {
   snapshotPending: t("Loading sessions from local device…"),
   roomDown: t("This session has ended: local pi isn't running. You can still view history, but can't send messages."),
   pairExpired: t("Pairing code expired. Please generate a new one"),
-  pairHint: t("Pairing codes are valid for 10 minutes and can only be used once. After pairing, restart pi as prompted."),
+  pairHint: t("Use this code once. Closing the dialog hides the code. Cancel it to prevent pairing before it expires."),
   revokeExplain: t("Revoking this device disconnects it and disables its key and tokens. Pair it again to reconnect."),
   pairDone: t("Restart pi on that computer, then run deploy/attach.sh in the Pi-Remote directory (Windows: deploy\\attach.cmd) to open the connection window and bring the device online."),
 } as const
 
-/** Admin token is stored in this browser only: excluded from viewer auth and never echoed to state/logs/URLs. */
-export const ADMIN_TOKEN_STORAGE_KEY = "pi_remote_admin_token"
+export { ADMIN_TOKEN_STORAGE_KEY, TUNNEL_COPY, isViaTunnelHostname } from "./relayEndpoint.ts"
 
 export const ADMIN_TOKEN_COPY = {
   label: t("Admin token"),
-  hint: t("Stored only in this local browser; it won't sync to other devices."),
+  hint: t("Only available in this tab until you refresh or sign out."),
   required: t("An admin token is required to generate pairing codes or revoke devices"),
   invalid: t("Admin token is incorrect/not configured"),
 } as const
-
-/** Banner copy when opened over a Cloudflare tunnel (serverless mode §4.3). */
-export const TUNNEL_COPY = {
-  badge: t("Connected through a Cloudflare tunnel"),
-} as const
-
-/**
- * Whether the current page is loaded via a Cloudflare quick tunnel: quick tunnel URLs are always
- * https://<random>.trycloudflare.com, so hostname ending in .trycloudflare.com matches.
- * Pure frontend check, zero backend change; excludes bare trycloudflare.com and spoofed suffixes.
- */
-export function isViaTunnelHostname(hostname: string): boolean {
-  return typeof hostname === "string" && hostname.toLowerCase().endsWith(".trycloudflare.com")
-}
 
 /** Enable admin actions when input is non-empty; local check only -- relay admin_required is authoritative. */
 export function adminTokenReady(token: string): boolean {
@@ -83,16 +68,14 @@ const CODE_COPY: Record<string, string> = {
 
 export class RelayError extends Error {
   code: string
-  constructor(code: string, message: string) {
+  readonly retryAfterMs?: number
+  constructor(code: string, message: string, retryAfterMs?: unknown) {
     super(message)
     this.name = "RelayError"
     this.code = code
+    if (code === "rate_limited" && typeof retryAfterMs === "number" && Number.isSafeInteger(retryAfterMs) &&
+        retryAfterMs > 0 && retryAfterMs < 2 ** 31 - 100) this.retryAfterMs = retryAfterMs
   }
-}
-
-/** Viewer roster read rejected: preserve RelayError when relay supplied an error code (Settings checks code for "admin only"), else message only. */
-export function viewerListRefusal(reason: string, code?: unknown): Error {
-  return typeof code === "string" && code ? new RelayError(code, reason) : new Error(reason)
 }
 
 /** room.dialogs (P9 A) single pending dialog summary: carries aggregation fields only, no options/message/prefill body. */
@@ -171,7 +154,33 @@ export function encBadgeLabelOf(enc: boolean | undefined, encReason: RoomEncReas
   return ENC_FALLBACK_LABEL
 }
 
+export type SessionEncryption = { encrypted: boolean; label: string }
+
+/**
+ * Encryption state of the OPEN session. Extends encBadgeLabelOf with what the
+ * viewer itself can observe: a crypto status means the room is encrypted, and
+ * a transcript delivered without one arrived as plaintext (viewers without an
+ * identity never receive the roster's enc field). null = not known yet.
+ */
+export function sessionEncryptionOf(state: {
+  enc: boolean | undefined
+  encReason: RoomEncReason | undefined
+  cryptoStatus: string | null
+  live: boolean
+  hasTranscript: boolean
+}): SessionEncryption | null {
+  if (state.enc === true || state.cryptoStatus != null) return { encrypted: true, label: ENC_REASON_LABELS.sealed }
+  const label = encBadgeLabelOf(state.enc, state.encReason)
+  if (label) return { encrypted: false, label }
+  return state.live && state.hasTranscript ? { encrypted: false, label: t("Unencrypted") } : null
+}
+
 export type RoomInfo = {
+  /** A local history selection, never an addressable Pi process. */
+  previewOnly?: true
+  requiresSealedContent?: boolean
+  /** Matched by device during the atomic roster projection. */
+  accessRevision?: string
   launchId?: string
   clearedAt?: number
   id: string
@@ -272,7 +281,7 @@ export type Device = {
   /** Connection window expiry timestamp (sent while window is online; null when offline or old relay) */
   windowExpiresAt: number | null
   /** Auth mode of current online connection (v4 device.token): token = device token, legacy = shared localToken; null when offline or old relay */
-  auth: "token" | "key" | "legacy" | null
+  auth: "token" | "key" | "shared" | null
   pairRef?: string
   /** Device identity key fingerprint (when registered with crypto.auth) */
   keyFp?: string | null
@@ -293,9 +302,13 @@ export type Device = {
    * not send the field, so old relays never trigger a false degraded badge.
    */
   bridgeOnline?: boolean
-  /** Live extension without an attach roster row. Only room commands are available. */
   /** File identity, availability and title changes since this host connected. */
   libraryRev?: number
+  sessionAccess?: SessionAccess
+  accessRevision?: string
+  /** Only false enables plaintext content search on a token connection. */
+  requiresSealedContent?: boolean
+  /** Live extension without an attach roster row. Only room commands are available. */
   roomOnly?: boolean
   /**
    * P9 B: file capabilities declared by this device's online connection (intersection of session.files / fs.browse; [] when offline or old relay).
@@ -313,6 +326,7 @@ export type SessionLastModel = {
 }
 
 export type SessionEntry = {
+  fileRevision?: string | null
   clearedAt?: number
   id: string
   name: string
@@ -394,6 +408,8 @@ export function settlePendingStarts(
 }
 
 export type ListedSession = {
+  accessRevision?: string
+  fileRevision?: string | null
   clearedAt?: number
   id: string
   title: string
@@ -472,15 +488,9 @@ export function pairCommands(code: string): { platform: "windows" | "unix"; labe
   ]
 }
 
-/** Snapshot of each device's paired flag when generating a pairing code, to identify the newly paired device */
-export function pairBaseline(devices: Pick<Device, "id" | "paired">[]): Record<string, boolean> {
-  return Object.fromEntries(devices.map((device) => [device.id, device.paired]))
-}
-
-/** Newly paired device after generating a code: a newly appearing paired device or one transitioning from unpaired to paired.
- *  Re-pairing an already paired device keeps paired=true so cannot be detected here */
-export function newlyPaired<T extends Pick<Device, "id" | "paired">>(baseline: Record<string, boolean>, devices: T[]): T | null {
-  return devices.find((device) => device.paired && baseline[device.id] !== true) ?? null
+/** Scope both presses of a revoke control to one registration and login. */
+export function registrationTarget(owner: string, device: Pick<Device, "id" | "pairRef">): string {
+  return JSON.stringify([owner, device.id, device.pairRef ?? null])
 }
 
 /** Pairing code remaining time m:ss */
@@ -496,7 +506,7 @@ export function relativeTime(ts: number | null | undefined, now = Date.now()): s
 
 /** Auth status in roster (shown only when relay supports device.token; old relays omit both fields) */
 export function deviceAuthState(device: Pick<Device, "auth" | "paired">): { text: string; tone: "ok" | "warn" | "muted" } {
-  if (device.auth === "legacy") return device.paired ? { text: t("Paired, but still connecting with the old token (takes effect after restarting pi)"), tone: "warn" } : { text: t("Connected with old token; not paired"), tone: "warn" }
+  if (device.auth === "shared") return device.paired ? { text: t("Paired, using a shared token for this connection"), tone: "warn" } : { text: t("Using a shared token without device pairing"), tone: "warn" }
   if (device.paired) return { text: t("Paired"), tone: "ok" }
   return { text: t("Not paired"), tone: "muted" }
 }
@@ -609,10 +619,10 @@ export function devicePlatformOf(devices: readonly Pick<Device, "id" | "platform
   return deviceId ? devices.find((device) => device.id === deviceId)?.platform : undefined
 }
 
-/** list_dirs reply cap (protocol/v4.json limits.dirListMax): attach caps at 500, web enforces the same cap */
+/** list_dirs reply cap (protocol/v5.json limits.dirListMax): attach caps at 500, web enforces the same cap */
 export const DIR_LIST_MAX = 500
 
-/** Browse root cap (protocol/v4.json limits.browseRootsMax) */
+/** Browse root cap (protocol/v5.json limits.browseRootsMax) */
 export const BROWSE_ROOTS_MAX = 8
 
 /** One subfolder entry in attach list_dirs reply. Lists directory name and path only -- no files or contents */
@@ -699,8 +709,7 @@ export function sessionEmptyHint(device: Pick<Device, "online" | "projects"> | n
 }
 
 export function roomDeviceId(room: Pick<RoomInfo, "deviceId"> | null | undefined): string {
-  if (!room?.deviceId) return UNREGISTERED_DEVICE_ID
-  return room.deviceId
+  return room?.deviceId || UNREGISTERED_DEVICE_ID
 }
 
 export function parseRooms(raw: unknown): RoomInfo[] {
@@ -718,21 +727,30 @@ export function devicesFromRoomList(raw: unknown, rooms: RoomInfo[]): Device[] {
     const device = parseDevice(item)
     return device ? [device] : []
   }) : []
-  const known = new Set(devices.map((device) => device.id))
-  const live = new Set(rooms.filter(room => room.online).map(roomDeviceId))
+  return withRoomDevices(devices, rooms)
+}
+
+/** A standalone extension can chat, but has no attach history authority.
+ * Multiple rooms on that computer share a single live status. */
+export function withRoomDevices(
+  devices: Device[],
+  rooms: readonly Pick<RoomInfo, "deviceId" | "accountId" | "online">[],
+) {
+  const known = new Set(devices.map(device => device.id))
+  const extra = new Map<string, Device>()
   for (const room of rooms) {
     const id = roomDeviceId(room)
     if (known.has(id)) continue
-    // A standalone extension is a usable live chat, but cannot answer
-    // attach-only commands such as enumerating the device's sessions.
-    const device = placeholderDevice(id, room.accountId)
-    device.roomOnly = true
-    device.online = live.has(id)
-    device.bridgeOnline = device.online
-    devices.push(device)
-    known.add(id)
+    let device = extra.get(id)
+    if (!device) {
+      device = placeholderDevice(id, room.accountId)
+      device.roomOnly = true
+      device.bridgeOnline = false
+      extra.set(id, device)
+    }
+    if (room.online) device.online = device.bridgeOnline = true
   }
-  return devices
+  return extra.size ? devices.concat([...extra.values()]) : devices
 }
 
 export function parseSessionList(raw: unknown): SessionEntry[] {
@@ -751,14 +769,17 @@ export function parseSessionList(raw: unknown): SessionEntry[] {
  *  title semantics (tracks parent renames naturally); parent present & deleted -> "Source session deleted".
  *  If parent is absent, check completeness (C-3): when truncated (listTruncated, relay caps at recent 200/batch),
  *  parent may simply be omitted, so show neutral "Source session not in current list" instead of falsely claiming deleted. */
-function withSessionLineage(rows: ListedSession[], sessions: SessionEntry[], listTruncated = false, platform?: string | null): ListedSession[] {
-  const parentPathById = new Map(sessions.map((session) => [session.id, session.parentSession ?? null]))
-  if (![...parentPathById.values()].some(Boolean)) return rows
+function withSessionLineage(
+  rows: DeviceSession[], sessions: readonly SessionEntry[], byId: ReadonlyMap<string, SessionEntry>,
+  listTruncated: boolean, platform: string,
+): DeviceSession[] {
+  if (!sessions.some(session => session.parentSession)) return rows
   const byPath = new Map<string, SessionEntry>()
   for (const session of sessions) if (session.path) byPath.set(pathKeyOf(session.path, platform), session)
   return rows.map((row) => {
-    const parentPath = parentPathById.get(row.id)
-    if (!parentPath) return row
+    const source = byId.get(row.id)
+    if (!source?.parentSession || source.deleted || (source.clearedAt ?? 0) !== (row.clearedAt ?? 0)) return row
+    const parentPath = source.parentSession
     const parent = byPath.get(pathKeyOf(parentPath, platform))
     if (!parent) return { ...row, parentLabel: listTruncated ? t("Source session isn't in the current list") : t("Source session has been deleted") }
     if (parent.deleted || parent.id === row.id) return { ...row, parentLabel: t("Source session has been deleted") }
@@ -766,197 +787,172 @@ function withSessionLineage(rows: ListedSession[], sessions: SessionEntry[], lis
   })
 }
 
-/** Active rooms pinned first, index sorted by updatedAt desc; active room wins on id tie. When device is disconnected, keep index only (plus unindexed rooms), all unopenable.
- *  listTruncated = manifest frame carried truncated (incomplete): drives honest fork lineage state (C-3). */
-export function mergeDeviceSessions(device: Device, rooms: RoomInfo[], sessions: SessionEntry[], listTruncated = false): ListedSession[] {
-  const mine = rooms.filter((room) => roomDeviceId(room) === device.id)
-  // Live rows for the title disambiguation below: rows backed by one of
-  // this device's online rooms (see disambiguateLiveRowTitles).
-  const liveRoomIds = new Set(mine.filter((room) => room.online).map((room) => room.id))
-  const byId = new Map(sessions.map((session) => [session.id, session]))
-  // Secondary identity links between a room and a stored-session entry, for
-  // the cases where the two sides spell the same session differently and the
-  // exact-id match above misses it:
-  // (1) file link -- the room id is the session FILE path (the bridge's bind
-  //     fallback) while the entry id is the bare session id; the file
-  //     basenames still match exactly (the file name embeds the session id).
-  // (2) active link -- the entry is flagged active (it is the reporting
-  //     bridge's own live session) and it is the only unclaimed active entry
-  //     in a workspace that has exactly one unclaimed online room.
-  // (3) embedded-id link -- the session id embedded in the entry's session
-  //     file name ("<timestamp>_<id>.jsonl") matches the room (whose own id
-  //     may itself be spelled as that file path), unique on both sides.
-  // A paired entry is represented by its room row when the room is online
-  // (the live row wins; roomRow folds in the entry's title/counts), and by
-  // its own session row when the room is offline (the room row is dropped).
-  // Unpaired rows are never touched, so a pairing can only collapse two
-  // spellings of one session, never two different sessions.
+function fileNameOf(path: string) {
+  if (!path.includes("/") && !path.includes("\\")) return path
+  return path.replace(/\\/g, "/").split("/").filter(Boolean).pop() || ""
+}
+
+/** Direct IDs take priority. An alias may consume exactly one otherwise
+ * unclaimed file only if both sides of the match are unique. Never build
+ * room indexes for a fallback with no candidate sessions. */
+function sessionAliases(
+  rooms: readonly RoomInfo[], entries: readonly SessionEntry[], byId: ReadonlyMap<string, SessionEntry>,
+  ids: ReadonlySet<string>, platform: string,
+) {
   const paired = new Map<string, SessionEntry>()
-  const pairedEntryIds = new Set<string>()
-  const fileNameOf = (value: string) => value.replace(/\\/g, "/").split("/").filter(Boolean).pop() || ""
-  const sessionByFile = new Map<string, SessionEntry>()
-  for (const session of sessions) {
-    if (session.path && !session.deleted) sessionByFile.set(fileNameOf(session.path), session)
-  }
-  for (const room of mine) {
-    if (byId.has(room.id)) continue
-    const entry = sessionByFile.get(fileNameOf(room.id))
-    if (entry && !pairedEntryIds.has(entry.id)) {
-      paired.set(room.id, entry)
-      pairedEntryIds.add(entry.id)
+  const used = new Set<string>()
+  const candidates = entries.filter(entry => !entry.deleted && !ids.has(entry.id))
+  if (!candidates.length) return paired
+  const unclaimed = rooms.filter(room => !byId.has(room.id))
+  if (!unclaimed.length) return paired
+  const ambiguous = new Set<string>()
+
+  function match(fileKey: (entry: SessionEntry) => string, roomKey: (room: RoomInfo) => string) {
+    const files = new Map<string, SessionEntry | null>()
+    for (const entry of candidates) {
+      if (used.has(entry.id)) continue
+      const key = fileKey(entry)
+      if (key) files.set(key, files.has(key) ? null : entry)
+    }
+    if (!files.size) return
+    const owners = new Map<string, RoomInfo | null>()
+    for (const room of unclaimed) {
+      if (paired.has(room.id) || ambiguous.has(room.id)) continue
+      const key = roomKey(room)
+      if (!key || !files.has(key)) continue
+      const prior = owners.get(key)
+      if (prior === undefined && files.get(key)) owners.set(key, room)
+      else {
+        // A weaker workspace match must not decide an ambiguous filename.
+        if (prior) ambiguous.add(prior.id)
+        ambiguous.add(room.id)
+        owners.set(key, null)
+      }
+    }
+    for (const [key, room] of owners) {
+      const file = files.get(key)
+      if (!room || !file || (room.clearedAt ?? 0) !== (file.clearedAt ?? 0)) continue
+      paired.set(room.id, file)
+      used.add(file.id)
     }
   }
-  // (3) embedded-id link -- a session file name embeds the session id
-  //     ("<timestamp>_<id>.jsonl", minted by pi), so an entry whose own id
-  //     is spelled differently (the file path itself, or an unrelated
-  //     manifest spelling) still names the room's session as long as its
-  //     path points at the room's session file; symmetrically, a room id
-  //     spelled as a file path embeds the bare id of its entry. The file
-  //     link above misses both: it compares whole basenames, which only
-  //     line up when BOTH sides carry the path spelling. Pairing here
-  //     requires an exact embedded-id match that is unique on both sides,
-  //     so it cannot merge two different sessions; anything ambiguous
-  //     stays unpaired and both rows are kept.
-  const roomIds = new Set(mine.map((room) => room.id))
-  const embeddedIdOf = embeddedSessionIdOf
-  const roomsByEmbeddedId = new Map<string, RoomInfo[]>()
+
+  // A bridge may report the entire filename or the ID embedded in a
+  // timestamp-prefixed filename. A sole active entry is the last fallback.
+  match(file => file.path ? fileNameOf(file.path) : "", room => fileNameOf(room.id))
+  match(file => embeddedSessionIdOf(file.path) || embeddedSessionIdOf(file.id),
+    room => embeddedSessionIdOf(room.id) || room.id)
+  match(file => file.active ? pathKeyOf(file.cwd, platform) : "",
+    room => room.online ? pathKeyOf(room.cwd, platform) : "")
+  return paired
+}
+
+/** Selections keep the computer and access revision that produced them. */
+export type DeviceSession = ListedSession & { deviceId: string }
+
+type SessionRows = {
+  byId: ReadonlyMap<string, SessionEntry>
+  live: WeakMap<RoomInfo, { file: SessionEntry | undefined; row: DeviceSession }>
+  stored: WeakMap<SessionEntry, DeviceSession>
+}
+
+/** Each immutable device and catalog snapshot gets its own projection.
+ * Roster patches preserve untouched room references. Still reevaluate
+ * alias ownership, title collisions and lineage for every new roster. */
+export function prepareDeviceSessions(device: Device, sessions: readonly SessionEntry[], listTruncated = false) {
+  const cache: SessionRows = {
+    byId: new Map(sessions.map(entry => [entry.id, entry])),
+    live: new WeakMap(),
+    stored: new WeakMap(),
+  }
+  return (rooms: readonly RoomInfo[]) => mergeRows(device, rooms, sessions, listTruncated, cache)
+}
+
+/** A single merge already filters by device. Partition up front only
+ * when multiple merges would otherwise scan the entire roster. */
+export function roomCandidatesForDevices(rooms: readonly RoomInfo[], deviceCount: number) {
+  if (deviceCount < 2) return () => rooms
+  const grouped = new Map<string, RoomInfo[]>()
+  for (const room of rooms) {
+    const id = roomDeviceId(room)
+    const group = grouped.get(id)
+    if (group) group.push(room)
+    else grouped.set(id, [room])
+  }
+  return (deviceId: string) => grouped.get(deviceId) ?? []
+}
+
+/** Live rooms first, indexed history by descending update time, then
+ * recently closed rooms still awaiting their manifest. Offline devices
+ * keep the indexed copy read-only. */
+export function mergeDeviceSessions(device: Device, rooms: readonly RoomInfo[], sessions: readonly SessionEntry[], listTruncated = false) {
+  return mergeRows(device, rooms, sessions, listTruncated)
+}
+
+function mergeRows(
+  device: Device, rooms: readonly RoomInfo[], sessions: readonly SessionEntry[], listTruncated: boolean, cache?: SessionRows,
+): DeviceSession[] {
+  const mine: RoomInfo[] = []
+  const roomIds = new Set<string>()
+  const liveRoomIds = new Set<string>()
+  for (const row of rooms) {
+    if (roomDeviceId(row) !== device.id) continue
+    const room = row.previewOnly ? { ...row, online: false } : row
+    mine.push(room)
+    roomIds.add(room.id)
+    if (room.online) liveRoomIds.add(room.id)
+  }
+  const byId = cache?.byId ?? new Map(sessions.map(row => [row.id, row]))
+  const aliases = sessionAliases(mine, sessions, byId, roomIds, device.platform)
+  const consumed = new Set<string>()
+  const active: DeviceSession[] = []
+  const idle: DeviceSession[] = []
   for (const room of mine) {
-    if (byId.has(room.id) || paired.has(room.id)) continue
-    const key = embeddedIdOf(room.id) || room.id
-    const list = roomsByEmbeddedId.get(key) || []
-    list.push(room)
-    roomsByEmbeddedId.set(key, list)
-  }
-  const entriesByEmbeddedId = new Map<string, SessionEntry[]>()
-  for (const session of sessions) {
-    if (session.deleted || pairedEntryIds.has(session.id) || roomIds.has(session.id)) continue
-    const key = embeddedIdOf(session.path) || embeddedIdOf(session.id)
-    if (!key) continue
-    const list = entriesByEmbeddedId.get(key) || []
-    list.push(session)
-    entriesByEmbeddedId.set(key, list)
-  }
-  for (const [key, roomList] of roomsByEmbeddedId) {
-    const entryList = entriesByEmbeddedId.get(key) || []
-    if (roomList.length === 1 && entryList.length === 1) {
-      paired.set(roomList[0].id, entryList[0])
-      pairedEntryIds.add(entryList[0].id)
+    const alias = aliases.get(room.id)
+    const entry = alias ?? byId.get(room.id)
+    const replaced = entry && (room.clearedAt ?? 0) > (entry.clearedAt ?? 0)
+    if (!device.online && entry && !entry.deleted && !replaced) continue
+    if (!room.online && entry && !replaced && (device.online || alias)) continue
+    // A roster may arrive ahead of the refreshed page. Do not attach a
+    // prior copy's title, model or file revision to the new live row.
+    const same = entry && !entry.deleted && (room.clearedAt ?? 0) === (entry.clearedAt ?? 0)
+    const file = same ? entry : undefined
+    const prior = cache?.live.get(room)
+    let row: DeviceSession
+    if (prior && prior.file === file) row = prior.row
+    else {
+      row = roomRow(room, device, file)
+      cache?.live.set(room, { file, row })
     }
+    if (room.online) active.push(row)
+    else idle.push(row)
+    if (entry) consumed.add(entry.id)
   }
-  const unclaimedOnlineByCwd = new Map<string, RoomInfo[]>()
-  for (const room of mine) {
-    if (!room.online || byId.has(room.id) || paired.has(room.id)) continue
-    const key = pathKeyOf(room.cwd, device.platform)
-    const list = unclaimedOnlineByCwd.get(key) || []
-    list.push(room)
-    unclaimedOnlineByCwd.set(key, list)
-  }
-  const activeByCwd = new Map<string, SessionEntry[]>()
+  const rest: DeviceSession[] = []
   for (const session of sessions) {
-    if (!session.active || session.deleted || pairedEntryIds.has(session.id) || roomIds.has(session.id)) continue
-    const key = pathKeyOf(session.cwd, device.platform)
-    const list = activeByCwd.get(key) || []
-    list.push(session)
-    activeByCwd.set(key, list)
-  }
-  for (const [key, roomList] of unclaimedOnlineByCwd) {
-    const entryList = activeByCwd.get(key) || []
-    if (roomList.length === 1 && entryList.length === 1) {
-      paired.set(roomList[0].id, entryList[0])
-      pairedEntryIds.add(entryList[0].id)
+    if (session.deleted || consumed.has(session.id)) continue
+    let row = cache?.stored.get(session)
+    if (!row) {
+      row = sessionRow(session, device)
+      cache?.stored.set(session, row)
     }
-  }
-  const entryForRoom = (room: RoomInfo) => paired.get(room.id) ?? byId.get(room.id)
-  // Entries whose live (online) room row represents them: skipped as
-  // standalone session rows in the online branch below.
-  const consumedEntryIds = new Set(mine.filter((room) => room.online && paired.has(room.id)).map((room) => paired.get(room.id)!.id))
-  if (!device.online) {
-    const fromIndex = sessions.filter((session) => !session.deleted).map((session) => sessionRow(session, false))
-    const known = new Set(fromIndex.map((row) => row.id))
-    const extras = mine.filter((room) => !known.has(room.id) && !paired.has(room.id))
-    const live = extras.filter((room) => room.online).map((room) => roomRow(room, false, entryForRoom(room)))
-    const idle = extras.filter((room) => !room.online).map((room) => roomRow(room, false, entryForRoom(room)))
-    fromIndex.sort((a, b) => b.updatedAt - a.updatedAt)
-    return withSessionLineage(disambiguateLiveRowTitles(uniqueRows([...live, ...fromIndex, ...idle]), liveRoomIds, device.platform), sessions, listTruncated, device.platform)
-  }
-  const roomById = new Map(mine.map((room) => [room.id, room]))
-  const active = mine.filter((room) => room.online).map((room) => roomRow(room, true, entryForRoom(room)))
-  const activeIds = new Set(active.map((row) => row.id))
-  const indexedActive: ListedSession[] = []
-  const rest: ListedSession[] = []
-  for (const session of sessions) {
-    if (session.deleted || activeIds.has(session.id) || consumedEntryIds.has(session.id)) continue
-    const room = roomById.get(session.id)
-    const online = !!(room && room.online)
-    if (online) indexedActive.push(sessionRow({ ...session, online: true }, true))
-    else rest.push(sessionRow({ ...session, online: false }, false))
+    rest.push(row)
   }
   rest.sort((a, b) => b.updatedAt - a.updatedAt)
-  // Device is online, offline room not yet in index (just closed, manifest pending): keep at list tail for viewing rather than dropping
-  const indexed = new Set(sessions.map((session) => session.id))
-  const idle = mine.filter((room) => !room.online && !indexed.has(room.id) && !paired.has(room.id)).map((room) => roomRow(room, false, entryForRoom(room)))
-  return withSessionLineage(disambiguateLiveRowTitles(uniqueRows([...active, ...indexedActive, ...rest, ...idle]), liveRoomIds, device.platform), sessions, listTruncated, device.platform)
+  const rows = uniqueRows([...active, ...rest, ...idle])
+  const titled = disambiguateLiveRowTitles(rows, liveRoomIds, device.platform)
+  return withSessionLineage(titled, sessions, byId, listTruncated, device.platform)
 }
 
 /** Session id embedded in a session file name ("<timestamp>_<id>.jsonl"),
  *  read off a path-shaped value or an id spelled as one; "" when absent.
  *  Same derivation as mergeDeviceSessions' embedded-id link. */
 function embeddedSessionIdOf(value: string): string {
-  const base = (value || "").replace(/\\/g, "/").split("/").filter(Boolean).pop() || ""
+  if (!value || !value.includes("_")) return ""
+  const base = fileNameOf(value)
   const stem = base.replace(/\.jsonl$/i, "")
   const id = stem.replace(/^(?:\d+|\d{4}-\d{2}-\d{2}(?:T[\d:.-]+Z?)?)_/, "")
   return id === stem ? "" : id
-}
-
-/**
- * B-1 cross-device attribution. mergeDeviceSessions collapses the
- * spellings of one session WITHIN a device, but the same session can
- * still be claimed by two devices at once: every attach publishes its
- * whole session-library scan, so two bridges that see the same session
- * files (two installs sharing one session root, a synced ~/.pi) each
- * list every session, and the sidebar grows a second row under the
- * wrong device. That row opens an unloaded "shadow" view that would
- * load the session on the wrong device if the user sent from it --
- * forking a session another device's pi owns.
- *
- * Attribution runs where all devices' rows meet. Rows are keyed by the
- * actual session id (legacy room rows may spell it as a file path),
- * falling back to the filename only when there is no id. A key claimed by rows of
- * exactly one device is left untouched, so same-device rows are never
- * collapsed here. For a contested key exactly one device keeps its
- * row(s): a device whose row is a live room (online + openable -- the
- * pi is actually running there) always wins; otherwise the first
- * claimant in row order wins (callers pass devices online-first, so an
- * online claimant beats an offline one). The losing rows are dropped
- * outright: no cross-device reference row remains, so there is no
- * shadow view to send from.
- */
-export function attributeSessionsAcrossDevices<T extends ListedSession & { deviceId: string }>(rows: readonly T[]): T[] {
-  // A Pi header id wins over a path hint. A custom prefix in a copied
-  // filename cannot split two rows with the same real id. Only decode a
-  // path-shaped id on legacy room rows.
-  const keyOf = (row: T): string =>
-    (/\.jsonl$/i.test(row.id) && embeddedSessionIdOf(row.id)) || row.id || embeddedSessionIdOf(row.path || "")
-  const keys = rows.map(keyOf)
-  const claimants = new Map<string, string[]>()
-  rows.forEach((row, index) => {
-    const key = keys[index]
-    if (!key) return
-    const list = claimants.get(key) ?? []
-    if (!list.includes(row.deviceId)) list.push(row.deviceId)
-    claimants.set(key, list)
-  })
-  const owner = new Map<string, string>()
-  for (const [key, devices] of claimants) {
-    if (devices.length < 2) continue
-    const live = rows.find((row, index) => keys[index] === key && row.online && row.openable)
-    owner.set(key, live ? live.deviceId : devices[0])
-  }
-  if (!owner.size) return [...rows]
-  return rows.filter((row, index) => {
-    const winner = owner.get(keys[index])
-    return winner === undefined || row.deviceId === winner
-  })
 }
 
 export function groupListedSessions(rows: ListedSession[], platform?: string | null): { cwd: string; items: ListedSession[] }[] {
@@ -1019,9 +1015,9 @@ export function baseName(cwd: string): string {
   return parts[parts.length - 1] || cwd
 }
 
-function uniqueRows(rows: ListedSession[]): ListedSession[] {
+function uniqueRows(rows: DeviceSession[]): DeviceSession[] {
   const seen = new Set<string>()
-  const out: ListedSession[] = []
+  const out: DeviceSession[] = []
   for (const row of rows) {
     if (!row.id || seen.has(row.id)) continue
     seen.add(row.id)
@@ -1065,7 +1061,7 @@ function sessionGeneration(value: unknown): { clearedAt?: number } {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? { clearedAt: value } : {}
 }
 
-function parseRoom(raw: unknown): RoomInfo {
+export function parseRoom(raw: unknown): RoomInfo {
   const rec = isRecord(raw) ? raw : {}
   const waiting = parseRoomWaiting(rec.waiting)
   const waitingPrompt = parseRoomWaitingPrompt(rec.waitingPrompt)
@@ -1080,6 +1076,7 @@ function parseRoom(raw: unknown): RoomInfo {
     name: typeof rec.name === "string" && rec.name ? rec.name : null,
     firstMessage: typeof rec.firstMessage === "string" && rec.firstMessage ? rec.firstMessage : null,
     ...(firstMessageEnc ? { firstMessageEnc } : {}),
+    ...(rec.requiresSealedContent === true && { requiresSealedContent: true }),
     ...(rec.enc === 1 ? { enc: true } : rec.enc === 0 ? { enc: false } : {}),
     ...(encReason ? { encReason } : {}),
     ...(rec.historyIncomplete === true ? { historyIncomplete: true } : {}),
@@ -1167,7 +1164,7 @@ function parseRoomWaitingPrompt(raw: unknown): RoomWaitingPrompt | null | undefi
 }
 
 
-function parseDevice(raw: unknown): Device | null {
+export function parseDevice(raw: unknown): Device | null {
   if (!isRecord(raw) || typeof raw.id !== "string" || !raw.id) return null
   const projects = Array.isArray(raw.projects) ? raw.projects.filter((item): item is string => typeof item === "string" && !!item) : []
   // P9 B: features sent by relay only while device is online (attach capability intersection); default [] when offline / old relay.
@@ -1187,7 +1184,7 @@ function parseDevice(raw: unknown): Device | null {
     lastAttachAt: typeof raw.lastAttachAt === "number" ? raw.lastAttachAt : null,
     firstSeenAt: typeof raw.firstSeenAt === "number" ? raw.firstSeenAt : null,
     windowExpiresAt: typeof raw.windowExpiresAt === "number" && Number.isFinite(raw.windowExpiresAt) && raw.windowExpiresAt > 0 ? raw.windowExpiresAt : null,
-    auth: raw.auth === "token" || raw.auth === "legacy" || raw.auth === "key" ? raw.auth : null,
+    auth: raw.auth === "token" || raw.auth === "shared" || raw.auth === "key" ? raw.auth : null,
     ...(typeof raw.pairRef === "string" && /^[0-9a-f-]{36}$/.test(raw.pairRef) ? { pairRef: raw.pairRef } : {}),
     ...(typeof raw.keyFp === "string" && raw.keyFp ? { keyFp: raw.keyFp } : {}),
     paired: raw.paired === true || raw.auth === "key",
@@ -1201,6 +1198,10 @@ function parseDevice(raw: unknown): Device | null {
     bridgeOnline: raw.bridgeOnline !== false,
     features,
     ...(typeof raw.libraryRev === "number" && Number.isSafeInteger(raw.libraryRev) && raw.libraryRev > 0 ? { libraryRev: raw.libraryRev } : {}),
+    ...(sessionAccess.is(raw.sessionAccess) && accessRevision.is(raw.accessRevision) && {
+      sessionAccess: raw.sessionAccess, accessRevision: raw.accessRevision,
+    }),
+    ...(typeof raw.requiresSealedContent === "boolean" && { requiresSealedContent: raw.requiresSealedContent }),
     trash: raw.trash === true,
   }
 }
@@ -1270,35 +1271,43 @@ function parseSession(raw: unknown): SessionEntry | null {
   }
 }
 
-function sessionRow(session: SessionEntry, openable: boolean): ListedSession {
+function sessionRow(session: SessionEntry, device: Device): DeviceSession {
   return {
+    deviceId: device.id,
+    ...(device.accessRevision && { accessRevision: device.accessRevision }),
     ...sessionGeneration(session.clearedAt),
+    ...(session.fileRevision && { fileRevision: session.fileRevision }),
+    ...(session.firstMessageEnc && { enc: true }),
     id: session.id,
     title: sessionTitleOf(session),
     firstMessage: session.firstMessage || undefined,
     path: session.path || undefined,
     cwd: session.cwd,
-    online: openable,
+    online: false,
     busy: false,
     viewers: 0,
     messageCount: session.messageCount,
     updatedAt: session.updatedAt,
-    openable,
+    openable: false,
     ...(session.lastModel ? { lastModel: session.lastModel } : {}),
     ...(session.lastThinkingLevel ? { lastThinkingLevel: session.lastThinkingLevel } : {}),
   }
 }
 
-function roomRow(room: RoomInfo, openable: boolean, session?: SessionEntry | null): ListedSession {
+function roomRow(room: RoomInfo, device: Device, session?: SessionEntry): DeviceSession {
+  const openable = device.online && room.online
   return {
+    deviceId: device.id,
+    ...(device.accessRevision && { accessRevision: device.accessRevision }),
     ...sessionGeneration(room.clearedAt ?? session?.clearedAt),
+    ...(session?.id === room.id && session.fileRevision && { fileRevision: session.fileRevision }),
     id: room.id,
     // Rooms first: room.name updates with roster broadcasts and is fresher than manifest entries
     title: sessionTitleOf(room, session),
     firstMessage: session?.firstMessage || room.firstMessage || undefined,
     path: session?.path || undefined,
     cwd: room.cwd || "",
-    online: openable && room.online,
+    online: openable,
     busy: room.busy,
     viewers: room.viewers,
     // P5 G3: fall back room message count / time to matching manifest row (session file) and room activity time, picking the newer;
@@ -1327,17 +1336,23 @@ export function roomActivityAt(room: Pick<RoomInfo, "eventAt" | "lastActivity">)
   return room.eventAt !== undefined ? room.eventAt : room.lastActivity || 0
 }
 
-/** Local wall-clock "HH:MM" (24h), or "HH:MM:SS" with seconds, for a ms-epoch timestamp. */
-function startTimeLabelOf(ms: number, seconds = false): string {
+/** Local wall-clock time with seconds, for a millisecond timestamp. */
+function startTimeLabelOf(ms: number): string {
   const date = new Date(ms)
   const minute = `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`
-  return seconds ? `${minute}:${String(date.getSeconds()).padStart(2, "0")}` : minute
+  return `${minute}:${String(date.getSeconds()).padStart(2, "0")}`
 }
 
 /** Short disambiguator for same-name sessions starting in the same second: trailing alphanumerics of id (UUIDv7 prefixes sort by time so nearly identical), growing from 4 chars until unique. */
 function shortCodesOf(ids: readonly string[]): string[] {
   const tails = ids.map((id) => id.replace(/[^0-9a-z]/gi, "").toLowerCase())
-  const longest = Math.max(0, ...tails.map((tail) => tail.length))
+  // Distinct IDs can normalize to the same suffix. Use a stable ordinal
+  // for that group so even punctuation-only IDs remain distinguishable.
+  if (new Set(tails).size < ids.length || tails.includes("")) {
+    const rank = new Map([...ids].sort().map((id, i) => [id, String(i + 1)]))
+    return ids.map(id => rank.get(id)!)
+  }
+  const longest = tails.reduce((size, tail) => Math.max(size, tail.length), 0)
   for (let size = 4; size < longest; size += 1) {
     const codes = tails.map((tail) => tail.slice(-size))
     if (new Set(codes).size === codes.length) return codes
@@ -1359,38 +1374,49 @@ function shortCodesOf(ids: readonly string[]): string[] {
  * get a short code from the id tail. Only rows backed by an online room
  * that carried createdAt take part; every other row keeps its exact title.
  */
-function disambiguateLiveRowTitles(rows: ListedSession[], liveRoomIds: ReadonlySet<string>, platform?: string | null): ListedSession[] {
-  const groups = new Map<string, ListedSession[]>()
+function disambiguateLiveRowTitles(rows: DeviceSession[], liveRoomIds: ReadonlySet<string>, platform?: string | null): DeviceSession[] {
+  if (liveRoomIds.size < 2) return rows
+  // Most titles are unique. Normalize workspace paths only on collision
+  // and keep the two fields separate, including on case-insensitive hosts.
+  const titles = new Map<string, ListedSession | ListedSession[]>()
   for (const row of rows) {
     if (row.createdAt === undefined || !liveRoomIds.has(row.id)) continue
-    const key = `${pathKeyOf(row.cwd, platform)}${row.title}`
-    const list = groups.get(key)
-    if (list) list.push(row)
-    else groups.set(key, [row])
+    const prior = titles.get(row.title)
+    if (!prior) titles.set(row.title, row)
+    else if (Array.isArray(prior)) prior.push(row)
+    else titles.set(row.title, [prior, row])
   }
   const suffixById = new Map<string, string>()
-  const countsOf = (labels: readonly string[]) => {
-    const counts = new Map<string, number>()
-    for (const label of labels) counts.set(label, (counts.get(label) ?? 0) + 1)
-    return counts
-  }
-  for (const list of groups.values()) {
-    if (list.length < 2) continue
-    const minutes = list.map((row) => startTimeLabelOf(row.createdAt as number))
-    const seconds = list.map((row) => startTimeLabelOf(row.createdAt as number, true))
-    const minuteCounts = countsOf(minutes)
-    const codeById = new Map<string, string>()
-    for (const [second, count] of countsOf(seconds)) {
-      if (count < 2) continue
-      const same = list.filter((_, index) => seconds[index] === second)
-      const codes = shortCodesOf(same.map((row) => row.id))
-      same.forEach((row, index) => codeById.set(row.id, codes[index]))
+  for (const matches of titles.values()) {
+    if (!Array.isArray(matches)) continue
+    const folders = new Map<string, ListedSession[]>()
+    for (const row of matches) {
+      const key = pathKeyOf(row.cwd, platform)
+      const list = folders.get(key)
+      if (list) list.push(row)
+      else folders.set(key, [row])
     }
-    list.forEach((row, index) => {
-      const code = codeById.get(row.id)
-      if ((minuteCounts.get(minutes[index]) as number) < 2) suffixById.set(row.id, ` · ${minutes[index]}`)
-      else suffixById.set(row.id, code ? ` · ${seconds[index]} · ${code}` : ` · ${seconds[index]}`)
-    })
+    for (const list of folders.values()) {
+      if (list.length < 2) continue
+      const minuteCounts = new Map<string, number>()
+      const bySecond = new Map<string, string[]>()
+      for (const row of list) {
+        const second = startTimeLabelOf(row.createdAt!)
+        const minute = second.slice(0, 5)
+        minuteCounts.set(minute, (minuteCounts.get(minute) ?? 0) + 1)
+        const ids = bySecond.get(second)
+        if (ids) ids.push(row.id)
+        else bySecond.set(second, [row.id])
+      }
+      for (const [second, ids] of bySecond) {
+        const minute = second.slice(0, 5)
+        if (ids.length === 1) suffixById.set(ids[0], ` · ${minuteCounts.get(minute) === 1 ? minute : second}`)
+        else {
+          const codes = shortCodesOf(ids)
+          ids.forEach((id, i) => suffixById.set(id, ` · ${second} · ${codes[i]}`))
+        }
+      }
+    }
   }
   if (!suffixById.size) return rows
   return rows.map((row) => {

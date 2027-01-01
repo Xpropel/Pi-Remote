@@ -62,19 +62,14 @@ test("session directory: collects only jsonl files inside subdirectories", () =>
   assert.deepEqual(files, [path.join(child, "a.jsonl")]);
 });
 
-test("relay sanitize: drops invalid roles and rejects oversized body", () => {
-  const ok = sanitizeArchive({
-    id: "s1",
-    messages: [
-      { role: "user", text: "hello", timestamp: 1 },
-      { role: "toolResult", text: "skip" },
-      { role: "assistant", text: "  " },
-    ],
-  });
-  assert.equal(ok.messages.length, 1);
-  assert.equal(ok.messages[0].text, "hello");
-  const clipped = sanitizeArchive({ id: "s2", messages: [{ role: "user", text: "x".repeat(9000) }] });
-  assert.equal(clipped.messages[0].text.length, 8000);
+test("relay accepts only the closed preview shape and rejects oversized bodies", () => {
+  const message = { id: "entry", role: "user", text: "hello", timestamp: 1 };
+  const page = { id: "s1", messages: [message] };
+  assert.deepEqual(sanitizeArchive(page), page);
+  for (const invalid of [
+    { ...message, role: "toolResult" }, { ...message, id: 9 }, { ...message, timestamp: -1 },
+    { ...message, timestamp: 2.5 }, { ...message, secret: "not allowed" },
+  ]) assert.equal(sanitizeArchive({ ...page, messages: [invalid] }), null);
   const huge = sanitizeArchive({
     id: "s3",
     messages: Array.from({ length: 40 }, (_, i) => ({ role: "user", text: "x".repeat(8000), id: String(i) })),

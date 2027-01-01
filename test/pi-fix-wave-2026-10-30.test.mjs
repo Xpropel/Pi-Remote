@@ -100,9 +100,19 @@ test("F3: the new-session page snapshots known rooms so a room switch cannot ste
 
 /* ------------------------------------------------------------------ F1 -- */
 
-test("F1: settings pages remember the current tab across shell remounts", () => {
-  assert.match(read("ui/src/pi/settings/SettingsPage.tsx"), /lastSettingsPage/)
-  assert.match(read("ui/src/pi/settings/mobile/MobileSettingsPage.tsx"), /lastMobileSettingsPage/)
+test("F1: settings pages remember their own tab across shell remounts", async () => {
+  const pages = await import("../ui/src/pi/settings/rememberPage.ts")
+  pages.rememberSettingsPage("privacy")
+  pages.rememberMobileSettingsPage("interaction")
+  assert.equal(pages.getRememberedSettingsPage(), "privacy")
+  assert.equal(pages.getRememberedMobileSettingsPage(), "interaction")
+  pages.rememberMobileSettingsPage("unknown")
+  assert.equal(pages.getRememberedMobileSettingsPage(), "index")
+  assert.equal(pages.getRememberedSettingsPage(), "privacy")
+  assert.match(read("ui/src/pi/settings/SettingsPage.tsx"), /rememberSettingsPage\(next\)/)
+  const mobile = read("ui/src/pi/settings/mobile/MobileSettingsPage.tsx")
+  assert.match(mobile, /rememberMobileSettingsPage\(next\)/)
+  assert.ok(mobile.includes('page ?? initialPage ?? getRememberedMobileSettingsPage() ?? "index"'))
 })
 
 /* ------------------------------------------------------------------ F4 -- */
@@ -196,17 +206,23 @@ test("F7: both selects render optgroup headers", () => {
 
 /* ------------------------------------------------------------- A3-F2/F3 -- */
 
-test("A3-F2: the viewer-list read waits out the identity reconnect instead of failing instantly", () => {
+test("A3-F2: viewer management is unavailable until the current identity reconnects", () => {
   const relay = read("ui/src/relay/useRelay.ts")
   assert.match(relay, /Key login was rejected by the relay service\. Unable to read the viewer roster/)
-  assert.match(relay, /Browser is offline\. Unable to read the viewer roster/)
+  assert.match(relay, /await dataClient\.query\("viewers\.list", \{ \.\.\.viewerScope\(\)/)
+  assert.match(relay, /dataClient\.retireViewerReads\(\)/)
+  assert.match(relay, /viewerGrant\.mode !== "offline"/)
+  assert.match(relay, /if \(!viewerCurrent\(\)\) throw new RelayError\("offline"/)
 })
 
 test("A3-F3: waiting-for-ACK copy is honest and the devices section re-reads on identity changes", () => {
   const logic = read("ui/src/pi/settings/pages/identityLogic.ts")
   assert.doesNotMatch(logic, /just keep connected and wait/i)
-  assert.match(logic, /delivery time is uncertain/)
-  assert.match(read("ui/src/relay/useRelay.ts"), /ackAskAtRef/)
+  assert.match(logic, /Bring a trusted computer.*online or restore a backup/)
+  const source = read("ui/src/relay/useRelay.ts")
+  assert.doesNotMatch(source, /ackAskAtRef/)
+  assert.equal(source.split("contentKeyRequestFrame()").length - 1, 1, "one request per authenticated connection")
+  assert.doesNotMatch(read("ui/src/relay/useRelayCrypto.ts"), /contentKeyRequestFrame/, "room changes cannot restart delivery")
   assert.match(read("ui/src/pi/settings/pages/IdentitySection.tsx"), /identitySignal/)
 })
 
@@ -266,6 +282,36 @@ test("identity ready state: re-register and forget actions are offered alongside
 test("inbox surface: desktop and phone route the inbox view and feed the sidebar row", () => {
   assert.match(read("ui/src/pi/containers/DesktopApp.tsx"), /<InboxContainer/)
   assert.match(read("ui/src/pi/containers/PhoneApp.tsx"), /<MobileInboxPage/)
-  assert.match(read("ui/src/pi/containers/CursorUnifiedSidebar.tsx"), /inboxCount/)
-  assert.match(read("ui/src/pi/mobile/useMobileSidebarData.ts"), /inboxCount/)
+  assert.match(read("ui/src/pi/containers/CursorUnifiedSidebar.tsx"), /useSessionSidebar/)
+  assert.match(read("ui/src/pi/mobile/useMobileSidebarData.ts"), /useSessionSidebar/)
+  assert.match(read("ui/src/pi/hooks/useSessionSidebar.ts"), /inboxCount: inbox\.length/)
+})
+
+test("one folder menu sort preserves scope, newest spelling and the five most recent entries", () => {
+  const pc = {
+    platform: "windows", projects: ["C:\\Fixed", "C:\\Work\\Gone"], browseRoots: ["C:\\Work"],
+  }
+  const sessions = [
+    "C:\\Work\\gone\\", "C:\\Workspace\\other", "C:\\WORK\\ONE", "c:/work/one/",
+    "C:\\Work\\two", "C:\\Work\\three", "C:\\Work\\four", "C:\\Work\\five", "C:\\Work\\six",
+  ].map((cwd, i) => ({ cwd, updatedAt: 100 - i }))
+  const frozen = sessions.map(x => ({ ...x }))
+  const excluded = new Set(["c:/work/gone"])
+  const { recent, knownFolders } = folderBrowser.folderMenuOf(pc, sessions, excluded)
+  assert.deepEqual(recent, ["C:\\WORK\\ONE", "C:\\Work\\two", "C:\\Work\\three", "C:\\Work\\four", "C:\\Work\\five"])
+  assert.deepEqual(knownFolders, ["C:\\Fixed", ...recent, "C:\\Work\\six"])
+  assert.deepEqual(sessions, frozen)
+})
+
+test("large project histories keep Linux case distinctions and exclude every busy folder", () => {
+  const projects = Array.from({ length: 3000 }, (_, i) => "/work/" + i)
+  const pc = { ...device, projects, browseRoots: ["/src"], platform: "linux" }
+  const sessions = projects.map((cwd, i) => ({ cwd, updatedAt: i }))
+  const rooms = projects.slice(1).map(cwd => ({ deviceId: pc.id, cwd, online: true, lastActivity: 42 }))
+  assert.equal(newSession.newSessionDefaultsOf({
+    selectedDeviceId: pc.id, devices: [pc], rooms, sessionsByDevice: { [pc.id]: sessions },
+  }).folder, "/work/0")
+  assert.deepEqual(newSession.recentFoldersOf([
+    { cwd: "/src/Area", updatedAt: 5 }, { cwd: "/src/area", updatedAt: 10 }, { cwd: "/src/Area/", updatedAt: 12 },
+  ], pc), ["/src/Area/", "/src/area"])
 })

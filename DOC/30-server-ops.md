@@ -1,180 +1,114 @@
-# Server-Side Detailed Design: Cloud Deployment and Operations (Ubuntu 24.04 · Single Host, No Docker)
+# Run a private personal relay on Linux
 
-> Scope: cloud server infrastructure and operations (Node runtime, systemd, data directories, deployment, backups, security).
-> Boundary with application logic: see `DOC/10-relay-backend.md` for `relay/*.js` internals; this document covers only how to run it reliably, long-term, and with clean rollbacks.
-> Shared conventions for frames and commands are in `DOC/50-protocol-delta.md`. Topology: relay and web share port 7002.
+This guide is for one personal account using a separate server. If Pi runs on the same computer as your viewer, start with [personal setup](../README.md#personal-setup-on-this-computer). A [private team](90-private-team-mode.md) uses separate membership, storage and services. Docker users can follow [the Compose guide](../deploy/docker/README.md).
 
-## 1. Target Topology
+## 1. Plan access
 
-```
-Internet
-   │  7002 (viewer: web page + WS) <- phone / desktop browsers
-   │  7001 (local: **binds 127.0.0.1 by default**; exposing publicly requires PI_REMOTE_LOCAL_HOST=0.0.0.0 or an SSH tunnel)
-   │        <- attach command and pi extensions on home/office devices
-   ▼
-<your-server-ip> (Ubuntu 24.04)
-   systemd: pi-remote.service    WorkingDirectory=/opt/pi-remote/app
-   ├── relay/*.js (entry point server.js; remaining modules split by responsibility) + relay/protocol.json
-   ├── web/         (frontend build artifacts, served statically by relay on port 7002)
-   └── data/
-       ├── accounts/index.jsonl + accounts/<account>/...  [only persisted data: index, KB-scale]
-       └── rooms/*.jsonl                                  [legacy transcript storage: stopped by default, expires in 30d]
+The Pi extension and attach launcher initiate outbound WebSocket connections to the computer port, normally `7001`. Browsers and phones load the viewer and use its WebSocket on `7002`. Both default to loopback. Do not expose these raw listeners to the public internet. The viewer can send prompts to a tool-enabled Pi process.
+
+For a separate computer, forward both ports through a trusted SSH alias. Run this on the computer hosting Pi.
+
+```sh
+ssh -N -L 127.0.0.1:7001:127.0.0.1:7001 -L 127.0.0.1:7002:127.0.0.1:7002 private-relay
 ```
 
-Security group allows only inbound 7001/7002; SSH (22) is restricted to trusted IPs (or keys).
+Use `ws://127.0.0.1:7001` for the launcher and `http://127.0.0.1:7002` on that computer. For phones, use a private HTTPS endpoint such as Tailscale Serve that proxies the viewer port and supports WebSocket upgrades. Leave the computer port private. See [network options](../deploy/README.md#1-system-topology).
 
-## 2. Runtime and Directories
+## 2. Install a fresh server
 
-| Item | Value |
-|---|---|
-| Node | `/opt/pi-remote/bin/node` (v22 LTS, installed via npmmirror) |
-| Code | `/opt/pi-remote/app/` (`relay/` + `web/` + `package.json` + `node_modules`) |
-| Data | `/opt/pi-remote/app/data/` |
-| Logs | journald (`journalctl -u pi-remote.service`) + app `logs/` directory |
-| Unit | `/etc/systemd/system/pi-remote.service` (+ drop-in override for tokens) |
+Use a trusted **relay** release ZIP with prebuilt `web/` assets, Node.js 22.18 or newer and npm. Install the runtime using a trusted package source and verify `node --version`. The service needs a stable absolute Node path outside a personal home directory. The [unit](../deploy/pi-remote.service) uses `/usr/local/bin/node`. Adjust it if the system package supplies `/usr/bin/node`.
 
-## 3. systemd Unit (with Token Isolation)
+These examples assume a new systemd machine with `useradd`, `install`, `unzip` and `curl`. Run setup as a system administrator. Keep local credentials, private projects and archives outside the release staging directory.
 
-`/etc/systemd/system/pi-remote.service`:
+1. Extract `Pi-Remote-relay-v<version>.zip` into a new private staging directory as an ordinary user. Change to the directory containing `package-lock.json` and run `npm ci --omit=dev --ignore-scripts`. The relay ZIP already contains the viewer.
+2. Compare `command -v node` with `ExecStart` in `deploy/pi-remote.service`. Check the absolute runtime path and adjust the staged unit if necessary.
+3. Run the following block from the clean staging directory. It checks the required files and stops if it finds an existing application or service definition. For a running service, use the [update procedure](../deploy/README.md#4-updating-an-existing-installation).
 
-```ini
-[Unit]
-Description=pi-remote relay (viewer page and local channel)
-After=network.target
-
-[Service]
-Type=simple
-WorkingDirectory=/opt/pi-remote/app
-ExecStart=/usr/local/bin/node relay/server.js
-Restart=on-failure
-RestartSec=2
-Environment=NODE_ENV=production
-# Keep tokens out of the repo: load via drop-in / env file (see below)
-EnvironmentFile=-/etc/pi-remote.env
-
-[Install]
-WantedBy=multi-user.target
+```sh
+(
+  set -eu
+  app=/opt/pi-remote/app
+  unit=/etc/systemd/system/pi-remote.service
+  for file in package-lock.json relay/server.js deploy/pi-remote.service web/index.html node_modules/ws/package.json; do
+    if [ ! -s "$file" ]; then
+      printf 'Missing %s in the staged release.\n' "$file" >&2
+      exit 1
+    fi
+  done
+  for target in "$app" "$unit"; do
+    if sudo test -e "$target" || sudo test -L "$target"; then
+      printf 'Existing installation at %s. Use the update procedure.\n' "$target" >&2
+      exit 1
+    fi
+  done
+  getent passwd pi-remote >/dev/null || sudo useradd --system --user-group \
+    --home-dir "$app" --no-create-home --shell /usr/sbin/nologin pi-remote
+  sudo mkdir -p -m 0755 /opt/pi-remote
+  sudo mkdir -m 0755 "$app"
+  sudo cp -R --no-preserve=ownership . "$app/"
+  sudo install -d -m 0700 -o pi-remote -g pi-remote \
+    "$app/data" "$app/data/accounts" "$app/data/rooms" "$app/logs"
+  sudo install -m 0644 deploy/pi-remote.service "$unit"
+)
 ```
 
-`/etc/pi-remote.env` (**stored only on the server**, mode `600`, never committed):
+Stop on any error. If the archive unpacked with restrictive modes, grant the service group read and traversal access to the clean release files and dependencies. Check the service user can read the entry points and that it cannot edit code. Keep private data and credentials out of any recursive permission change.
 
-```
-PI_REMOTE_LOCAL_TOKEN=<real localToken>
-PI_REMOTE_VIEWER_TOKEN=<real viewerToken>
-# PI_REMOTE_PERSIST_TRANSCRIPTS unset = stop persisting transcripts (default)
-# PI_REMOTE_ALLOW_LEGACY_LOCAL unset = still accept shared localToken on 7001 during migration;
-#   once every device is paired (all auth values in the web roster are "token"), set to 0 so 7001 accepts device tokens only
-```
+## 3. Set credentials and start
 
-- **Critical prerequisite** for this change: once the extension shifts from "always connected" to "window-gated", the server must already load tokens from env (as designed here), otherwise everything disconnects the moment step 1 ships.
-- Permissions: `chmod 600 /etc/pi-remote.env`; apply with `systemctl daemon-reload && systemctl restart pi-remote.service`.
+Create `/etc/pi-remote.env` with owner `root` and mode `0600`. Store three independently generated random values for `PI_REMOTE_LOCAL_TOKEN`, `PI_REMOTE_VIEWER_TOKEN` and `PI_REMOTE_ADMIN_TOKEN`. Use at least 16 characters each. Keep a private recovery copy. See [credential roles and stricter approval options](../deploy/README.md#21-sign-in-and-administration). Leave the Pi provider configuration on the Pi computer.
 
-## 4. Deployment
+The server listens privately by default. Check previous environment overrides before starting. To use a custom storage location, configure both directory paths and the matching systemd `ReadWritePaths` override. Use the same service user for maintenance.
 
-### 4.1 Initial Cloud Setup
-
-1. Install Node (via npmmirror, per existing steps in README / deploy README).
-2. Upload project -> `npm install --registry=https://npmmirror.com ws dotenv`.
-3. Install unit + `/etc/pi-remote.env` + `daemon-reload` + `enable --now`.
-4. Open 7001/7002 in security group; verify `curl 127.0.0.1:7002/` returns 200.
-5. Deploy web (`deploy-web.ps1`, see §4.3).
-
-### 4.2 Everyday Trio (Run from Local PowerShell)
-
-| Change | Command | Notes |
-|---|---|---|
-| Extension `extension/**` | `deploy\sync-extension.ps1` | Local sync + MD5; **never touches the server**; restart pi to apply |
-| Relay `relay/**` (incl. new `index.js`) | `deploy\deploy-relay.ps1 -Server "root@<IP>"` | Validates systemd unit (without tokens) -> uploads to `relay.new/` -> verifies MD5 -> swaps `relay/` (preserves non-code files like `config.json`, keeping the prior version in `relay.cur/`) -> `systemctl restart` -> checks loopback 7002 returns 200 -> rotates `relay.cur/` to `relay.prev/` (and prior to `relay.prev.1/`) only after confirmation |
-| Frontend `ui/src/**` | `deploy\deploy-web.ps1 -Server "root@<IP>" -ViewerBase "http://<IP>:7002"` | Builds locally -> tars -> uploads and extracts into `web.next/`, then atomically replaces `web/` (no mixed old/new assets mid-deploy) -> checks `/` and `/favicon.svg` return 200 |
-
-> `deploy-relay.ps1` must **also upload `relay/index.js`** (new backend file); existing MD5 / restart / loopback verification stays the same.
-
-### 4.3 Deployment Order (Aligned with Rollout Phases)
-
-- Step 0: deploy relay (with `index.js`) first -> then deploy extension (manifest reporting) -> `data/accounts/admin/...` appears automatically.
-- Step 1: verify `/etc/pi-remote.env` is in place -> then deploy gated extension + `attach` command; **run `attach` locally once** before declaring completion.
-- Always: server first, local second (token consistency rule).
-
-## 5. Data and Migration
-
-| Directory | Contents | Policy |
-|---|---|---|
-| `data/accounts/` | Index (account / device / session manifest); `<account>/device-tokens.jsonl` stores device token SHA-256 hashes (mode `600`, no plaintext tokens) | **Never expires** (KB-scale); preserved across deploys and restarts. Deleting the token file forces all devices to re-pair |
-| `data/rooms/` | Legacy transcript jsonl | Writes stopped by default (`PI_REMOTE_PERSIST_TRANSCRIPTS` unset); `retentionDays=30` expires them naturally; legacy room IDs stay subscribable meanwhile (read-only until expired) |
-| `logs/` | App logs | logrotate (10MB x 5) |
-
-**Zero manual migration**: the first window connection after upgrade writes that device's manifest into the index; legacy files age out naturally.
-
-## 6. Token Management (Rotation Flow, Server-Led)
-
-1. Server: edit both values in `/etc/pi-remote.env` -> `daemon-reload` -> `restart`.
-2. Local: update `PI_REMOTE_TOKEN` in `.env` -> restart pi / re-run `attach`.
-3. Viewer: all logged-in browsers must **re-enter the token** (stale `localStorage` value fails auth and clears automatically).
-4. Order is always **server first, local second**; reverse for rollback.
-
-Device tokens (protocol v4 `device.token`) do not follow the rotation flow above: click "Add device" in the web UI to generate a one-time pairing code, then run `attach --pair` locally to exchange it for a token; if a device is lost or a token leaks, revoke it in the web UI (`device_revoke`) or re-pair it (old tokens are revoked automatically). Either action immediately disconnects the device's window and extension connections using the old token.
-
-## 7. Backup and Restore
-
-| Target | Frequency | Method | Restore |
-|---|---|---|---|
-| `data/accounts/` | Daily (cron tar) | `tar czf /opt/backups/accounts-$(date +%F).tgz -C /opt/pi-remote/app/data accounts` | Run `systemctl stop pi-remote` first, extract back into `data/`, then start. Because the relay caches roster, manifests, and tokens in memory, live extraction is invisible to it and subsequent writes can overwrite restored files |
-| `/etc/pi-remote.env` | After every change | Save manually off-host (password manager) | Write back + restart |
-| `relay/*.js` + `deploy/*.ps1` | Via git | Repository is the backup | Redeploy |
-| Chat transcripts | **Not backed up** | Content lives only on the local device in its own session files | — |
-
-Keep 7 days of backups; do not back up `data/rooms` (legacy transitional data, safe to drop).
-
-## 8. Monitoring and Ops Commands
-
-```bash
-systemctl status pi-remote.service        # Status
-systemctl restart pi-remote.service       # Restart
-journalctl -u pi-remote.service -f        # Live logs
-ss -ltnp | grep 700                       # Listening ports
-du -sh /opt/pi-remote/app/data/*          # Disk usage (accounts should be KB-scale)
-ls /opt/pi-remote/app/data/accounts/admin/devices.jsonl   # Roster existence
+```sh
+sudo systemd-analyze verify /etc/systemd/system/pi-remote.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now pi-remote.service
+sudo systemctl status pi-remote.service --no-pager
+curl --fail http://127.0.0.1:7002/healthz
 ```
 
-Health check: `curl -s http://127.0.0.1:7002/healthz` -> `{"ok":true,"proto":4,"version":…,"uptimeSec":…,"rooms":{"online":…,"total":…},"devices":{"online":…,"total":…},"viewers":…}`. No token needed; returns only counts and version (`RELAY_VERSION` in `relay/wire.js`) with no room names, paths, or device names. The deploy script's loopback check inspects the body: during deploy, `proto` must match the uploaded protocol version (older relays return the 200 homepage for every path, so status code alone cannot distinguish old from new); only when rolling back to an older version without `/healthz` does it fall back to checking `GET /` for 200.
+The health response should have `ok: true` and `proto: 5`. Check the listener addresses with `ss -ltn`. A successful health check does not establish that a computer, a project or a model is ready.
 
-Files under `data/accounts/` are cached in full in memory by the relay (write-through): editing or replacing them at runtime has no effect until restart.
+## 4. Commission the computer and viewer
 
-Troubleshooting matrix:
+1. Open the private viewer URL. Choose **Personal** and sign in with the viewer credential. Use the administrator credential only for explicit privileged actions.
+2. Install the matching device archive or checkout on the computer with Pi. Verify Pi can already reply locally. With the private channel reachable, choose **Add device** in the viewer. Use the displayed pairing command on the target computer. Point it to the private computer channel if needed.
+3. Open Pi in one authorized project. Check that its name appears once under the correct computer. Check the project list and tool approval policy. Send one short message and reload the viewer. Confirm one reply in the original session.
+4. Restart the relay and reopen the saved session catalog before reconnecting the computer. A saved directory entry does not guarantee a full transcript. Keep the original Pi session files.
+5. When all computers have individual credentials, consider `PI_REMOTE_ALLOW_LEGACY_LOCAL=0` to disable shared computer login. Confirm paired access after the change. Keep the local token configured for startup.
 
-| Symptom | Check First |
-|---|---|
-| All viewers dropped | `systemctl status`; whether token changed; `ss` ports |
-| Device registers but is invisible on web | Whether `room_list.devices` contains the `deviceId`; whether `data/accounts/admin/devices.jsonl` has a row |
-| Session manifest is empty | Whether the extension is reporting inside a window (is local `attach` running?); whether `sessions/<deviceId>.jsonl` has rows |
-| Disk usage growing | `data/rooms` still receiving writes (was `PI_REMOTE_PERSIST_TRANSCRIPTS` set?) |
+## 5. Data and recovery
 
-## 9. Rollback
+`data/accounts/` holds registrations, grants, per-computer SQLite catalogs, preferences, scheduling and delivery state. Unencrypted titles, paths, first-message excerpts and scheduled prompts can be sensitive. `data/rooms/` contains the transcript owner marker and any saved segments. Live messages normally stay in memory. `PI_REMOTE_PERSIST_TRANSCRIPTS=1` enables transcript storage. The default room retention is 30 days.
 
-| What to Roll Back | Procedure |
-|---|---|
-| Relay code | `deploy-relay.ps1 -Rollback`: restores `relay.cur/` if the current deploy never confirmed success, otherwise restores `relay.prev/` (including `config.json`) -> restart (index format is additively compatible; no data rollback needed) |
-| Web artifacts | Server retains `web-legacy-backup/` (moved on first deploy); copy it back |
-| Config / token | Restore previous values in `/etc/pi-remote.env` -> restart (and revert locally) |
-| Extension | Run `sync-extension.ps1` locally with the previous extension file -> restart pi |
+Before an upgrade, test the ability to restore the **pair** of data directories. Keep the account settings, original Pi sessions and browser identities backed up separately. The example requires the complete matching release and the default storage layout. Use a new destination each time. Replace `SAVED_SHA256` with the fingerprint saved independently during backup.
 
-## 10. Security Boundaries (Server Side)
+```sh
+cd /opt/pi-remote/app
+sudo install -d -m 0700 -o pi-remote -g pi-remote /opt/pi-remote/recovery
+sudo systemctl stop pi-remote.service
+sudo -u pi-remote /usr/local/bin/node deploy/personal.cjs \
+  --backup=/opt/pi-remote/recovery/private-copy --data=/opt/pi-remote/app/data
+sudo -u pi-remote /usr/local/bin/node deploy/personal.cjs \
+  --verify-backup=/opt/pi-remote/recovery/private-copy --expect=SAVED_SHA256
+sudo -u pi-remote /usr/local/bin/node deploy/personal.cjs \
+  --restore-backup=/opt/pi-remote/recovery/private-copy --out=/opt/pi-remote/recovery/rehearsal --expect=SAVED_SHA256
+```
 
-- Port 7001 accepts only `role=local` + device token (or shared `localToken` during migration), plus unauthenticated one-shot `pair` frames, and **listens on loopback by default**; port 7002 accepts only `role=viewer` + `viewerToken`.
-- Connections authenticated with a device token can register windows, rooms, and manifests only for their bound device. During migration, the shared `localToken` can register only devices that have **never been paired**: once `pairedAt` is recorded in the roster (even after token revocation), legacy `device_register` / `room_register` / `session_manifest` always return `device_mismatch`. To end the migration window completely, set `PI_REMOTE_ALLOW_LEGACY_LOCAL=0`.
-- Re-pairing an existing device requires presenting the old device token alongside the code (`attach --pair` automatically includes the old token from `.env`); a pairing code alone cannot take over a known `deviceId`.
-- Pairing codes exist only in relay memory, expire in 10 minutes, and are single-use; 10 failed pairing attempts from the same source within 1 minute block that source for 1 minute while other sources continue unaffected. The source is the peer IP (IPv6 grouped by `/64`); behind a local reverse proxy (Caddy) in front of 7001, it uses the last hop of `X-Forwarded-For` — if the proxy is not local, every device appears as the proxy's single source. `"Pairing failed"` log lines include the source so you can block IPs at the security group.
-- Over plaintext WS, `viewerToken` can be sniffed, and possessing it allows sending prompts to tool-enabled pi processes (equivalent to remote code execution): use over a private network/tunnel or terminate TLS with Caddy (recipe in `deploy/README.md` §1.1).
-- File ownership: code under `/opt/pi-remote/app` is owned by `root`; only `data/` and `logs/` are owned by `pi-remote`, so a compromised relay cannot modify its own code for persistence. The systemd unit sets `UMask=0077`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `NoNewPrivileges`, and `ReadWritePaths` restricted to `data/` and `logs/`; deploy scripts ensure legacy index files are readable by the service owner.
-- No file upload, download, or arbitrary path APIs; relay never touches model keys.
-- Index files hold only device names, directories, and session metadata (no chat transcripts); leaking the database does not expose conversation content.
-- TLS upgrade path: once a domain is ready, put Caddy in front to terminate `wss` (zero changes to relay or UI).
+A rehearsal leaves the installed data unchanged. Restart the original with `sudo systemctl start pi-remote.service` when ready. For actual recovery, first review [switching directories and rollback](../deploy/README.md#7-backups). Keep automatic attach stopped and the relay isolated until you have reviewed revoked registrations, pending prompts and scheduled messages. Protect the archive as private data. Copy a verified backup off the server with timestamps and hidden files intact.
 
-## 11. Acceptance Checklist (Server Side)
+## 6. Updates and troubleshooting
 
-1. Unit installed and `enable --now`; `/etc/pi-remote.env` is mode `600` and tokens work (`auth` passes).
-2. `deploy-relay.ps1` (including `index.js`) -> MD5 matches, loopback 7002 returns 200 after restart, legacy rooms still subscribable.
-3. `deploy-web.ps1` -> `/` and favicon return 200.
-4. After a real window connects: `data/accounts/admin-<hash>/devices.jsonl` and `sessions/<deviceId>.jsonl` appear and stay KB-scale (directory name carries the account hash, not literal `admin`).
-5. Backup cron installed; one restore drill completed (extract -> query API works).
-6. `data/rooms` stops growing (two-day `du` comparison).
+Personal protocol 5 requires matching relay, viewer and computer components. Use the [update procedures](../deploy/README.md#4-updating-an-existing-installation). The relay installer checks the server’s loopback viewer on the configured port, which defaults to 7002. If you use a custom unit layout or a viewer that cannot accept loopback connections, check the deployment plan against your local configuration. Do not start an older executable against upgraded data without verifying compatibility.
+
+| Symptom | First checks |
+| --- | --- |
+| The service exits | Check `journalctl -u pi-remote.service -n 50` privately. Verify Node, dependencies, credential lengths, directory ownership and existing writers. |
+| No phone connection after an upgrade | Confirm the private HTTPS endpoint, bind address, host firewall and viewer port. An omitted viewer address now keeps access on loopback. |
+| The computer is offline | Check the computer channel, pairing state and `node deploy/attach.cjs --doctor` on that computer. |
+| A session is missing | Check the authorized project and Pi history folder. Inspect the original in Pi. A fresh computer scan may be needed after a sharing change. |
+| Registration or database checks fail | Retain the entire stopped data tree including any pending journals. Follow [registration recovery](../deploy/README.md#registration-recovery). Never delete individual rows to get a passing check. |
+| Delivery or storage is delayed | Check disk capacity and permissions. Confirm the message in Pi before resending. Preserve unsaved work until storage recovers. |
+
+Treat service logs and configuration as private. Share redacted diagnostics only.

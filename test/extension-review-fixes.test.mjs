@@ -9,6 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createJiti } from "jiti";
+import usage from "../deploy/lib/attach-usage.cjs";
 
 process.env.PI_REMOTE_LOG = path.join(os.tmpdir(), "pi-remote-extension-review-fixes-test.log");
 process.env.PI_REMOTE_TOKEN = "";
@@ -28,6 +29,10 @@ function makeBridge({ idle = false, abort } = {}) {
   bridge.pi = {
     sendUserMessage: (content, opts) => {
       delivered.push({ content, opts });
+      if (typeof content === "string") {
+        bridge.noteQueuedInput({ type: "input", text: content, source: "extension" });
+        bridge.trackDelivery({ type: "before_agent_start", prompt: content });
+      }
       return Promise.resolve();
     },
   };
@@ -101,7 +106,7 @@ test("M-2: keeps waiting past 10m while pi is busy and confirms delivery once co
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const { bridge, sent } = makeBridge({ idle: false });
   try {
-    bridge.watchDelivery("message in long turn", "c-long");
+    bridge.deliverText("message in long turn", "followUp", [], "c-long");
     // 10m + 15s: old code timed out at 10m even while still busy
     t.mock.timers.tick(10 * 60 * 1000 + 15000);
     assert.equal(bridge.pendingDeliveries.length, 1, "still busy: must keep waiting");
@@ -127,10 +132,11 @@ test("M-2: times out only when pi is idle and total wait exceeded without consum
 
     setIdle(true);
     t.mock.timers.tick(15000);
-    assert.equal(bridge.pendingDeliveries.length, 0, "idle and past total wait: fail with timeout");
-    const timeouts = failed(sent).filter((e) => e.cid === "c-idle");
-    assert.equal(timeouts.length, 1);
-    assert.equal(timeouts[0].code, "timeout");
+    assert.equal(bridge.pendingDeliveries.length, 0, "the idle confirmation window has ended");
+    const unknown = events(sent, "remote_message_unknown").filter(e => e.cid === "c-idle");
+    assert.equal(unknown.length, 1);
+    assert.deepEqual(Object.keys(unknown[0]).sort(), ["at", "cid", "type"]);
+    assert.equal(failed(sent).length, 0, "no confirmation is not a request rejection");
   } finally {
     for (const p of bridge.pendingDeliveries.splice(0)) clearTimeout(p.timer);
   }
@@ -176,7 +182,7 @@ test("L-1: usage scan streams .jsonl files instead of calling readFileSync on th
       return original.call(fs, file, ...args);
     };
     try {
-      const { snapshot, diagnostics } = await ext.usageScanSnapshot({
+      const { snapshot, diagnostics } = await usage.usageScanSnapshot({ deviceId: "logs",
         sessionRoot: root,
         cachePath: path.join(root, "cache.json"),
         useCache: false,
@@ -212,7 +218,7 @@ test("L-1 addendum: skipping a file over maxFileBytes sets coverage.truncated=tr
     lines("big", [sessionRow(), msg("assistant", SESSION_DAY + 2000, { usage: usageOf(999) })]);
     fs.appendFileSync(path.join(dir, "big.jsonl"), "x".repeat(4096));
 
-    const { snapshot, diagnostics } = await ext.usageScanSnapshot({
+    const { snapshot, diagnostics } = await usage.usageScanSnapshot({ deviceId: "logs",
       sessionRoot: root,
       cachePath: path.join(root, "cache.json"),
       useCache: false,
@@ -257,13 +263,14 @@ test("usage walk cap sets truncated only when extra .jsonl files exist, ignoring
       return out;
     };
     try {
-      const first = await ext.usageScanSnapshot({ sessionRoot: root, cachePath: path.join(root, "c.json"), useCache: false, now: SESSION_DAY + 86_400_000, maxFiles: 2 });
+      const first = await usage.usageScanSnapshot({ deviceId: "logs", sessionRoot: root, cachePath: path.join(root, "c.json"), useCache: false, now: SESSION_DAY + 86_400_000, maxFiles: 2 });
       assert.equal(first.snapshot.coverage.files, 2);
       assert.equal(first.snapshot.coverage.truncated, false, "2 sessions + 1 log file: nothing dropped, do not truncate");
 
       writeSession("c");
-      const second = await ext.usageScanSnapshot({ sessionRoot: root, cachePath: path.join(root, "c.json"), useCache: false, now: SESSION_DAY + 86_400_000, maxFiles: 2 });
-      assert.equal(second.snapshot.coverage.files, 2);
+      const second = await usage.usageScanSnapshot({ deviceId: "logs", sessionRoot: root, cachePath: path.join(root, "c.json"), useCache: false, now: SESSION_DAY + 86_400_000, maxFiles: 2 });
+      assert.equal(second.snapshot.coverage.files, 3);
+      assert.equal(second.snapshot.coverage.skippedFiles, 1);
       assert.equal(second.snapshot.coverage.truncated, true, "3rd session does not fit: must set truncated");
     } finally {
       fs.readdirSync = original;

@@ -8,13 +8,14 @@ import { usePiStatic } from "@/components/pi/shared/layers"
 import { Square, SquareCheck } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
 import { piBaseName } from "@/components/pi/shared/format"
-import { middleTruncateText } from "@/components/pi/shared/PiMiddleTruncate"
+import { middleTruncateText } from "@/components/pi/shared/middleTruncate"
 import { hapticSelection } from "@/platform/haptics"
 import { parseStreamingTail, splitStreamingMarkdown } from "@/components/ui/streaming-markdown-core"
 import { formatFileTarget, looksLikeFilePath, parseFileLinkTarget, parseFileTarget, splitBareFileRefs } from "@/shell/filePreview"
-import { usePiTranscriptActions } from "./actions"
+import { FileRefOriginContext, usePiTranscriptActions } from "./actions"
 import { PiDisclosure } from "./PiCard"
 import { PiCodeBlock } from "./PiCodeBlock"
+import { plainList, streamingListGroups } from "./replySections"
 import { closeOpenMarkdown, stableChunksOf } from "./streamChunks"
 import { T_SECONDARY, TOUCH_44, TOUCH_44_TEXT } from "./styles"
 import type { PiInline, PiProseNode } from "@/components/pi/shared/types"
@@ -45,6 +46,7 @@ function PiFileChip({ path, line, endLine, label }: { path: string; line?: numbe
   const nested = useContext(InsideFileLinkContext)
   const isStatic = usePiStatic()
   const open = actions?.openFile
+  const origin = useContext(FileRefOriginContext)
   const target = formatFileTarget(path, line, endLine)
   const lineSuffix = formatChipLineSuffix(line, endLine)
   const lineBadge = formatCitationLineBadge(line, endLine)
@@ -68,7 +70,7 @@ function PiFileChip({ path, line, endLine, label }: { path: string; line?: numbe
         open
           ? () => {
               hapticSelection()
-              open(target)
+              open(target, origin)
             }
           : undefined
       }
@@ -326,10 +328,79 @@ function linkifyBareFileChildren(children: ReactNode): ReactNode {
   return changed ? output : children
 }
 
-/**
- * Element mapping: # / ## = section heading (h3, 15/600, e.g. "Changes", "Tests"); ###+ = subheading (h4, 14/600, matching replica h node).
- * Avoid larger display sizes in chat: replies are conversation, not documents. Fences use PiCodeBlock; tables/blockquotes/tasks match node renderer.
- */
+function ReplyTable({ children }: { children?: ReactNode }) {
+  return (
+    <div data-pi-part="table" className={TABLE_WRAP}>
+      <table
+        className={cn(
+          TABLE,
+          "[&_thead_tr]:border-b [&_thead_tr]:border-(--cw-border) [&_tbody_tr]:border-b [&_tbody_tr]:border-(--cw-divider)",
+        )}
+      >
+        {children}
+      </table>
+    </div>
+  )
+}
+
+// Streaming a plain table appends rows. Reuse each unchanged row, including
+// its file links, while preserving one native table for the full report.
+const TableRow = memo(function TableRow({ line, header = false }: { line: string; header?: boolean }) {
+  const Cell = header ? "th" : "td"
+  return (
+    <tr>
+      {line.slice(1, -1).split("|").map((value, i) => (
+        <Cell key={i} className={header ? TH : TD}>{linkifyBareFileChildren(value.trim())}</Cell>
+      ))}
+    </tr>
+  )
+})
+
+export function PlainReplyTable({ rows }: { rows: readonly string[] }) {
+  return (
+    <AgentProse data-pi-part="prose">
+      <ReplyTable>
+        <thead><TableRow line={rows[0]} header /></thead>
+        <tbody>{rows.slice(2).map((line, i) => <TableRow key={i} line={line} />)}</tbody>
+      </ReplyTable>
+    </AgentProse>
+  )
+}
+
+// Match the text nodes between Markdown list items so a selection keeps
+// the same offsets if a later item needs the full Markdown renderer.
+const PlainListItem = memo(function PlainListItem({ text }: { text: string }) {
+  return <><li>{linkifyBareFileChildren(text)}</li>{"\n"}</>
+})
+
+function ReplyList({ start, children }: { start?: number; children: ReactNode }) {
+  return start === undefined ? <ul>{"\n"}{children}</ul> : <ol start={start === 1 ? undefined : start}>{"\n"}{children}</ol>
+}
+
+function PlainReplyList({ rows, start }: NonNullable<ReturnType<typeof plainList>>) {
+  return <ReplyList start={start}>{rows.map((text, i) => <PlainListItem key={i} text={text} />)}</ReplyList>
+}
+
+// Source line numbers remain stable when a live fence moves between
+// Markdown chunks, even when the Markdown parser normalizes CRLF.
+const CodeBase = createContext(0)
+const hasFence = /\x60{3}|~{3}/
+function lineBreaks(text: string) {
+  let lines = 0
+  for (let i = text.indexOf("\n"); i >= 0; i = text.indexOf("\n", i + 1)) lines++
+  return lines
+}
+
+const MdPre: NonNullable<Components["pre"]> = ({ node }) => {
+  const offset = useContext(CodeBase)
+  const line = node?.position?.start.line
+  const code = node?.children.find(c => c.type === "element" && c.tagName === "code") as HastNode | undefined
+  const text = hastText(code).replace(/\n$/, "")
+  const sourceLine = line == null ? undefined : offset + line
+  return <PiCodeBlock key={sourceLine} code={text} lang={fenceLang(code?.properties?.className)} sourceLine={sourceLine} />
+}
+
+/** Reply headings use the same compact sizes as the structured node renderer. */
 const MD_COMPONENTS: Components = {
   p: ({ children }) => <p>{linkifyBareFileChildren(children)}</p>,
   h1: ({ children }) => <h3>{linkifyBareFileChildren(children)}</h3>,
@@ -342,25 +413,10 @@ const MD_COMPONENTS: Components = {
   em: MdEm,
   del: MdDel,
   // Fenced code is handled wholesale inside <pre> (PiCodeBlock draws frame/highlight/copy); remaining <code> elements are inline
-  pre: ({ node }) => {
-    const code = (node?.children ?? []).find((c) => c.type === "element" && c.tagName === "code") as HastNode | undefined
-    const text = hastText(code).replace(/\n$/, "")
-    return <PiCodeBlock code={text} lang={fenceLang(code?.properties?.className)} />
-  },
+  pre: MdPre,
   code: MdCode,
   a: MdAnchor,
-  table: ({ children }) => (
-    <div data-pi-part="table" className={TABLE_WRAP}>
-      <table
-        className={cn(
-          TABLE,
-          "[&_thead_tr]:border-b [&_thead_tr]:border-(--cw-border) [&_tbody_tr]:border-b [&_tbody_tr]:border-(--cw-divider)",
-        )}
-      >
-        {children}
-      </table>
-    </div>
-  ),
+  table: ReplyTable,
   th: ({ children }) => <th className={TH}>{linkifyBareFileChildren(children)}</th>,
   td: ({ children }) => <td className={TD}>{linkifyBareFileChildren(children)}</td>,
   blockquote: ({ children }) => <blockquote className={QUOTE}>{linkifyBareFileChildren(children)}</blockquote>,
@@ -525,9 +581,18 @@ const THINKING_COMPONENTS: Components = {
 const REMARK_PLUGINS = [remarkGfm, remarkBreaks]
 
 /** Markdown appearance bundle: element mapping + unclosed streaming fence renderer (lang = fence info string, possibly empty) */
-type MarkdownLook = { components: Components; openCode: (text: string, lang: string) => ReactNode }
+type MarkdownLook = { components: Components; openCode: (text: string, lang: string, line: number) => ReactNode }
 // Set header language label from the very start of the fence (avoids jumping "Plain text" -> "TypeScript" on close)
-const REPLY_LOOK: MarkdownLook = { components: MD_COMPONENTS, openCode: (text, lang) => <PiCodeBlock code={text} lang={lang} streaming /> }
+const REPLY_LOOK: MarkdownLook = {
+  components: MD_COMPONENTS,
+  openCode: (text, lang, line) => <PiCodeBlock key={line} code={text} lang={lang} sourceLine={line} streaming />,
+}
+// ReplyList owns the single list and its initial newline. Each Markdown
+// group supplies normal li elements, including the newline after each one.
+function ListItems({ children }: { children?: ReactNode }) {
+  return Array.isArray(children) && children[0] === "\n" ? children.slice(1) : children
+}
+const LIST_LOOK: MarkdownLook = { ...REPLY_LOOK, components: { ...MD_COMPONENTS, ul: ListItems, ol: ListItems } }
 const THINKING_LOOK: MarkdownLook = { components: THINKING_COMPONENTS, openCode: (text) => <ThinkingCode text={text} /> }
 /** Shared MarkdownBlock / StreamingMarkdown appearance for replies and thinking (defaults to reply) */
 const LookContext = createContext<MarkdownLook>(REPLY_LOOK)
@@ -540,13 +605,14 @@ function markdownUrl(url: string, key: string): string {
 }
 
 /** Single Markdown block (memoized so the stable prefix is not re-parsed while streaming) */
-const MarkdownBlock = memo(function MarkdownBlock({ content }: { content: string }) {
+const MarkdownBlock = memo(function MarkdownBlock({ content, lineOffset = 0 }: { content: string; lineOffset?: number }) {
   const { components } = useContext(LookContext)
-  return (
+  const body = (
     <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={components} urlTransform={markdownUrl}>
       {content}
     </ReactMarkdown>
   )
+  return lineOffset && hasFence.test(content) ? <CodeBase.Provider value={lineOffset}>{body}</CodeBase.Provider> : body
 })
 
 /**
@@ -557,12 +623,37 @@ const MarkdownBlock = memo(function MarkdownBlock({ content }: { content: string
  * The active tail closes open constructs (closeOpenMarkdown): unclosed inline code / bold / strikethrough / links, separator row for partial tables,
  * and hiding marker-only trailing lines so structure renders cleanly without flashing stray `, **, [, |.
  */
-function StreamingMarkdown({ text }: { text: string }) {
+function StreamingMarkdown({ text, lineOffset = 0, settledList }: {
+  text: string
+  lineOffset?: number
+  settledList?: ReturnType<typeof streamingListGroups>
+}) {
   const look = useContext(LookContext)
-  const split = useMemo(() => splitStreamingMarkdown(text), [text])
+  // A confirmed single list can keep its original nodes. Use the final
+  // source directly so any correction replaces its group and unfinished
+  // markup is never artificially closed in a completed answer.
+  const split = useMemo(() => settledList ? { prefix: "", tail: "" } : splitStreamingMarkdown(text), [text, settledList])
   const chunks = useMemo(() => stableChunksOf(split.prefix), [split.prefix])
+  // marked omits whitespace tokens and normalizes line endings. Match
+  // chunks in order, including repeated blocks with identical contents.
+  const bases = useMemo(() => {
+    if (!hasFence.test(split.prefix)) return
+    const source = split.prefix.replace(/\r\n?/g, "\n")
+    let at = 0, line = lineOffset
+    return chunks.map(chunk => {
+      const start = source.indexOf(chunk, at)
+      if (start < 0) return 0
+      const base = line + lineBreaks(source.slice(at, start))
+      at = start + chunk.length
+      line = base + lineBreaks(chunk)
+      return hasFence.test(chunk) ? base : 0
+    })
+  }, [chunks, split.prefix, lineOffset])
+  const activeBase = useMemo(() => lineOffset + lineBreaks(split.prefix), [lineOffset, split.prefix])
   const tail = useMemo(() => {
-    const nodes = parseStreamingTail(split.tail)
+    // Only open code needs a special frame here. All other Markdown goes
+    // through the normal renderer once, even for short per-token updates.
+    const nodes = hasFence.test(split.tail) ? parseStreamingTail(split.tail) : []
     const last = [...nodes].reverse().find((n) => n.kind !== "space")
     if (last?.kind === "open-code" && split.tail.endsWith(last.raw)) {
       const head = split.tail.slice(0, split.tail.length - last.raw.length)
@@ -576,14 +667,21 @@ function StreamingMarkdown({ text }: { text: string }) {
     }
     return { head: closeOpenMarkdown(split.tail), open: null, lang: "plain" }
   }, [split.tail])
+  const list = settledList ?? (look === REPLY_LOOK && tail.open === null && streamingListGroups(tail.head))
   return (
     <>
-      {chunks.map((chunk, index) => (
-        // Prefix only appends new blocks at the end, so index keys stay stable (existing blocks never shift)
-        <MarkdownBlock key={index} content={chunk} />
-      ))}
-      {tail.head.trim() && <MarkdownBlock content={tail.head} />}
-      {tail.open != null && look.openCode(tail.open, tail.lang)}
+      {chunks.map((chunk, index) => {
+        const body = <MarkdownBlock key={index} content={chunk} />
+        return bases?.[index] ? <CodeBase.Provider key={index} value={bases[index]}>{body}</CodeBase.Provider> : body
+      })}
+      {list ? (
+        <ReplyList start={list.start}>
+          <LookContext.Provider value={LIST_LOOK}>
+            {list.parts.map((content, index) => <MarkdownBlock key={index} content={content} />)}
+          </LookContext.Provider>
+        </ReplyList>
+      ) : tail.head.trim() && <MarkdownBlock content={tail.head} lineOffset={activeBase} />}
+      {tail.open != null && look.openCode(tail.open, tail.lang, activeBase + lineBreaks(tail.head) + 1)}
     </>
   )
 }
@@ -619,6 +717,8 @@ export interface PiProseProps {
   nodes?: readonly PiProseNode[]
   /** Raw Markdown (product: text block's text); ignores nodes when supplied */
   markdown?: string
+  /** Number of lines before this section of the reply. */
+  lineOffset?: number
   /** Currently streaming (isLiveText): unclosed fences render as plain text */
   streaming?: boolean
   /** Truncated reply tail (abort / error / max tokens): run closeOpenMarkdown like streaming tail to hide stray ` / ** / [ */
@@ -686,14 +786,19 @@ function PiFold({
 }
 
 /** Assistant prose (D05 / D06; compose from kit: AgentProse, CodeChip, FileChip, InlineLink). No caret bar while streaming. */
-export function PiProse({ nodes, markdown, streaming, cut, fold, className }: PiProseProps) {
+export function PiProse({ nodes, markdown, lineOffset = 0, streaming, cut, fold, className }: PiProseProps) {
+  const list = markdown && !cut ? plainList(markdown, streaming) : null
+  // A history opened at rest has no live rows to reuse. Parsing its
+  // entire list once is cheaper than mounting multiple Markdown trees.
+  const [startedLive] = useState(!!streaming)
+  const settledList = startedLive && !streaming && markdown && !cut && !list ? streamingListGroups(markdown) : null
   const prose = (
     <AgentProse>
-      {markdown != null ? (
-        streaming ? (
-          <StreamingMarkdown text={markdown} />
+      {list ? <PlainReplyList {...list} /> : markdown != null ? (
+        streaming || settledList ? (
+          <StreamingMarkdown text={markdown} lineOffset={lineOffset} settledList={settledList} />
         ) : (
-          <MarkdownBlock content={cut ? closeOpenMarkdown(markdown) : markdown} />
+          <MarkdownBlock content={cut ? closeOpenMarkdown(markdown) : markdown} lineOffset={lineOffset} />
         )
       ) : (
         nodes?.map((n, i) => <Node key={i} node={n} />)

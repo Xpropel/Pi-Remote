@@ -5,7 +5,7 @@ type Socket = Pick<WebSocket, "send" | "readyState">
 type Frame = { type: string; room: string; since?: unknown }
 type Ticket = { id: string; room: string; ws: Socket; frame: string; retries: number; current: () => boolean }
 type Timer = ReturnType<typeof setTimeout>
-const READS = new Set(["get_state", "get_settings", "get_git_branch", "get_commands"])
+const READS = new Set(["get_state", "get_git_branch", "get_commands"])
 const DELAYS = [250, 600, 1200, 2400]
 
 export function createRoomTraffic() {

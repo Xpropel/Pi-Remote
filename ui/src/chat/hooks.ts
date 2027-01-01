@@ -1,6 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from "react"
 import { nextUnseen, pageTitle } from "@/relay/presence"
-import { roomTitle, type Relay } from "@/relay/useRelay"
+import { roomTitle } from "@/relay/titleText"
+import type { Relay } from "@/relay/useRelay"
 
 /** Visual viewport offset and height when the mobile soft keyboard is open (iOS does not shrink the layout viewport); null when closed. */
 export function useKeyboardFrame() {

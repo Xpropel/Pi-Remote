@@ -12,6 +12,8 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 
 import { capGrowingSet } from "../ui/src/relay/relayHelpers.ts"
+import { changedQueueEchoes } from "../ui/src/relay/remoteQueue.ts"
+import { LOCAL_ECHO_CIDS_MAX } from "../ui/src/relay/relayTypes.ts"
 import { purgeSignalDecision } from "../ui/src/pi/containers/purgeSignal.ts"
 import { variantFallbackTheme } from "../ui/src/pi/variants/fallback.ts"
 import { DRAFTS_STORAGE_KEY, newSessionDraftOf, setNewSessionDraft, subscribeNewSessionDraft } from "../ui/src/relay/drafts.ts"
@@ -165,12 +167,14 @@ describe("9) outbox replay claim distinguishes owner tabs", () => {
   })
   test("other tabs cannot re-claim or mutate via sent/fail/requeue", () => {
     assert.equal(outboxReducer(claimedA, { type: "replay", roomId: "r1", cid: "c1", owner: "tab-B" }), claimedA)
-    assert.equal(outboxReducer(claimedA, { type: "sent", roomId: "r1", cid: "c1", owner: "tab-B" }), claimedA)
+    assert.equal(outboxReducer(claimedA, { type: "handoff", at: 500, roomId: "r1", cid: "c1", owner: "tab-B" }), claimedA)
     assert.equal(outboxReducer(claimedA, { type: "fail", roomId: "r1", cid: "c1", error: "x", owner: "tab-B" }), claimedA)
     assert.equal(outboxReducer(claimedA, { type: "requeue", roomId: "r1", cid: "c1", owner: "tab-B" }), claimedA)
   })
   test("owner outcome applies normally; recover clears claim", () => {
-    assert.equal(entryOf(outboxReducer(claimedA, { type: "sent", roomId: "r1", cid: "c1", owner: "tab-A" })), undefined)
+    const sent = outboxReducer(claimedA, { type: "handoff", at: 500, roomId: "r1", cid: "c1", owner: "tab-A" })
+    assert.equal(entryOf(sent).status, "awaiting")
+    assert.equal(entryOf(outboxReducer(sent, { type: "delivered", roomId: "r1", cid: "c1" })), undefined)
     const recovered = outboxReducer(claimedA, { type: "recover", error: "Page closed during replay" })
     assert.equal(entryOf(recovered).status, "failed")
     assert.equal(entryOf(recovered).claim, undefined)
@@ -194,9 +198,9 @@ describe("9) outbox replay claim distinguishes owner tabs", () => {
 
 describe("10) grow-only registries are capped (including terminalHistoryIds)", () => {
   const src = read("ui/src/relay/useRelay.ts")
-  test("terminalHistoryIds / knownRoomIds / suppressStartedRooms evict oldest over cap", () => {
+  test("terminalHistoryIds and suppressStartedRooms evict oldest and session switches retain no ID registry", () => {
     assert.match(src, /capGrowingSet\(terminalHistoryIdsRef\.current, TERMINAL_HISTORY_IDS_MAX\)/)
-    assert.match(src, /capGrowingSet\(knownRoomIds\.current, KNOWN_ROOM_IDS_MAX\)/)
+    assert.doesNotMatch(src, /knownRoomIds\.current|KNOWN_ROOM_IDS_MAX/)
     assert.match(src, /capGrowingSet\(suppressStartedRoomsRef\.current, SUPPRESSED_STARTED_ROOMS_MAX\)/)
     const ids = new Set(["earliest", "next", "third", "latest"])
     capGrowingSet(ids, 2)
@@ -208,8 +212,10 @@ describe("10) grow-only registries are capped (including terminalHistoryIds)", (
     assert.match(src, /resolvedArmingAt\.current\.delete\(pending\.at\)/)
   })
   test("purge fences are scoped to a connection and verified device restoration", () => {
-    assert.match(src, /purgedSessionsRef\.current = createPurgedSessionTable\(\)\s+serverRef\.current = info/)
-    assert.match(src, /sessionTickets\.current\.issue\(restored\.deviceId\)\s+purgedSessionsRef\.current = restoreSessions/)
+    const library = read("ui/src/relay/data/sessionLibrary.ts")
+    assert.match(src, /library\.invalidate\(\{ deviceId, ids: \[\.\.\.obsoleteRows\] \}, true\)/)
+    assert.match(library, /this\.purged = restored \? restoreSessions\(this\.purged, change\) : rememberPurgedSessions/)
+    assert.match(library, /this\.purged = createPurgedSessionTable\(\)/)
   })
 })
 
@@ -233,13 +239,32 @@ describe("11) duplicate message_start does not create ghost bubbles", () => {
 describe("12) main effect clears timers on unmount", () => {
   const src = read("ui/src/relay/useRelay.ts")
   test("cleanup clears lazy send / send ack / session refresh timers", () => {
-    assert.match(src, /Main effect unmount: clear lazy send \/ send ack \/ session refresh timers/)
-    assert.match(src, /const refreshTimers = sessionRefreshTimersRef\.current/)
-    assert.match(src, /clearLazyTimers\(\)\s*\n\s*clearSendAckTimer\(\)\s*\n\s*for \(const timer of refreshTimers\) window\.clearTimeout\(timer\)\s*refreshTimers\.clear\(\)/)
+    const at = src.indexOf("const stopHeartbeat = watchRelayHeartbeat(")
+    const cleanup = src.slice(src.indexOf("return () => {", at), src.indexOf("}, [dataClient,", at))
+    for (const end of ["clearLazyTimers()", "clearSendAckTimer()", "rosterRef.current?.dispose()"]) {
+      assert.ok(cleanup.includes(end), end)
+    }
+    for (const service of ["dataClient", "profiles", "models", "mcp", "checks", "library"]) {
+      assert.ok(cleanup.includes(service + ".disconnect()"), service)
+    }
   })
-  test("session refresh setTimeout registered in set and removes itself when fired", () => {
-    assert.match(src, /sessionRefreshTimersRef\.current\.delete\(timer\)/)
-    assert.match(src, /sessionRefreshTimersRef\.current\.add\(timer\)/)
+  test("a scheduled library refresh disappears on disconnect and reset", async t => {
+    const { SessionLibrary } = await import("../ui/src/relay/data/sessionLibrary.ts")
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const calls = []
+    const library = new SessionLibrary(async (op, params) => {
+      calls.push(params)
+      return { deviceId: "pc", kind: "page", sessions: [], total: 0, nextCursor: null, truncated: false, revision: "r".repeat(16) }
+    })
+    for (const exit of ["disconnect", "reset"]) {
+      library.connect({ accountId: "admin", relayId: "home", loginId: "one" }, new Map())
+      library.roster([{ id: "pc", online: true, sessionAccess: "all", accessRevision: "a".repeat(32) }], "pc")
+      await new Promise(resolve => setImmediate(resolve))
+      library.schedule("pc")
+      library[exit]()
+      t.mock.timers.tick(1000)
+    }
+    assert.equal(calls.length, 2)
   })
 })
 
@@ -247,13 +272,45 @@ describe("12) main effect clears timers on unmount", () => {
 
 describe("13) queue-sync dispatches only when matching local optimistic bubble exists", () => {
   const src = read("ui/src/relay/useRelay.ts")
-  test("checks local cid + signature before dispatching queue-sync", () => {
-    assert.match(src, /const localEchoCidsRef = useRef\(new Set<string>\(\)\)/)
-    assert.match(src, /const hasLocalQueueCid = useCallback\(/)
-    assert.match(src, /const lastQueueSyncRef = useRef\(new Map<string, string>\(\)\)/)
-    assert.match(src, /lastQueueSyncRef\.current\.get\(item\.cid\) === signature/)
-    assert.equal((src.match(/if \(hasLocalQueueCid\(next\.items\)\) dispatch\(\{ type: "queue-sync"/g) ?? []).length, 2, "both remote_queue_state and queue_get must check first")
-    assert.equal((src.match(/dispatch\(\{ type: "queue-sync"/g) ?? []).length, 2, "no unconditional dispatch")
+  test("events, refreshes and confirmed edits share one guarded dispatch", () => {
+    assert.match(src, /changedQueueEchoes\(items, localEchoCidsRef\.current, lastQueueSyncRef\.current\)/)
+    assert.match(src, /if \(updates\.length\) dispatch\(\{ type: "queue-sync", items: updates/)
+    assert.equal((src.match(/dispatch\(\{ type: "queue-sync"/g) ?? []).length, 1)
+    assert.equal((src.match(/syncQueueEchoes\(next\.items\)/g) ?? []).length, 2)
+    assert.match(src, /if \(saved\) syncQueueEchoes\(\[saved\]\)/)
+  })
+  test("unchanged and foreign rows do not trigger work, but a full text for the same preview does", () => {
+    const seen = new Map()
+    const local = new Set(["mine"])
+    const preview = { id: "queued", cid: "mine", text: "same", textHash: "v1", truncated: true, status: "pending" }
+    const other = { ...preview, cid: "theirs" }
+    const changed = (...items) => changedQueueEchoes(items, local, seen)
+    assert.deepEqual(changed(other, { ...preview, cid: undefined }), [])
+    assert.equal(seen.size, 0)
+    assert.deepEqual(changed(other, preview), [preview])
+    assert.deepEqual(changed({ ...preview }, other), [])
+    const saved = { ...preview, text: "same" + "🌱".repeat(200_000), truncated: false }
+    assert.deepEqual(changed(saved), [saved])
+    assert.ok(JSON.stringify([...seen]).length < 256, "version checks do not retain a long body")
+    assert.deepEqual(changed(preview, saved), [])
+    const edit = { ...preview, textHash: "v2" }
+    assert.deepEqual(changed(edit), [edit])
+    const failure = { ...edit, status: "failed", error: "stopped" }
+    assert.deepEqual(changed(failure), [failure])
+    assert.deepEqual(changed(failure), [])
+  })
+  test("unversioned text still updates and the last seen set stays bounded across a long session", () => {
+    const seen = new Map()
+    for (let i = 0; i <= LOCAL_ECHO_CIDS_MAX; i++) {
+      const cid = "local-" + i
+      const item = { id: cid, cid, text: "one", status: "pending" }
+      const change = entry => changedQueueEchoes([entry], new Set([cid]), seen)
+      assert.equal(change(item).length, 1)
+      assert.equal(change(item).length, 0)
+      assert.equal(change({ ...item, text: "two" }).length, 1)
+    }
+    assert.equal(seen.size, LOCAL_ECHO_CIDS_MAX)
+    assert.equal(seen.has("local-0"), false)
   })
   test("every echo bubble cid is recorded (send / replay / lazy / queued)", () => {
     assert.equal((src.match(/noteLocalEchoCid\(/g) ?? []).length >= 4, true)

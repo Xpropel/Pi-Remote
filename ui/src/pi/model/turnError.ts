@@ -1,6 +1,6 @@
 /**
  * Turn end reason -> one-line message in stream (design §3.4 stream-errors, D18; PLAN 5.4 lane b). Pure functions loaded directly by node --test.
- * Errors read plainly: "This turn failed: <short reason> (<HTTP status>)"; raw service message goes in detail (expanded via "Details" in stream), never raw JSON inline.
+ * Errors read plainly: "This turn failed: <short reason> (<HTTP status>)"; masked service message goes in detail (expanded via "Details" in stream), never raw JSON inline.
  * pi's AssistantMessage.errorMessage has several formats (pi-ai formatProviderError, provider SDKs):
  * - Error type itself: "overloaded_error";
  * - Status code + raw body: `529 {"type":"error","error":{"type":"overloaded_error",...}}`, `401: {"message":"Incorrect API key provided",...}`,
@@ -12,7 +12,10 @@
  */
 
 /** Recognized error reason -> localized text (short reason shown inline) */
+import { redactDiagnosticText } from "../../relay/diagnosticText.ts"
 import { t, tpl } from "../../i18n/index.ts"
+import { httpStatusOf, turnErrorKindOf } from "../../relay/providerFailure.generated.ts"
+export { httpStatusOf, turnErrorKindOf }
 export const TURN_ERROR_TEXT: Readonly<Record<string, string>> = {
   overloaded_error: t("Model provider is busy"),
   rate_limit_error: t("Too many requests"),
@@ -21,6 +24,7 @@ export const TURN_ERROR_TEXT: Readonly<Record<string, string>> = {
   timeout_error: t("Request timed out"),
   network_error: t("Network connection interrupted"),
   connect_error: t("Can't connect to model provider"),
+  proxy_denied: t("The proxy denied the model connection"),
   authentication_error: t("API key is invalid or expired"),
   billing_error: t("Insufficient account quota"),
   permission_error: t("You don't have permission to use this model"),
@@ -41,6 +45,7 @@ export const TURN_ERROR_TEXT_EN: Readonly<Record<string, string>> = {
   timeout_error: "Request timed out",
   network_error: "Network connection interrupted",
   connect_error: "Unable to connect to model service",
+  proxy_denied: "The proxy denied the model connection",
   authentication_error: "Invalid or expired API key",
   billing_error: "Insufficient quota or balance",
   permission_error: "Permission denied for this model",
@@ -54,98 +59,6 @@ export const TURN_ERROR_TEXT_EN: Readonly<Record<string, string>> = {
 
 /** When unmatched, write raw text inline only up to this length; truncate longer text (full raw text stays in detail) */
 export const TURN_ERROR_RAW_MAX = 60
-
-const KNOWN = Object.keys(TURN_ERROR_TEXT)
-
-/** Common phrasings for context overflow: Anthropic uses invalid_request_error + "prompt is too long", OpenAI-compatible services use code context_length_exceeded / "maximum context length" */
-const CONTEXT_OVERFLOW = /context_length_exceeded|maximum context length|prompt is too long|context window (exceeded|is full)|exceeds? the context window/
-/** Phrasings more specific than status codes (429 can be quota, 400 can be context overflow, 503 can be busy); match first */
-const SPECIFIC: readonly (readonly [string, RegExp])[] = [
-  ["context_length_exceeded", CONTEXT_OVERFLOW],
-  ["billing_error", /insufficient_quota|exceeded your current quota|quota exceeded|billing|available balance|insufficient balance|credit balance|out of budget|usage limit/],
-  ["authentication_error", /invalid_api_key|invalid[ _-]?(?:x-)?api[ _-]?key|incorrect api key|api key not valid|unauthorized|unauthenticated/],
-  ["overloaded_error", /\boverloaded\b|server_busy|servers are currently busy|high demand|at capacity/],
-]
-/** Common phrasings matched when neither type name nor status code is present (same set used by pi auto-retry, see pi-ai RETRYABLE_PROVIDER_ERROR_PATTERN); timeout precedes network */
-const PHRASES: readonly (readonly [string, RegExp])[] = [
-  ["rate_limit_error", /\brate[ _-]?limit|too many requests|resource_?exhausted/],
-  ["service_unavailable", /service (?:is )?(?:temporarily )?unavailable|bad gateway/],
-  ["timeout_error", /timed? ?out|deadline exceeded/],
-  ["connect_error", /econnrefused|connection refused|enotfound|eai_again|getaddrinfo|unable to connect|failedtoopensocket/],
-  [
-    "network_error",
-    /connection error|network ?error|fetch failed|socket hang up|econnreset|other side closed|socket connection was closed|connection (?:lost|closed|reset)|\bterminated\b|stream (?:was interrupted|disconnected|ended)|ended without|reset before headers|upstream connect/,
-  ],
-  ["content_filter", /content[ _-]?filter|content[ _]policy/],
-  ["api_error", /internal (?:server )?error|server error/],
-]
-
-/** HTTP status code in raw text (4xx / 5xx only): "401: {...}", "529 {...}", "OpenAI API error (429): ...", "status code 503", {"code":429}, "HTTP 502" */
-const STATUS_PATTERNS = [
-  /^(\d{3})(?=[\s:]|$)/,
-  /\((\d{3})\):/,
-  /\bstatus(?:[ _]?code)?["']?\s*[:=]?\s*(\d{3})\b/i,
-  /"code"\s*:\s*(\d{3})\b/,
-  /\bHTTP\/?[\d.]*\s+(\d{3})\b/i,
-]
-export function httpStatusOf(message: string | null | undefined): number | null {
-  const raw = typeof message === "string" ? message.trim() : ""
-  for (const re of STATUS_PATTERNS) {
-    const m = re.exec(raw)
-    const status = m ? Number(m[1]) : 0
-    if (status >= 400 && status < 600) return status
-  }
-  return null
-}
-
-function kindOfStatus(status: number): string {
-  switch (status) {
-    case 400:
-    case 422:
-      return "invalid_request_error"
-    case 401:
-      return "authentication_error"
-    case 402:
-      return "billing_error"
-    case 403:
-      return "permission_error"
-    case 404:
-      return "not_found_error"
-    case 408:
-    case 504:
-      return "timeout_error"
-    case 413:
-      return "request_too_large"
-    case 429:
-      return "rate_limit_error"
-    case 529:
-      return "overloaded_error"
-    case 502:
-    case 503:
-    case 520:
-    case 521:
-    case 522:
-    case 523:
-    case 524:
-      return "service_unavailable"
-    default:
-      return status >= 500 ? "api_error" : "request_rejected"
-  }
-}
-
-/** Detect error reason (TURN_ERROR_TEXT key) from raw error text; order described at file top */
-export function turnErrorKindOf(message: string | null | undefined): string | null {
-  const raw = typeof message === "string" ? message.trim() : ""
-  if (!raw) return null
-  if (TURN_ERROR_TEXT[raw]) return raw
-  const lower = raw.toLowerCase()
-  for (const [kind, re] of SPECIFIC) if (re.test(lower)) return kind
-  for (const kind of KNOWN) if (lower.includes(kind)) return kind
-  const status = httpStatusOf(raw)
-  if (status != null) return kindOfStatus(status)
-  for (const [kind, re] of PHRASES) if (re.test(lower)) return kind
-  return null
-}
 
 function shorten(text: string): string {
   const one = text.replace(/\s+/g, " ").trim()
@@ -169,18 +82,18 @@ function providerMessageOf(body: unknown): string | null {
   if (typeof body !== "object" || body === null) return null
   const b = body as { error?: unknown; message?: unknown; detail?: unknown }
   const nested = typeof b.error === "object" && b.error !== null ? (b.error as { message?: unknown }).message : undefined
-  for (const m of [nested, b.message, b.error, b.detail]) if (typeof m === "string" && m.trim()) return m.trim()
+  for (const m of [nested, b.message, b.error, b.detail]) if (typeof m === "string" && m.trim()) return redactDiagnosticText(m).trim()
   return null
 }
 
-/** Details: raw text with error body pretty-printed as indented JSON for readability */
+/** Details: masked text with error body pretty-printed as indented JSON for readability */
 function detailOf(raw: string): string {
   const json = jsonBodyOf(raw)
   if (!json) return raw
   return [json.head, JSON.stringify(json.body, null, 2), json.tail].filter(Boolean).join("\n")
 }
 
-/** text = inline line; detail = expandable raw text (provided only on error when inline text doesn't print it verbatim) */
+/** text = inline line; detail = expandable diagnostic text (provided only on error when inline text doesn't print it verbatim) */
 export type PiTurnEnd = { text: string; error: boolean; detail?: string }
 /** Raw text for AbortSignal / AbortError (DOMException, undici, pi's own format) */
 const ABORT_MESSAGE = /^(?:(?:this |the )?operation (?:was )?aborted|request was aborted|aborterror|aborted)\.?$/i
@@ -220,7 +133,7 @@ const COPY_EN: TurnErrorCopy = {
 function resolveTurnError(stopReason: string | null | undefined, errorMessage: string | null | undefined, copy: TurnErrorCopy): PiTurnEnd | null {
   switch (stopReason) {
     case "error": {
-      const raw = typeof errorMessage === "string" ? errorMessage.trim() : ""
+      const raw = typeof errorMessage === "string" ? redactDiagnosticText(errorMessage).trim() : ""
       if (!raw || UNKNOWN_MESSAGE.test(raw)) return { text: `${copy.prefix}${copy.unknown}`, error: true }
       // On user interrupt (queued "Send immediately" = abort then send), pi 1.3 sometimes records the interrupted model call as stopReason "error"
       // with AbortSignal text as errorMessage. That is a stop, not an error (D18)

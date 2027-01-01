@@ -1,8 +1,10 @@
 "use strict";
+const { acceptsReceipt } = require("./receipts");
 /** viewer channel (7002): web UI + WebSocket */
 const http = require("node:http");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const livePreview = require("./livePreview");
 const { WebSocketServer } = require("ws");
 const { MessageDispatch } = require("./messageDispatch");
 const { cleanCid } = require("./store");
@@ -10,30 +12,42 @@ const { DEFAULT_ACCOUNT } = require("./index");
 const PROTOCOL = require("./protocol.json");
 const { safeEqual, safeId, log, keyFingerprint } = require("./util");
 const { ROOT, DEFAULT_CONFIG, normalizeAccount, positiveInt, warnAdminTokenSeparation } = require("./config");
-const { RELAY_CAPS, hasCap, parseHello, helloVersionError, helloText, errorFrame, send, broadcast, ackFrame, snapshotBodyFrom, snapshotFrame } = require("./wire");
+const { RELAY_CAPS, hasCap, parseHello, rejectIncompatible, singleCredential, helloText, errorFrame, send, broadcast, ackFrame, snapshotBodyFrom, snapshotFrame } = require("./wire");
 const { PrefsStore, cleanPrefsSubset, PREFS_EDIT_RE } = require("./prefs");
 const { createViewerBudget, installViewerFlow } = require("./viewerFlow");
 const { attachCommon, keepalive } = require("./conn");
-const { PAIR_CODES_MAX, newPairCode, formatPairCode, normalizePairCode, pairCheckDigits, pairCheckDigitsV2, pairSourceBlocked, notePairFailure, requestSource, b64buf, authPayload, p256PubKey, verifyP256, cleanViewerPubKeys, adminPayload } = require("./pairing");
-const { ackTrackerOf, isAckFp } = require("./acktrack");
-const { commandTimeoutMs, MESSAGE_COMMANDS, DEVICE_COMMANDS, READONLY_DEVICE_COMMANDS, ADMIN_ONLY_COMMANDS, DIRECT_DEVICE_COMMANDS, FALLBACK_DEVICE_COMMANDS, DEVICE_OPERATION_COMMANDS, INACTIVE_SESSION_COMMANDS, DEVICE_ERRORS, HARNESS_BUSY, HARNESS_ARGS, COMMAND_RECONCILE_GRACE_MS, finishWaiter, settleEntry, armWaiter, pruneDedupe, dedupeKeyOf } = require("./commands");
-const { MAX_DEVICE_NAME, UNREGISTERED_DEVICE, normPath, canonicalCwd, cwdAllowed, underRoots, boundAccount } = require("./devices");
-const { replaySessionArchives, requestPreview } = require("./sessionArchive");
-const { purgeSessions } = require("./purge");
-const { inspectLiveHistory, cancelResend, restartResend, queryKey, sendCachedAssistant, sendCachedAutoRetry, sendCachedUiPrompt, sendCachedDialogs, sendCachedExtStatus, sendCachedCompaction, sendCachedTools, sendCachedToolEnds, sendCachedTaskList, sendCachedAgentState, sendCachedRemoteQueue, pushDialogGate, clearRoomTurnEnd, broadcastRoomAttention, devicesViewFor, snapshotBodyWithFinalFrames } = require("./rooms");
+const { requestSource, b64buf, authPayload, p256PubKey, verifyP256 } = require("./pairing");
+const { createAdminGate, createAuthThrottle } = require("./viewerAuth");
+const { ackTrackerOf } = require("./acktrack");
+const { validPromptArgs } = require("./promptArgs");
+const { commandTimeoutMs, MESSAGE_COMMANDS, DEVICE_COMMANDS, ROOM_COMMANDS, MUTATING_ROOM_COMMANDS, ADMIN_ONLY_COMMANDS, DEVICE_ERRORS, HARNESS_BUSY, HARNESS_ARGS, COMMAND_RECONCILE_GRACE_MS, finishWaiter, settleEntry, armWaiter, pruneDedupe, dedupeKeyOf } = require("./commands");
+const { UNREGISTERED_DEVICE, normPath, cwdAllowed, underRoots, boundAccount } = require("./devices");
+const { ViewerQueries } = require("./api/queries");
+const { DeviceAdmin } = require("./api/deviceAdmin");
+const { roomSwitch } = require("./api/sessionFiles");
+const { coldTarget } = require("./transcriptTarget");
+const { checkRoom, deviceFileTarget } = require("./fileTarget");
+const { fileGrant } = require("./fileProtection");
+const { validPlainApproval, commandProtection, canDispatch, canSend: canSendProtected } = require("./commandProtection");
+const { allows } = require("./sessionAccess");
+const { inspectLiveHistory, cancelResend, restartResend, sendCachedAssistant, sendCachedAutoRetry, sendCachedUiPrompt, sendCachedDialogs, sendCachedExtStatus, sendCachedCompaction, sendCachedTools, sendCachedToolEnds, sendCachedTaskList, sendCachedAgentState, sendCachedRemoteQueue, pushDialogGate, snapshotBodyWithFinalFrames } = require("./rooms");
 const { makeServeWeb, healthBody } = require("./web");
 const { isAllowedPrivateSource, isLoopbackIp } = require("./access");
 const { SttStore, createSttHttpHandler } = require("./stt");
-const { createControllerMeta, buildControllersSnapshot, resolveDeploymentAccess, createControllersBroadcaster } = require("./controllers");
-
-// Cap on tracked auth-failure sources (in memory only); evicts least recently active when full.
-const AUTH_FAIL_SOURCES_MAX = 1000;
+const { createControllerMeta, ControllerDirectory } = require("./controllers");
 
 /** O2 dialog answer receipt timeout: bridges normally reply immediately; fail as timeout so viewers do not hang. */
 const DIALOG_ANSWER_RESULT_TIMEOUT_MS = 15000;
 
-/** G2 approval gate tiers (matching bridge APPROVAL_GATE_TIERS); invalid values are omitted. */
-const APPROVAL_GATE_TIERS = ["high-risk", "all-non-readonly", "list"];
+const { approvalGate } = require("./api/contract.mjs");
+
+// Authorize the complete on-wire frame, then discard its proof before
+// inspecting sealed fields, deduplicating or dispatching to any host.
+function withoutAdminProof(frame) {
+  const command = { ...frame };
+  for (const field of ["adminToken", "adminSig", "adminBy", "adminTs", "adminNonce"]) delete command[field];
+  return command;
+}
 
 /** prefs_set per-connection token bucket (storm backstop): 5 tokens/second
  *  sustained, burst capacity 10. Legitimate prefs traffic — a human toggling
@@ -62,33 +76,6 @@ function takePrefsSetToken(socket, now) {
     log("prefs_set exceeded per-connection rate limit; throttling (rate_limited)");
   }
   return false;
-}
-
-const ADMIN_REQUIRED = "admin_required";
-const ADMIN_REQUIRED_TEXT = "Admin token required";
-
-/**
- * Verify standalone admin token for management commands (pair_create / device_revoke).
- * Rejects unconditionally when adminToken is unset; uses constant-time comparison otherwise.
- */
-function adminAuthorized(config, frame) {
-  if (!config || !config.adminToken) return false;
-  const supplied = typeof frame.adminToken === "string" ? frame.adminToken : "";
-  return !!supplied && safeEqual(supplied, config.adminToken);
-}
-
-/* The rejection side of the admin gate lives in rejectAdminAny inside
- * startViewerServer: management frames accept adminToken OR adminSig (Phase 2),
- * and the signature track needs roster access that only exists in that scope. */
-
-/** Extract session id from a session file path (substring after last `_` and before `.jsonl`).
- *  Returns null if malformed so callers skip server-side purge. */
-function sessionIdFromPath(sessionPath) {
-  const base = String(sessionPath || "").split(/[\\/]/).pop() || "";
-  if (!base.endsWith(".jsonl")) return null;
-  const stem = base.slice(0, -".jsonl".length);
-  const id = stem.replace(/^(?:\d+|\d{4}-\d{2}-\d{2}(?:T[\d:.-]+Z?)?)_/, "");
-  return /^[A-Za-z0-9_-]{1,200}$/.test(id) ? id : null;
 }
 
 /** Replay the room's cached pending queue to this socket after subscribe (no seq/rev). */
@@ -126,19 +113,26 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     const snapshot = { subset, rev, updatedAt };
     if (hasCap(socket, "prefs.confirm")) {
       snapshot.navRev = navRev;
+      if (record.persisted === false) {
+        snapshot.persisted = false;
+        snapshot.savedNavRev = record.savedNavRev;
+      }
       if (navEdit) snapshot.navEdit = navEdit;
     }
     return snapshot;
   }
-  function notifyPrefs(accountId, record, sender) {
+  function notifyPrefs(accountId, record, sender, saved = false) {
     for (const peer of rooms.viewers) {
       if (peer === sender || peer._state?.accountId !== accountId || !hasCap(peer, "prefs.sync")) continue;
-      if (!record && !hasCap(peer, "prefs.confirm")) continue;
+      if ((!record || saved) && !hasCap(peer, "prefs.confirm")) continue;
       const snapshot = record ? prefsSnapshot(peer, record) : { subset: {}, rev: 0, updatedAt: 0, navRev: 0 };
       send(peer, { type: "prefs_changed", ...snapshot }, config);
     }
   }
-  const prefsStore = new PrefsStore(index.dir, notifyPrefs);
+  // Only viewers waiting for durable preferences need a same-revision
+  // confirmation after a retry. No extra write or revision is created.
+  const prefsStore = new PrefsStore(index.dir, notifyPrefs,
+    (accountId, record) => notifyPrefs(accountId, record, undefined, true));
   // Speech-to-text (STT): per-account provider config store (keys stored only in relay 0600 files)
   const sttStore = relayContext.sttStore || new SttStore(index.dir);
   relayContext.sttStore = sttStore;
@@ -152,65 +146,42 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
   function sendAuthResult(socket, result) {
     const accountId = viewerAccount();
     if (hasCap(socket, "prefs.sync")) {
-      const record = prefsStore.get(accountId);
+      const record = prefsStore.snapshot(accountId);
       if (record !== undefined) result.prefs = record ? prefsSnapshot(socket, record) : null;
     }
-    if (rooms.cleanup?.unavailable || (hasCap(socket, "prefs.sync") && result.prefs === undefined) ||
+    if (index.credentials.readPending || rooms.cleanup?.unavailable || (hasCap(socket, "prefs.sync") && result.prefs === undefined) ||
         (hasCap(socket, "room.inbox") && rooms.inbox?.unavailable(accountId)) ||
         (hasCap(socket, "room.schedule") && rooms.schedule?.store.unavailable(accountId))) {
       result.metadataReadPending = true;
     }
-    if (hasCap(socket, "session.cleanup")) {
-      result.accountId = accountId;
-      result.cleanupPending = !!rooms.cleanup?.pending.size;
-    }
+    result.accountId = accountId;
+    result.auth = socket._state.auth;
+    // Applies to new relay transcript writes. Existing files, computer
+    // history, metadata and temporary storage errors have separate state.
+    result.transcriptPersistence = store.persist === true;
+    result.requireAdminForCommands = !!config.requireAdminForCommands;
+    result.cleanupPending = !!rooms.cleanup?.pending.size;
+    result.inbox = rooms.inboxSnapshotFor(socket);
     if (config.personalAccess && result.ok && loopbackViewer(socket)) result.localCheck = true;
-    send(socket, result, config);
+    if (hasCap(socket, "viewer.endpoints")) {
+      const endpoints = controllers.endpoints(socket._state.accountId);
+      if (endpoints) result.endpoints = endpoints;
+    }
+    rooms.rosters.publish([socket], result);
   }
 
   /* ---------------- Viewer identity keys (crypto Phase 2, design §3.2–§3.5 / §7) ---------------- */
 
-  /** Roster read that never throws: a broken roster reads as "no such viewer". */
+  // null means no registration. undefined means that the current
+  // registration cannot be verified and no decision should be inferred.
   const viewerRowSafe = (viewerId) => {
     try {
       return index.getViewerRow(viewerAccount(), viewerId);
     } catch {
-      return null;
+      return undefined;
     }
   };
 
-  /**
-   * Live keyed viewer endpoints for content-key routing: connections that completed
-   * viewer challenge-response auth whose roster row is still active. keyFp/boxPub
-   * always come from the roster row, never from the connection's own claims.
-   */
-  const viewerKeyEndpoints = (accountId) => {
-    const out = [];
-    if (accountId !== viewerAccount()) return out;
-    for (const viewerConnection of rooms.viewers) {
-      const state = viewerConnection._state;
-      if (!state || !state.authed || state.auth !== "key" || !state.viewerId || viewerConnection.readyState !== 1) continue;
-      const row = viewerRowSafe(state.viewerId);
-      if (!row || row.revokedAt || !row.signPub || !row.boxPub) continue;
-      out.push({ ws: viewerConnection, viewerId: state.viewerId, keyFp: keyFingerprint(row.signPub), boxPub: row.boxPub });
-    }
-    return out;
-  };
-  // The local channel consults this provider when routing content_key_grant frames
-  // and when broadcasting content_key_request frames to every keyed end.
-  relayContext.viewerKeyEndpoints = viewerKeyEndpoints;
-
-  const ADMIN_REPLAY_WINDOW_MS = 5 * 60 * 1000;
-  const ADMIN_REPLAY_MAX = 2000;
-  const adminSigReplay = new Map(); // `${signerId}\0${nonce}` -> expiresAt
-
-  const MUTATING_ROOM_COMMANDS = new Set([
-    "prompt", "steer", "follow_up", "abort", "compact", "regenerate",
-    "new_session", "switch_session", "fork", "clone", "navigate_tree", "delete_session",
-    "bash", "shell_open", "shell_input", "shell_resize", "shell_close",
-    "set_model", "set_thinking_level", "set_session_name", "rename_session",
-    "rename_session_file", "fork_session_file",
-  ]);
   const plaintextPolicy = () => (config && config.cryptoPlaintextRooms) || "allow";
   const expirePendingPair = (entry) => {
     const pendingWs = entry && entry.pending && entry.pending.ws;
@@ -220,66 +191,8 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     }
   };
 
-  /**
-   * adminSig track (design §7): instead of the adminToken, a registered, admin-flagged,
-   * non-revoked viewer signs the management frame with its VIK. The signed payload is
-   * pinned in pairing.adminPayload and documented in protocol/v4.json (crypto.auth).
-   * H-6: adminSig is ONLY accepted on a key-authenticated connection bound to the
-   * signer's viewerId (never on viewerToken-only sockets), and supports optional
-   * adminTs / adminNonce freshness & replay protection when present.
-   */
-  const adminSigAuthorized = (socket, frame) => {
-    if (typeof frame.adminSig !== "string" || !frame.adminSig) return false;
-    // The signer is named by the dedicated adminBy field, falling back to the
-    // connection's bound viewerId. frame.viewerId is never the signer: on
-    // viewer_revoke it names the revocation target instead.
-    const st = socket._state;
-    const bound = st && st.auth === "key" && st.viewerId ? st.viewerId : "";
-    const claimed = typeof frame.adminBy === "string" ? frame.adminBy.trim() : "";
-    const signerId = claimed || bound;
-    if (!bound || signerId !== bound) return false;
-    const hasReplayFields = frame.adminTs !== undefined || frame.adminNonce !== undefined;
-    let replayKey = null;
-    const now = Date.now();
-    if (hasReplayFields) {
-      if (typeof frame.adminTs !== "number" || !Number.isFinite(frame.adminTs) || Math.abs(now - frame.adminTs) > ADMIN_REPLAY_WINDOW_MS) {
-        return false;
-      }
-      if (typeof frame.adminNonce !== "string" || frame.adminNonce.length < 8 || frame.adminNonce.length > 128) {
-        return false;
-      }
-      for (const [k, exp] of adminSigReplay) {
-        if (exp <= now) adminSigReplay.delete(k);
-        else break;
-      }
-      replayKey = `${signerId}\0${frame.adminNonce}`;
-      const existingExp = adminSigReplay.get(replayKey);
-      if (existingExp && existingExp > now) return false;
-    }
-    const row = viewerRowSafe(signerId);
-    if (!row || row.admin !== true || row.revokedAt || !row.signPub) return false;
-    if (!verifyP256(row.signPub, adminPayload(frame), frame.adminSig)) return false;
-    if (replayKey) {
-      adminSigReplay.set(replayKey, now + ADMIN_REPLAY_WINDOW_MS);
-      while (adminSigReplay.size > ADMIN_REPLAY_MAX) {
-        const oldest = adminSigReplay.keys().next().value;
-        if (oldest === undefined) break;
-        adminSigReplay.delete(oldest);
-      }
-    }
-    return true;
-  };
-
-  /** Dual-track admin gate for management frames: adminToken OR adminSig. On failure
-   *  the ack shape and code are exactly the token track's (admin_required). */
-  const rejectAdminAny = (socket, frame) => {
-    if (adminAuthorized(config, frame) || adminSigAuthorized(socket, frame)) return false;
-    const origId = frame.id ? String(frame.id) : null;
-    const label = frame.command ? `${frame.type} (${frame.command})` : frame.type;
-    log("admin command rejected (neither adminToken nor adminSig passed):", label);
-    send(socket, ackFrame(origId, false, { error: ADMIN_REQUIRED_TEXT, code: ADMIN_REQUIRED }), config);
-    return true;
-  };
+  const deviceAdmin = new DeviceAdmin(relayContext, expirePendingPair);
+  const { rejectAdminAny, adminProblem } = createAdminGate(config, viewerRowSafe);
   /** Server-side remote execution policy gate (frontends cannot override). */
   const SHELL_GATED_COMMANDS = new Set(["shell_open", "shell_input", "shell_resize"]);
   const rejectPolicyBlockedCommand = (socket, frame, cmdName, extra = {}) => {
@@ -312,15 +225,16 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     cspConnectSrc: config.cspConnectSrc,
     cspExtraConnectSrc: config.cspExtraConnectSrc,
   });
+  const { authLockLeft, noteAuthFailure, noteAuthSuccess, noteLockedReject } = createAuthThrottle(config);
   const handleSttHttp = createSttHttpHandler({
     config,
     sttStore,
     accountIdOf: viewerAccount,
     requestSourceOf: (req) => requestSource(req, config),
-    authLockLeft: (source) => authLockLeft(source),
-    noteAuthFailure: (source) => noteAuthFailure(source),
-    noteAuthSuccess: (source) => noteAuthSuccess(source),
-    noteLockedReject: (source, left) => noteLockedReject(source, left),
+    authLockLeft,
+    noteAuthFailure,
+    noteAuthSuccess,
+    noteLockedReject,
     fetchImpl: config && typeof config.sttFetch === "function" ? config.sttFetch : undefined,
   });
   // /healthz is unauthenticated (for monitoring/loopback checks), /api/stt/* uses viewer auth, everything else serves static assets.
@@ -343,8 +257,8 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
         pathname = new URL(request.url, "http://127.0.0.1").pathname;
       } catch {}
       if (pathname === "/healthz") {
-        const health = healthBody(rooms, relayContext.startedAt, config.serverName, relayContext.relayId);
-        if (config.personalAccess && config.lanPolicy !== "private-subnet" && config.lanPolicy !== "off") health.lanReady = lan.ready();
+        const reportLan = config.personalAccess && config.lanPolicy !== "private-subnet" && config.lanPolicy !== "off";
+        const health = healthBody(rooms, relayContext.startedAt, config.serverName, relayContext.relayId, reportLan ? lan.ready() : undefined);
         const body = JSON.stringify(health);
         const baseSecurityHeaders = config.securityHeaders === false ? {} : {
           "X-Content-Type-Options": "nosniff",
@@ -391,7 +305,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     if (typeof onError === "function") onError(socketError);
     else if (config.exitOnListenError !== false) process.exit(1);
   });
-  server.listen({ port: config.viewerPort, host: config.viewerHost || "0.0.0.0" }, () => {
+  server.listen({ port: config.viewerPort, host: config.viewerHost || "127.0.0.1" }, () => {
     const actualPort = server.address().port;
     relayContext.viewerPort = actualPort;
     log(`viewer channel listening on :${actualPort}`);
@@ -399,8 +313,8 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     else lan.start(actualPort, () => onListening?.(actualPort));
   });
 
-  const broadcastControllers = createControllersBroadcaster(rooms, config, relayContext);
-  relayContext.broadcastControllers = broadcastControllers;
+  const controllers = new ControllerDirectory(rooms, config, relayContext);
+  relayContext.broadcastControllers = () => controllers.endpointsChanged();
 
   function sendInitialSnapshot(socket, room, since) {
     const options = { limit: config.maxSnapshotRecords, maxBytes: config.maxSnapshotBytes };
@@ -423,7 +337,8 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     sendCachedTaskList(socket, room, config);
     sendCachedAgentState(socket, room, config);
     // Replay assistant draft only on full snapshot (before tool execution catch-up)
-    if (!delta) sendCachedAssistant(socket, room, config, store, false, presence);
+    if (room.contentKeyHost) livePreview.request(socket, room, config);
+    else if (!delta) sendCachedAssistant(socket, room, config, store, false, presence);
     sendCachedTools(socket, room, config, false, presence);
     sendCachedToolEnds(socket, room, config);
     sendCachedAutoRetry(socket, room, config);
@@ -436,103 +351,13 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
   /** O2 dialog answer receipt sequence (monotonic in-process counter). */
   let dialogAnswerSeq = 0;
 
-  /* ---------------- Viewer auth protection (per source) ----------------
-   * Tracks failures per source and temporarily locks out brute-force attempts; cleared immediately on success.
-   * Uses pairing.requestSource (trusts XFF only from loopback, taking the last hop). */
-  const authFailMax = positiveInt(config.viewerAuthFailMax, DEFAULT_CONFIG.viewerAuthFailMax);
-  const authFailWindowMs = positiveInt(config.viewerAuthFailWindowMs, DEFAULT_CONFIG.viewerAuthFailWindowMs);
-  const authLockMs = positiveInt(config.viewerAuthLockMs, DEFAULT_CONFIG.viewerAuthLockMs);
   const maxUnauthenticated = positiveInt(config.maxUnauthenticatedViewers, DEFAULT_CONFIG.maxUnauthenticatedViewers);
-  const authFailures = new Map(); // source -> { times: number[], lockedUntil, lastLog, lastLockLog }
   let unauthenticated = 0;
   let lastCapLog = 0;
 
-  /** Remaining lockout time in ms; clears the record once expired. */
-  function authLockLeft(source) {
-    const record = authFailures.get(source);
-    if (!record || !record.lockedUntil) return 0;
-    const left = record.lockedUntil - Date.now();
-    if (left > 0) return left;
-    authFailures.delete(source);
-    return 0;
-  }
-
-  function noteAuthFailure(source) {
-    const now = Date.now();
-    let record = authFailures.get(source);
-    if (!record) record = { times: [], lockedUntil: 0, lastLog: 0, lastLockLog: 0 };
-    else authFailures.delete(source); // Re-insert at Map tail so most recently active sources evict last
-    record.times = record.times.filter((failedAt) => failedAt > now - authFailWindowMs);
-    record.times.push(now);
-    if (record.times.length >= authFailMax) {
-      record.times = [];
-      record.lockedUntil = now + authLockMs;
-      log("viewer auth failures exceeded limit; locking source:", source, "durationMs:", authLockMs);
-    } else if (!record.lastLog || now - record.lastLog > 5000) {
-      record.lastLog = now;
-      log("viewer auth failed:", source, "attempt", record.times.length, "in window");
-    }
-    authFailures.set(source, record);
-    while (authFailures.size > AUTH_FAIL_SOURCES_MAX) authFailures.delete(authFailures.keys().next().value);
-  }
-
-  function noteAuthSuccess(source) {
-    authFailures.delete(source);
-  }
-
-  function noteLockedReject(source, left) {
-    const now = Date.now();
-    const record = authFailures.get(source);
-    if (!record) return;
-    if (record.lastLockLog && now - record.lastLockLog <= 5000) return;
-    record.lastLockLog = now;
-    log("viewer auth source still locked; rejecting:", source, "remainingMs:", left);
-  }
-
-  /**
-   * Forward a frame without a command result channel (message / abort).
-   * Acknowledge only after delivery to the local socket. For an identified
-   * message the queue first waits for its durable handoff record.
-   */
-  function forwardToLocal(socket, room, outboundFrame, requestFrame, failText, cid) {
-    const local = room.local;
-    if (!local || local.readyState !== 1) {
-      send(socket, ackFrame(requestFrame.id, false, { room: room.id, error: failText.offline, code: "room_offline" }), config);
-      return false;
-    }
-    const handoff = prepareSend(socket, room, cid, requestFrame.id);
-    if (!handoff) return false;
-    if (handoff.ready) return { handoff, dispatch };
-    return dispatch();
-
-    function dispatch() {
-      if (handoff.ready && rejectChangedTarget(socket, requestFrame, room, requestFrame.id)) {
-        handoff.onResult({ ok: false, code: "session_switched" });
-        return;
-      }
-      const max = (config && config.viewerMaxBufferBytes) || DEFAULT_CONFIG.viewerMaxBufferBytes;
-      const backlogged = Number(local.bufferedAmount) > max;
-      if (send(local, outboundFrame, config)) {
-        send(socket, ackFrame(requestFrame.id, true, { room: room.id }), config);
-        return;
-      }
-      handoff.onResult?.({ ok: false, code: "offline" });
-      // Re-check readyState after send failure: backpressure -> busy, closed socket -> room_offline.
-      const offline = local.readyState !== 1;
-      const reason = offline && !backlogged ? "peer_offline" : "peer_backpressure";
-      log(reason === "peer_offline" ? "local channel closed; not forwarded:" : "local channel congested; not forwarded:", room.id, outboundFrame.type);
-      if (reason === "peer_offline") {
-        send(socket, ackFrame(requestFrame.id, false, { room: room.id, error: failText.offline, code: "room_offline" }), config);
-      } else {
-        send(socket, ackFrame(requestFrame.id, false, { room: room.id, error: failText.backpressure, code: "busy" }), config);
-      }
-      return false;
-    }
-  }
-
   /**
    * Keep in-flight commands in commandWaiters after viewer disconnect so late results still run onResult
-   * (e.g. session purge after delete_session), with a fallback cleanup timer after timeout + reconcile grace.
+   * with a cleanup timer after timeout and reconcile grace.
    */
   function armOrphanCleanup(entry, rooms) {
     if (entry._orphanTimer || entry._settled) return;
@@ -557,13 +382,24 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
 
   function ownRoom(roomId) {
     const candidate = rooms.peek(String(roomId || ""));
-    if (!candidate || (candidate.accountId || DEFAULT_ACCOUNT) !== viewerAccount()) return null;
+    if (!candidate || candidate.sealing || (candidate.accountId || DEFAULT_ACCOUNT) !== viewerAccount()) return null;
     return rooms.touch(candidate);
+  }
+
+  function rejectStaleAccess(socket, frame, deviceId, id, subscribe = false) {
+    const policy = deviceId ? index.sessionPolicy(viewerAccount(), deviceId) : null;
+    if (!devices.get(deviceId)?.accessFailed && (policy?.revision === frame.expectedAccessRevision ||
+        (!policy?.fenced && frame.expectedAccessRevision === undefined))) return false;
+    const reason = "The shared projects changed. Refresh this computer first.";
+    send(socket, subscribe ? errorFrame("access_changed", reason, { id, room: frame.room })
+      : ackFrame(id, false, { code: "access_changed", error: reason }), config);
+    return true;
   }
 
   // An offline queue can outlive the device that originally registered
   // this room id. Keep the check and the dispatch in one synchronous turn.
-  function rejectChangedTarget(socket, frame, room, origId) {
+  function rejectChangedTarget(socket, frame, room, origId, subscribe = false) {
+    if (rejectStaleAccess(socket, frame, room.deviceId, origId, subscribe)) return true;
     if ((frame.expectedDeviceId === undefined || frame.expectedDeviceId === (room.deviceId || UNREGISTERED_DEVICE)) &&
         (frame.expectedAccountId === undefined || frame.expectedAccountId === (room.accountId || DEFAULT_ACCOUNT))) {
       if (frame.expectedClearedAt === undefined) return false;
@@ -573,9 +409,9 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
         if (frame.expectedClearedAt === actual && !rooms.cleanup?.holdsRoom(room.id)) return false;
       } catch { /* Never dispatch a queued prompt if its target is unverifiable. */ }
     }
-    send(socket, ackFrame(origId, false, {
-      room: room.id, code: "session_switched", error: "Target session changed; operation was not executed",
-    }), config);
+    const reason = "Target session changed. Operation was not executed.";
+    send(socket, subscribe ? errorFrame("session_switched", reason, { id: origId, room: room.id })
+      : ackFrame(origId, false, { room: room.id, code: "session_switched", error: reason }), config);
     return true;
   }
 
@@ -584,7 +420,6 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
   // Only a successful reservation may cross the socket boundary. The
   // terminal receipt is still the only proof that the message ran.
   function prepareSend(socket, room, cid, id) {
-    if (!cid) return {};
     if (unforwardedByRoom.get(room)?.cid === cid) unforwardedByRoom.delete(room);
     const claim = rooms.receipts.reserveSend(room, cid, true);
     if (claim.state === "reserved") return claim;
@@ -612,12 +447,15 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     // A copied room can register on a different device. Neither its cached
     // reads nor the original device's writes belong to that new target.
     const scope = extra.dedupeScope || JSON.stringify(["room", room?.accountId || viewerAccount(), room?.deviceId || "", room?.id || ""]);
-    const dedupeKey = typeof frame.dedupeKey === "string" && frame.dedupeKey && frame.dedupeKey.length <= 128
+    // File reads have their own cache with edit invalidation. Do not
+    // save either plaintext or sealed payloads in the command ledger.
+    const dedupeKey = !extra.fileGrant && !extra.protection?.terminal && typeof frame.dedupeKey === "string" && frame.dedupeKey && frame.dedupeKey.length <= 128
       ? dedupeKeyOf(scope, cmdName, commandArgs, frame.dedupeKey)
       : null;
     const ackExtra = { room: room && room.id, deviceId: extra.deviceId };
-    if (MESSAGE_COMMANDS.has(cmdName) && commandArgs.cid != null && !cleanCid(commandArgs.cid)) {
-      send(socket, ackFrame(origId, false, { ...ackExtra, error: "Invalid cid", code: "bad_args" }), config);
+    if (MESSAGE_COMMANDS.has(cmdName) && (typeof frame.id !== "string" || !origId || origId.length > 128 ||
+        (extra.encrypted ? !cleanCid(commandArgs.cid) : !validPromptArgs(cmdName, commandArgs)))) {
+      send(socket, ackFrame(origId, false, { ...ackExtra, error: "Check the message, attachments and request identifiers.", code: "bad_args" }), config);
       return;
     }
     if (dedupeKey) {
@@ -685,6 +523,11 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
         handoff.onResult({ ok: false, code: "session_switched" });
         return;
       }
+      if (handoff.ready && !canDispatch(extra.protection, relayContext.contentKeys, socket, room, store)) {
+        handoff.onResult({ ok: false, code: "crypto_required" });
+        send(socket, ackFrame(origId, false, { ...ackExtra, code: "crypto_required" }), config);
+        return;
+      }
       if (extra.onForward) extra.onForward();
       const wireId = "w_" + crypto.randomBytes(8).toString("hex");
       log("forwarding command:", scope || (room && room.id), wireId, cmdName, "timeout=" + timeoutMs);
@@ -700,6 +543,9 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
         at: Date.now(),
         key: dedupeKey,
         deviceId: extra.deviceId,
+        fileGrant: extra.fileGrant,
+        protection: extra.protection,
+        encrypted: extra.encrypted,
         onSettle: extra.onSettle,
         // P9 B: hook run after result settles and before sending ack (e.g. purge server copies after delete)
         onResult: handoff.onResult || extra.onResult,
@@ -712,6 +558,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
       const outboundFrame = { type: "command", id: wireId, command: cmdName, args: commandArgs, timeoutMs };
       if (room && room.id) outboundFrame.room = room.id;
       if (extra.deviceId) outboundFrame.deviceId = extra.deviceId;
+      if (extra.protection?.target) Object.assign(outboundFrame, extra.protection.target);
       // M-7: verify send(local, outboundFrame) succeeded before accepting; on failure
       // unwind waiter/dedupe/onSettle (releasing harness startInFlight) immediately.
       if (!send(local, outboundFrame, config)) {
@@ -721,7 +568,11 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
         rooms.commandWaiters.delete(wireId);
         if (dedupeKey && rooms.dedupe.get(dedupeKey) === entry) rooms.dedupe.delete(dedupeKey);
         settleEntry(entry);
-        send(socket, ackFrame(origId, false, { ...ackExtra, error: "Host message channel is unavailable; command could not be sent. Please try again later.", code: "offline" }), config);
+        const online = local.readyState === 1;
+        send(socket, ackFrame(origId, false, {
+          ...ackExtra, error: online ? "Host message channel is congested. Retry later." : "Host disconnected before the command was sent.",
+          code: online ? "busy" : extra.offlineCode || "room_offline",
+        }), config);
         return;
       }
       send(socket, { type: "command_accepted", id: origId, room: room && room.id ? room.id : undefined, deviceId: extra.deviceId, timeoutMs }, config);
@@ -745,7 +596,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     }
     let best = null;
     for (const room of rooms.map.values()) {
-      if (!room.online || room.deviceId !== deviceId) continue;
+      if ((!room.online && !room.sealing) || room.deviceId !== deviceId) continue;
       if (normPath(room.cwd || "", platform) !== want) continue;
       if (!best || (room.lastActivity || 0) >= (best.lastActivity || 0)) best = room;
     }
@@ -758,19 +609,28 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     const sessionId = typeof harnessArgs.sessionId === "string" ? harnessArgs.sessionId : "";
     const hasCwd = !!cwd;
     const hasSid = !!sessionId;
+    if (hasSid && deviceRecord.fileWrites?.has(sessionId)) {
+      send(socket, ackFrame(origId, false, { code: "busy", error: "The selected session is being edited", deviceId: deviceRecord.id }), config);
+      return;
+    }
     if (hasCwd === hasSid) {
       send(socket, ackFrame(origId, false, { error: HARNESS_ARGS, code: "bad_args", deviceId: deviceRecord.id }), config);
       return;
     }
     if (hasCwd) {
       // P9 C: allow cwd in the device allowlist or under browseRoots (relay coarse check; attach re-checks realpath)
-      const allowed = cwdAllowed(deviceRecord.projects, cwd, deviceRecord.platform) ||
-        (hasCap(deviceRecord.conn, "fs.browse") && underRoots(deviceRecord.browseRoots, cwd, deviceRecord.platform));
+      const allowed = allows(deviceRecord.sessionPolicy, cwd) && (
+        cwdAllowed(deviceRecord.projects, cwd, deviceRecord.platform) ||
+        (hasCap(deviceRecord.conn, "fs.browse") && underRoots(deviceRecord.browseRoots, cwd, deviceRecord.platform)));
       if (!allowed) {
         send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.cwd_not_allowed, code: "cwd_not_allowed", deviceId: deviceRecord.id }), config);
         return;
       }
       const running = onlineRoomByCwd(deviceRecord.id, cwd, deviceRecord.platform, deviceRecord.activeRoomId);
+      if (running?.sealing) {
+        send(socket, ackFrame(origId, false, { deviceId: deviceRecord.id, code: "crypto_required" }), config);
+        return;
+      }
       if (running) {
         send(socket, ackFrame(origId, true, { deviceId: deviceRecord.id, data: { status: "already_running", roomId: running.id } }), config);
         return;
@@ -783,6 +643,10 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
         return;
       }
       const live = rooms.peek(sessionId);
+      if (live?.sealing) {
+        send(socket, ackFrame(origId, false, { deviceId: deviceRecord.id, code: "crypto_required" }), config);
+        return;
+      }
       if (live && live.online) {
         // The registry has one live owner per room ID. Opening the wrong
         // copy or launching a competing bridge could redirect the next send.
@@ -812,8 +676,8 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
       dedupeScope: deviceRecord.id,
       deviceId: deviceRecord.id,
       offlineCode: "device_offline",
-      onForward: () => { deviceRecord.startInFlight = true; },
-      onSettle: () => { deviceRecord.startInFlight = false; },
+      onForward: () => { deviceRecord.startInFlight = true; deviceRecord.startTarget = sessionId; },
+      onSettle: () => { deviceRecord.startInFlight = false; deviceRecord.startTarget = null; },
     });
   }
 
@@ -822,7 +686,9 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
   function fileCacheBackfill(scope, path) {
     const fill = relayContext.fileCache.beginRead(scope, path);
     return (result) => {
-      if (result && result.ok && result.data) fill(result.data);
+      if (result?.ok && result.data) fill(result.data);
+      else if (result?.ok === false && (result.code === "not_found" || result.code === "unsupported" ||
+          result.code === "payload_too_large")) fill(null);
     };
   }
 
@@ -833,7 +699,6 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     const commandArgs = frame.args && typeof frame.args === "object" ? frame.args : {};
     const accountId = viewerAccount();
     const deviceRecord = devices.get(deviceId);
-    const dev = deviceRecord; // Anchor shape pinned by ui-sync.test.mjs for file-level command routing
     if (deviceRecord && deviceRecord.accountId && deviceRecord.accountId !== accountId) {
       send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.no_device, code: "no_device", deviceId }), config);
       return;
@@ -846,50 +711,51 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
       send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.no_device, code: "no_device", deviceId }), config);
       return;
     }
+    if (rejectStaleAccess(socket, frame, deviceId, origId)) return;
     if (rejectPolicyBlockedCommand(socket, frame, cmdName, { deviceId })) return;
     if (config.requireAdminForCommands === true && ADMIN_ONLY_COMMANDS.has(cmdName) && rejectAdminAny(socket, frame)) return;
-    // Device-level get_file: serve from 5-minute ephemeral memory cache when fresh (supports brief offline reads);
-    // fetch live and backfill cache after expiry.
-    let deviceGetFileScope = null;
-    if (cmdName === "get_file" && relayContext.fileCache) {
-      const targetAccountId = boundAccount(index, devices, deviceId, config.accountId);
-      const wantSessionId = typeof commandArgs.sessionId === "string" ? commandArgs.sessionId.trim() : "";
-      const wantCwd = typeof commandArgs.cwd === "string" ? commandArgs.cwd.trim() : "";
-      const platform = (deviceRecord && deviceRecord.platform) || "";
-      let indexedRow = null;
-      if (wantSessionId) {
-        try { indexedRow = index.getSession(targetAccountId, deviceId, wantSessionId); } catch { indexedRow = null; }
+    const policy = index.sessionPolicy(accountId, deviceId);
+    if (cmdName === "list_dirs" && policy?.mode === "projects") {
+      send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.cwd_not_allowed, code: "cwd_not_allowed", deviceId }), config);
+      return;
+    }
+    if (cmdName === "get_file") {
+      const target = deviceFileTarget({ rooms, index, accountId }, deviceId, commandArgs, policy);
+      const room = target.room;
+      const deviceOnly = !room;
+      const remote = room ? room.local : deviceRecord?.conn;
+      const encrypted = room ? !!store.encInfo(room.id) : !!target.archive?.firstMessageEnc;
+      const grant = fileGrant(socket, remote, deviceRecord, room, encrypted, commandArgs);
+      let code = target.code || grant.code;
+      if (!code && encrypted && !hasCap(socket, "crypto.content")) code = "crypto_required";
+      if (!code && !grant.sealed && plaintextPolicy() === "deny") code = "unsupported";
+      if (code) {
+        const error = DEVICE_ERRORS[code] || PROTOCOL.errors[code]?.message || "File unavailable";
+        send(socket, ackFrame(origId, false, { deviceId, error, code }), config);
+        return;
       }
-      const cwdMismatch = !!(
-        wantSessionId &&
-        wantCwd &&
-        indexedRow &&
-        indexedRow.cwd &&
-        normPath(wantCwd, platform) !== normPath(indexedRow.cwd, platform)
-      );
-      const effectiveCwd = wantCwd || (indexedRow && indexedRow.cwd) || "";
-      const matchedForCache = effectiveCwd ? onlineRoomByCwd(deviceId, effectiveCwd, platform) : null;
-      const encSession = !!((matchedForCache && store.encInfo(matchedForCache.id)) || (wantSessionId && store.encInfo(wantSessionId)));
-      if (effectiveCwd && !cwdMismatch && !encSession) {
-        deviceGetFileScope = {
-          accountId: targetAccountId,
-          deviceId,
-          roomId: (matchedForCache && matchedForCache.id) || wantSessionId,
-          cwd: effectiveCwd,
-          platform,
-        };
-        if (commandArgs.forceRefresh !== true) {
-          const cached = relayContext.fileCache.get(deviceGetFileScope, commandArgs.path);
-          if (cached) {
-            send(socket, ackFrame(origId, true, {
-              ...(matchedForCache ? { room: matchedForCache.id } : {}),
-              deviceId,
-              data: cached,
-            }), config);
-            return;
-          }
+      const extra = { deviceId, fileGrant: grant };
+      // A directory-only read still goes through the host's project
+      // validation unless a live room vouches for its exact location.
+      if (!deviceOnly && !grant.sealed && relayContext.fileCache) {
+        const scope = { accountId, deviceId, roomId: room.id, cwd: room.cwd, platform: policy.platform };
+        const cached = commandArgs.forceRefresh !== true && relayContext.fileCache.get(scope, commandArgs.path);
+        if (cached) {
+          send(socket, ackFrame(origId, true, { room: room.id, deviceId, data: cached }), config);
+          return;
         }
+        extra.onResult = fileCacheBackfill(scope, commandArgs.path);
       }
+      if (remote?.readyState !== 1) {
+        send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.device_offline, code: "device_offline", deviceId }), config);
+        return;
+      }
+      if (room) rooms.touch(room);
+      const request = target.archive
+        ? { ...frame, args: { ...commandArgs, cwd: target.archive.cwd } }
+        : frame;
+      runCommand(socket, request, room || null, remote, extra);
+      return;
     }
     if (!deviceRecord || !deviceRecord.online || !deviceRecord.conn || deviceRecord.conn.readyState !== 1) {
       send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.device_offline, code: "device_offline", deviceId }), config);
@@ -908,276 +774,9 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
       runCommand(socket, frame, null, deviceRecord.conn, { dedupeScope: deviceId, deviceId });
       return;
     }
-    // System operations (device.ops): attach executes them, so the whole group
-    // always goes to the device connection — with or without an active session —
-    // and never to a room. This short-circuit must precede the active-room logic
-    // below, which would otherwise hand the command to the extension.
-    if (DEVICE_OPERATION_COMMANDS.has(cmdName) || DIRECT_DEVICE_COMMANDS.has(cmdName) || cmdName === "get_pi_update_info" || cmdName === "get_operation_status") {
-      runCommand(socket, frame, null, deviceRecord.conn, { dedupeScope: deviceId, deviceId });
-      return;
-    }
-    // File-level session ops do not require the target session to be active, but must run on an extension socket
-    // (or attach if it declares session.file_ops). P2-1 (spec D8): prefer a live room in the target session's cwd,
-    // then active room / any online room / session.file_ops fallback.
-    if (INACTIVE_SESSION_COMMANDS.has(cmdName) && DEVICE_COMMANDS.has(cmdName)) {
-      const ws = socket; // Anchor shape pinned by ui-sync.test.mjs: runCommand(ws, msg, targetRoom, local, extra)
-      const msg = frame; // Same anchor: incoming request frame
-      const targetPath = typeof commandArgs.sessionPath === "string" ? commandArgs.sessionPath : "";
-      const targetId = typeof commandArgs.sessionId === "string" && commandArgs.sessionId.trim()
-        ? commandArgs.sessionId.trim()
-        : sessionIdFromPath(targetPath);
-      const targetAccountId = boundAccount(index, devices, deviceId, config.accountId);
-      let row = null;
-      if (targetId) {
-        try { row = index.getSession(targetAccountId, deviceId, targetId); } catch {
-          send(socket, ackFrame(origId, false, { deviceId, code: "server_error", error: "Unable to read the session index" }), config);
-          return;
-        }
-        // A file menu may stay open across a replacement or a restore.
-        // Do not route an old operation to a new incarnation of this id.
-        if (row?.deleted || rooms.cleanup?.has(targetAccountId, deviceId, targetId) ||
-            (commandArgs.expectedClearedAt !== undefined && (!row || (row.clearedAt || 0) !== commandArgs.expectedClearedAt)) ||
-            (commandArgs.sessionId && row?.path && targetPath && normPath(row.path, dev.platform) !== normPath(targetPath, dev.platform))) {
-          send(socket, ackFrame(origId, false, { deviceId, code: "session_switched", error: PROTOCOL.errors.session_switched.message }), config);
-          return;
-        }
-        if (cmdName === "rename_session_file" && rooms.peek(targetId)?.online) {
-          send(socket, ackFrame(origId, false, { deviceId, code: "session_running", error: "Session is running and cannot be renamed directly" }), config);
-          return;
-        }
-      }
-      let local = null;
-      let targetRoom = null;
-      if (row && row.cwd) {
-        targetRoom = onlineRoomByCwd(deviceId, row.cwd, dev.platform || "");
-        if (targetRoom && targetRoom.local && targetRoom.local.readyState === 1) local = targetRoom.local;
-      }
-      const canDeviceFileOps = !!(hasCap(deviceRecord.conn, "session.file_ops") && deviceRecord.conn && deviceRecord.conn.readyState === 1);
-      if (!local && row && row.cwd && canDeviceFileOps) {
-        // Cross-project fallback: no online room in target cwd, delegate to attach declaring session.file_ops
-        targetRoom = null;
-        local = deviceRecord.conn;
-      }
-      if (!local) {
-        const active = dev.activeRoomId ? rooms.peek(dev.activeRoomId) : null;
-        if (active && active.online && active.deviceId === deviceId && active.local && active.local.readyState === 1) {
-          targetRoom = active;
-          local = active.local;
-        }
-      }
-      if (!local) {
-        for (const candidate of rooms.map.values()) {
-          if (candidate.deviceId === deviceId && candidate.local && candidate.local.readyState === 1) {
-            targetRoom = candidate;
-            local = candidate.local;
-            break;
-          }
-        }
-      }
-      if (!local && canDeviceFileOps) {
-        // Zero-online-room fallback: delegate to attach declaring session.file_ops
-        targetRoom = null;
-        local = deviceRecord.conn;
-      }
-      if (!local) {
-        // attach handles harness_start only; return device_no_active_session immediately when no extension room is online.
-        send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.device_no_active_session, code: "device_no_active_session", deviceId }), config);
-        return;
-      }
-      const extra = { dedupeScope: deviceId, deviceId };
-      // Keep deviceRecord.archives name and index in sync immediately after rename_session_file / fork_session_file.
-      if (cmdName === "rename_session_file" || cmdName === "fork_session_file") {
-        const archiveId = targetId;
-        const fallbackName = typeof commandArgs.name === "string" ? commandArgs.name : "";
-        extra.onResult = (result) => {
-          if (!result || !result.ok) return;
-          if (cmdName === "rename_session_file" && archiveId) {
-            const archives = deviceRecord.archives;
-            const body = archives && archives.get(archiveId);
-            const name = (result.data && typeof result.data.name === "string" && result.data.name) || fallbackName;
-            if (body && name) body.name = String(name).slice(0, 200);
-          }
-          const updatedSession = result.data && result.data.session;
-          if (updatedSession && typeof updatedSession.id === "string" && updatedSession.id) {
-            try {
-              if (!rooms.cleanup?.has(targetAccountId, deviceId, updatedSession.id)) {
-                const update = index.applyManifest(targetAccountId, deviceId, {
-                  full: false, updatedAt: Date.now(), sessions: [updatedSession], allowRestore: () => false,
-                }, Date.now(), null);
-                if (update?.libraryChanged) {
-                  deviceRecord.libraryRev = (deviceRecord.libraryRev || 0) + 1;
-                  rooms.broadcastRoomList();
-                }
-              }
-            } catch {}
-          }
-        };
-      }
-      // Body search routed at an enc room answers the same explicit unsupported
-      // marker as the room-addressed path (never a silent omission).
-      if (cmdName === "search_session_bodies" && targetRoom && store.encInfo(targetRoom.id)) {
-        send(socket, ackFrame(origId, false, { error: "This session is encrypted; body search is not supported", code: "unsupported", room: targetRoom.id, data: { unsupported: true, reason: "room_encrypted", roomId: targetRoom.id } }), config);
-        return;
-      }
-      runCommand(ws, msg, targetRoom, local, extra);
-      return;
-    }
-    const attachFileCacheHook = (extraObj, targetRoomForHook) => {
-      if (cmdName !== "get_file" || !relayContext.fileCache) return extraObj;
-      if (targetRoomForHook && store.encInfo(targetRoomForHook.id)) return extraObj;
-      const scope = deviceGetFileScope || (targetRoomForHook && targetRoomForHook.cwd
-        ? {
-            accountId: boundAccount(index, devices, deviceId, config.accountId),
-            deviceId,
-            roomId: targetRoomForHook.id,
-            cwd: targetRoomForHook.cwd,
-            platform: dev.platform || "",
-          }
-        : null);
-      if (!scope) return extraObj;
-      return { ...extraObj, onResult: fileCacheBackfill(scope, commandArgs.path) };
-    };
-    if (cmdName === "get_file" && ((typeof commandArgs.cwd === "string" && commandArgs.cwd.trim()) || (typeof commandArgs.sessionId === "string" && commandArgs.sessionId.trim()))) {
-      // get_file targeting a specific cwd or archived sessionId: prefer live room in that cwd, else attach socket
-      const wantCwd = typeof commandArgs.cwd === "string" ? commandArgs.cwd.trim() : "";
-      if (wantCwd) {
-        const matchedRoom = onlineRoomByCwd(deviceId, wantCwd, dev.platform || "");
-        if (matchedRoom && matchedRoom.local && matchedRoom.local.readyState === 1) {
-          rooms.touch(matchedRoom);
-          runCommand(socket, frame, matchedRoom, matchedRoom.local, attachFileCacheHook({ dedupeScope: deviceId, deviceId }, matchedRoom));
-          return;
-        }
-      }
-      runCommand(socket, frame, null, deviceRecord.conn, attachFileCacheHook({ dedupeScope: deviceId, deviceId }, null));
-      return;
-    }
-    const room = deviceRecord.activeRoomId ? rooms.peek(deviceRecord.activeRoomId) : null;
-    const roomReady = !!(room && room.online && room.deviceId === deviceId);
-    if (!roomReady) {
-      if (deviceRecord.activeRoomId) deviceRecord.activeRoomId = null;
-      // B-4: read-only device commands do not require an active session (still constrained by DEVICE_COMMANDS allowlist).
-      if ((READONLY_DEVICE_COMMANDS.has(cmdName) || FALLBACK_DEVICE_COMMANDS.has(cmdName)) && DEVICE_COMMANDS.has(cmdName)) {
-        runCommand(socket, frame, null, deviceRecord.conn, attachFileCacheHook({ dedupeScope: deviceId, deviceId }, null));
-        return;
-      }
-      send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.device_no_active_session, code: "device_no_active_session", deviceId }), config);
-      return;
-    }
-    if (!DEVICE_COMMANDS.has(cmdName)) {
-      send(socket, ackFrame(origId, false, { error: "This command requires a room", code: "bad_args", deviceId }), config);
-      return;
-    }
-    rooms.touch(room);
-    // Same enc-search marker on the active-room fallback path.
-    if (cmdName === "search_session_bodies" && store.encInfo(room.id)) {
-      send(socket, ackFrame(origId, false, { error: "This session is encrypted; body search is not supported", code: "unsupported", room: room.id, data: { unsupported: true, reason: "room_encrypted", roomId: room.id } }), config);
-      return;
-    }
-    runCommand(socket, frame, room, room.local, attachFileCacheHook({ dedupeScope: deviceId, deviceId }, room));
-  }
-
-  function afterHostDelete(accountId, deviceId, sessionId) {
-    const generation = rooms.cleanup?.generation ?? 0;
-    return result => {
-      if (!result?.ok) return;
-      if (result.data?.ok === false) {
-        Object.assign(result, { ok: false, code: "server_error", error: "Delete failed" });
-        return;
-      }
-      if (result.data?.sessionId && result.data.sessionId !== sessionId) {
-        Object.assign(result, { ok: false, code: "session_switched", error: PROTOCOL.errors.session_switched.message });
-        return;
-      }
-      if (rooms.cleanup?.completedSince(deviceId, sessionId, generation)) return;
-      const removed = purgeSessions({ accountId, deviceId, ids: [sessionId], rooms, store, devices, index, config });
-      if (!removed.includes(sessionId)) {
-        Object.assign(result, { ok: false, code: "cleanup_pending", error: PROTOCOL.errors.cleanup_pending.message });
-      }
-    };
-  }
-
-  /**
-   * Device-level delete_session routing (P9 B):
-   *   1. Online attach declaring session.files -> locate and delete by id (passing pathHint if indexed)
-   *   2. Otherwise online extension room in the target session's cwd (legacy R25 path)
-   *   3. Otherwise device_update_required (if online) or device_offline
-   * Only an existing tombstone returns already_deleted; server copies are purged only after confirmed deletion.
-   */
-  function routeDeleteSession(socket, frame) {
-    const origId = frame.id ? String(frame.id) : null;
-    const deviceId = String(frame.deviceId).trim();
-    const sessionId = String((frame.args && frame.args.sessionId) || "").trim();
-    if (!/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) {
-      send(socket, ackFrame(origId, false, { error: "Invalid session id", code: "bad_args", deviceId }), config);
-      return;
-    }
-    const deviceRecord = devices.get(deviceId);
-    // Resolve account server-side so offline devices never look up the wrong account.
-    const accountId = boundAccount(index, devices, deviceId, config.accountId);
-    if (accountId !== viewerAccount()) {
-      send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.no_device, code: "no_device", deviceId }), config);
-      return;
-    }
-    // Running sessions cannot be deleted.
-    const live = rooms.peek(sessionId);
-    if (live && live.online) {
-      send(socket, ackFrame(origId, false, { error: "Session is running and can’t be deleted", code: "session_running", deviceId }), config);
-      return;
-    }
-    let row = null;
-    try { row = index.getSession(accountId, deviceId, sessionId); } catch {
-      send(socket, ackFrame(origId, false, { deviceId, code: "server_error", error: "Unable to read the session index" }), config);
-      return;
-    }
-    if (!row?.deleted && frame.args?.expectedClearedAt !== undefined &&
-        (!row || (row.clearedAt || 0) !== frame.args.expectedClearedAt)) {
-      send(socket, ackFrame(origId, false, { deviceId, code: "session_switched", error: PROTOCOL.errors.session_switched.message }), config);
-      return;
-    }
-    if (live && !ownsSession(live, deviceId, accountId)) {
-      send(socket, ackFrame(origId, false, { deviceId, code: "session_switched", error: "Target session changed; operation was not executed" }), config);
-      return;
-    }
-    if (rooms.cleanup?.unavailable) {
-      send(socket, ackFrame(origId, false, { deviceId, code: "server_error", error: "Could not read pending removals. Check the relay storage and try again." }), config);
-      return;
-    }
-    const purge = afterHostDelete(accountId, deviceId, sessionId);
-    if (row?.deleted || rooms.cleanup?.has(accountId, deviceId, sessionId)) {
-      // The original has already gone. Even a manual retry is local only.
-      const result = { ok: true, data: { status: "already_deleted", method: null } };
-      purge(result);
-      send(socket, ackFrame(origId, result.ok, { deviceId, ...result }), config);
-      return;
-    }
-    const attachOk = deviceRecord && deviceRecord.online && deviceRecord.conn && deviceRecord.conn.readyState === 1 && hasCap(deviceRecord.conn, "session.files");
-    if (!row && !attachOk) {
-      // Neither indexed nor searchable by attach: cannot confirm deletion, leave server copies intact.
-      send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.session_not_found, code: "session_not_found", deviceId }), config);
-      return;
-    }
-    if (attachOk) {
-      const deleteArgs = { sessionId };
-      if (deviceRecord.trash || frame.args?.requireTrash === true) deleteArgs.requireTrash = true;
-      // Pass indexed path as a hint so attach distinguishes out-of-root from genuinely deleted.
-      if (row && typeof row.path === "string" && row.path) deleteArgs.pathHint = row.path;
-      runCommand(socket, { ...frame, args: deleteArgs }, null, deviceRecord.conn, { dedupeScope: deviceId, deviceId, onResult: purge });
-      return;
-    }
-    // Row exists but attach lacks session.files: try an online extension room in the same cwd.
-    const room = row.cwd ? onlineRoomByCwd(deviceId, row.cwd, deviceRecord ? deviceRecord.platform : "") : null;
-    if (room && room.local && room.local.readyState === 1) {
-      const args = { sessionId, sessionPath: row.path };
-      if (deviceRecord?.trash || frame.args?.requireTrash === true) args.requireTrash = true;
-      runCommand(socket, { ...frame, args }, room, room.local, { dedupeScope: deviceId, deviceId, onResult: purge });
-      return;
-    }
-    const code = deviceRecord && deviceRecord.online ? "device_update_required" : "device_offline";
-    send(socket, ackFrame(origId, false, {
-      error: code === "device_offline" ? "Device not connected; connect before deleting" : "The attach window for this device needs updating",
-      code,
-      deviceId,
-    }), config);
+    // The computer's control channel owns device diagnostics and system
+    // operations, regardless of which room happens to be in the foreground.
+    runCommand(socket, frame, null, deviceRecord.conn, { dedupeScope: deviceId, deviceId });
   }
 
   // Share a single completion callback per index job. Native promises
@@ -1252,8 +851,10 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
       // or trigger get_state and the other subscribe side effects again.
       const repair = hasCap(socket, "viewer.live-replay") ? (room, streams) => {
         if (socket._room !== room || !room.viewers.has(socket) || !room.online) return;
-        if (store.encInfo?.(room.id)) return;
-        if (streams.has("message_update")) sendCachedAssistant(socket, room, config, store, true);
+        if (streams.has("message_update")) {
+          if (room.contentKeyHost) livePreview.request(socket, room, config);
+          else sendCachedAssistant(socket, room, config, store, true);
+        }
         if (streams.has("tool_execution_update")) sendCachedTools(socket, room, config, true);
       } : undefined;
       installViewerFlow(socket, config, viewerBudget, repair);
@@ -1264,7 +865,9 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
       if (!room) return;
       socket._viewerFlow?.leave();
       socket._room = null;
+      socket._terminal = null;
       room.viewers.delete(socket);
+      livePreview.leave(socket, room);
       stopResend(room);
       if (!room.viewers.size && !room.online) store.releaseCache?.(room.id);
       pushDialogGate(room, config);
@@ -1300,47 +903,45 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
       });
     }
 
+    let queries;
     const viewerHandlers = {
       onMessage(frame) {
         const state = socket._state;
         if (!state.authed) {
+          if (frame.type === "auth" && rejectIncompatible(socket, frame, config)) return;
           // Viewer challenge-response auth (crypto Phase 2, design §3.3): an auth frame
           // carrying keyFp starts a challenge, auth_response completes it. Isomorphic to
           // the local channel: the nonce lives only in connection memory and is deleted
           // on first use whatever the outcome, and the shared 10s unauthenticated
           // deadline (attachCommon's authTimer) is never extended by the challenge.
           const failKeyAuth = (code, error) => {
+            if (code === "server_error") {
+              send(socket, { type: "auth_result", ok: false, code, retryable: true, error: PROTOCOL.errors[code].message }, config);
+              try { socket.close(1013, "viewer registration unavailable"); } catch {}
+              return;
+            }
             noteAuthFailure(source);
             send(socket, { type: "auth_result", ok: false, error: error || PROTOCOL.errors[code].message, code }, config);
             try { socket.close(4003, "unauthorized"); } catch {}
           };
+          if (frame.type === "auth" && (state.viewerKeyAuth || !singleCredential(frame, "viewer"))) {
+            failKeyAuth("auth_failed", "Use one valid viewer credential");
+            return;
+          }
           if (frame.type === "auth_response") {
             const pend = state.viewerKeyAuth;
             delete state.viewerKeyAuth;
             if (!pend) { failKeyAuth("auth_failed", "No pending challenge to verify. Please restart auth."); return; }
             if (Date.now() > pend.expiresAt) { failKeyAuth("auth_failed", "Authentication challenge expired. Please reconnect and try again."); return; }
             const row = viewerRowSafe(pend.viewerId);
+            if (row === undefined) return failKeyAuth("server_error");
             if (row && row.revokedAt) { failKeyAuth("device_revoked"); return; }
-            if (!row || !row.signPub || keyFingerprint(row.signPub) !== pend.keyFp) { failKeyAuth("device_mismatch"); return; }
+            if (!row || row.signPub !== pend.signPub || row.boxPub !== pend.boxPub) { failKeyAuth("device_mismatch"); return; }
             // The VIK is P-256: WebCrypto signatures are ECDSA/SHA-256 in IEEE P1363
             // form; the payload is the shared auth payload with viewerId as identity.
             if (!verifyP256(row.signPub, authPayload(pend.viewerId, pend.nonce, pend.clientNonce), frame.sig)) {
               log("viewer key auth signature verification failed:", pend.viewerId);
               failKeyAuth("auth_failed", "Invalid signature");
-              return;
-            }
-            const protoError = helloVersionError(pend.hello);
-            if (protoError) {
-              log("viewer protocol version too low; rejecting handshake:", protoError.message, "source:", source);
-              send(socket, {
-                type: "auth_result",
-                ok: false,
-                code: protoError.code,
-                error: protoError.message,
-                proto: PROTOCOL.proto,
-                minProto: PROTOCOL.minProto,
-              }, config);
-              try { socket.close(4003, "unsupported protocol"); } catch {}
               return;
             }
             noteAuthSuccess(source);
@@ -1353,19 +954,13 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             state.auth = "key";
             state.viewerId = pend.viewerId;
             state.accountId = viewerAccount();
+            relayContext.contentKeys.register(socket, "viewer", pend.viewerId, row);
             state.connectedAt = Date.now();
             state.controller = createControllerMeta(state.client, socket._userAgent, { now: state.connectedAt });
-            // New key-auth surface only: auth:"key", the bound viewerId, and the
-            // account's agreed ackFp (null while unknown or diverged, §7). The token
-            // path's auth_result below stays byte-identical for existing clients.
-            const authResult = { type: "auth_result", ok: true, proto: PROTOCOL.proto, caps: RELAY_CAPS, boot: rooms.boot, maxPayloadBytes: config.maxPayloadBytes, rooms: rooms.listFor(socket), devices: devicesViewFor(socket, rooms.deviceSnapshot(viewerAccount())), auth: "key", viewerId: pend.viewerId, ackFp: ackTrackerOf(relayContext).knownAckFp(viewerAccount()) };
+            const authResult = { type: "auth_result", ok: true, proto: PROTOCOL.proto, caps: RELAY_CAPS, boot: rooms.boot, maxPayloadBytes: config.maxPayloadBytes, ...rooms.rosterFor(socket), auth: "key", viewerId: pend.viewerId, viewerAdmin: row.admin === true, ackFp: ackTrackerOf(relayContext).knownAckFp(viewerAccount()) };
             if (config.serverName) authResult.serverName = config.serverName;
-            if (hasCap(socket, "room.inbox")) {
-              authResult.inbox = rooms.inboxSnapshotFor(socket);
-            }
             sendAuthResult(socket, authResult);
-            replaySessionArchives(socket, devices, config, viewerAccount());
-            broadcastControllers();
+            controllers.changed(state.accountId);
             log("viewer authenticated (key)", pend.viewerId, helloText(state));
             return;
           }
@@ -1373,6 +968,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             const viewerId = typeof frame.viewerId === "string" ? frame.viewerId.trim() : "";
             if (!viewerId || !safeId(viewerId)) { failKeyAuth("device_mismatch", "Key authentication requires a valid viewerId"); return; }
             const row = viewerRowSafe(viewerId);
+            if (row === undefined) return failKeyAuth("server_error");
             if (row && row.revokedAt) { failKeyAuth("device_revoked"); return; }
             if (!row || !row.signPub) { failKeyAuth("device_mismatch", "This viewer has no registered public key and cannot sign in with a key (register the viewer first)"); return; }
             if (!p256PubKey(row.signPub)) { failKeyAuth("device_mismatch", "Invalid viewer signing public key in roster"); return; }
@@ -1380,46 +976,27 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             const clientNonce = b64buf(frame.clientNonce);
             if (!clientNonce || clientNonce.length < 16 || clientNonce.length > 64) { failKeyAuth("auth_failed", "Invalid clientNonce (must be 16-64 bytes, base64-encoded)"); return; }
             const nonce = crypto.randomBytes(PROTOCOL.limits.authNonceBytes);
-            state.viewerKeyAuth = { viewerId, keyFp: frame.keyFp, nonce, clientNonce, hello: frame, expiresAt: Date.now() + 10000 };
+            state.viewerKeyAuth = { viewerId, signPub: row.signPub, boxPub: row.boxPub, nonce, clientNonce, hello: frame, expiresAt: Date.now() + 10000 };
             send(socket, { type: "auth_challenge", nonce: nonce.toString("base64"), expiresAt: state.viewerKeyAuth.expiresAt }, config);
             return;
           }
           if (frame.type === "auth" && frame.role === "viewer" && config.viewerToken && safeEqual(frame.token, config.viewerToken)) {
-            // L-12: reject explicit proto below minProto; omitted proto remains v3-compatible.
-            const protoError = helloVersionError(frame);
-            if (protoError) {
-              log("viewer protocol version too low; rejecting handshake:", protoError.message, "source:", source);
-              send(socket, {
-                type: "auth_result",
-                ok: false,
-                code: protoError.code,
-                error: protoError.message,
-                proto: PROTOCOL.proto,
-                minProto: PROTOCOL.minProto,
-              }, config);
-              try { socket.close(4003, "unsupported protocol"); } catch {}
-              return;
-            }
             noteAuthSuccess(source);
             releaseUnauthenticated();
             state.authed = true;
             state.accountId = viewerAccount();
+            state.auth = "token";
             Object.assign(state, parseHello(frame));
             clearTimeout(state.authTimer);
             startViewerFlow();
             rooms.viewers.add(socket);
             state.connectedAt = Date.now();
             state.controller = createControllerMeta(state.client, socket._userAgent, { now: state.connectedAt });
-            const authResult = { type: "auth_result", ok: true, proto: PROTOCOL.proto, caps: RELAY_CAPS, boot: rooms.boot, maxPayloadBytes: config.maxPayloadBytes, rooms: rooms.listFor(socket), devices: devicesViewFor(socket, rooms.deviceSnapshot(viewerAccount())) };
+            const authResult = { type: "auth_result", ok: true, proto: PROTOCOL.proto, caps: RELAY_CAPS, boot: rooms.boot, maxPayloadBytes: config.maxPayloadBytes, ...rooms.rosterFor(socket) };
             if (config.serverName) authResult.serverName = config.serverName;
-            // Inbox ledger snapshot (design D section 1, capability-gated): only attached for room.inbox clients.
-            if (hasCap(socket, "room.inbox")) {
-              authResult.inbox = rooms.inboxSnapshotFor(socket);
-            }
             sendAuthResult(socket, authResult);
-            replaySessionArchives(socket, devices, config, viewerAccount());
-            broadcastControllers();
-            log("viewer authenticated (rooms:", rooms.list().length, ")", helloText(state));
+            controllers.changed(state.accountId);
+            log("viewer authenticated (rooms:", authResult.rooms.length, ")", helloText(state));
           } else {
             // Reject business/malformed frames before auth without side effects.
             noteAuthFailure(source);
@@ -1428,234 +1005,16 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
           }
           return;
         }
-        if (["schedule_create", "schedule_list", "schedule_text", "schedule_cancel"].includes(frame.type) &&
-            hasCap(socket, "room.schedule") && rooms.schedule?.store.unavailable(viewerAccount())) {
-          send(socket, ackFrame(frame.id, false, { code: "server_error", error: "Saved schedules could not be read. Try again later." }), config);
-          return;
-        }
         switch (frame.type) {
-          case "usage_get": {
-            // P10: read-only aggregated usage activity for the account's devices.
-            if (!relayContext.usage) { send(socket, { type: "usage_snapshot", deviceId: typeof frame.deviceId === "string" ? frame.deviceId : "", available: false, reason: "unsupported", requestId: typeof frame.requestId === "string" ? frame.requestId : undefined }, config); break; }
-            relayContext.usage.handleGet(socket, frame, viewerAccount());
-            break;
-          }
-          case "list_rooms": {
-            const listFrame = { type: "room_list", devices: devicesViewFor(socket, rooms.deviceSnapshot(viewerAccount())), rooms: rooms.listFor(socket) };
-            if (hasCap(socket, "session.cleanup")) listFrame.cleanupPending = !!rooms.cleanup?.pending.size;
-            // Inbox ledger snapshot (design D section 1): capability-gated like auth_result.
-            if (hasCap(socket, "room.inbox")) listFrame.inbox = rooms.inboxSnapshotFor(socket);
-            send(socket, listFrame, config);
-            break;
-          }
-          case "controllers_get": {
-            // Query online controllers (Web / phone / tablet) and reachable deployment URLs (for QR join).
-            socket._controllersSubscribed = true;
-            const snap = buildControllersSnapshot(rooms.viewers, socket);
-            const access = resolveDeploymentAccess(config, relayContext);
-            send(socket, {
-              type: "controllers_state",
-              ...(typeof frame.id === "string" && frame.id ? { id: frame.id } : null),
-              controllers: snap.controllers,
-              counts: snap.counts,
-              access,
-            }, config);
-            break;
-          }
-          case "inbox_dismiss": {
-            // Manual inbox dismiss (design D section 1): local relay command, clears done/error only.
-            if (!hasCap(socket, "room.inbox")) {
-              send(socket, errorFrame("unsupported", "This client did not declare the room.inbox capability", { id: frame.id ? String(frame.id) : null }), config);
-              return;
-            }
-            if (hasCap(socket, "inbox.dismiss")) {
-              const seen = frame.seenIn !== undefined;
-              if (seen && (!hasCap(socket, "inbox.read") || !socket._room || frame.seenIn !== socket._room.id ||
-                  frame.key !== `turn:${socket._room.id}:${frame.expectedAt}`)) {
-                send(socket, ackFrame(frame.id, false, { code: "bad_args", error: "Invalid request" }), config);
-                break;
-              }
-              const result = rooms.dismissInboxChecked(viewerAccount(), frame.key, frame.expectedAt, seen);
-              send(socket, ackFrame(frame.id, !result.error, result.error ? result : {}), config);
-              break;
-            }
-            rooms.dismissInbox(typeof frame.key === "string" ? frame.key : "");
-            break;
-          }
-          case "schedule_create": {
-            // Schedules (design D section 3): handled locally by the relay; changes broadcast via schedule_update.
-            const origId = frame.id ? String(frame.id) : null;
-            if (!hasCap(socket, "room.schedule")) {
-              send(socket, errorFrame("unsupported", "This client did not declare the room.schedule capability", { id: origId }), config);
-              return;
-            }
-            const roomId = typeof frame.roomId === "string" ? frame.roomId : "";
-            const room = rooms.peek(roomId);
-            if (!room) {
-              const prior = rooms.previousSchedule(viewerAccount(), frame);
-              if (prior?.entry) {
-                const target = { id: roomId, deviceId: prior.entry.deviceId, accountId: prior.entry.accountId };
-                if (rejectChangedTarget(socket, frame, target, origId)) return;
-                send(socket, ackFrame(origId, true, { room: roomId, data: prior.entry, dedup: true }), config);
-                return;
-              }
-              send(socket, ackFrame(origId, false, prior || { room: roomId || undefined, error: "Session not found", code: "no_room" }), config);
-              return;
-            }
-            if (rejectChangedTarget(socket, frame, room, origId)) return;
-            const scheduleResult = rooms.createSchedule(viewerAccount(), { ...frame, roomId: room.id });
-            if (!scheduleResult.entry) {
-              send(socket, ackFrame(origId, false, { room: room.id, error: scheduleResult.error, code: scheduleResult.code }), config);
-              return;
-            }
-            send(socket, ackFrame(origId, true, { room: room.id, data: scheduleResult.entry }), config);
-            break;
-          }
-          case "schedule_cancel": {
-            // Cancel an armed schedule via scheduleId (leaving frame.id for ack correlation).
-            const origId = frame.id ? String(frame.id) : null;
-            if (!hasCap(socket, "room.schedule")) {
-              send(socket, errorFrame("unsupported", "This client did not declare the room.schedule capability", { id: origId }), config);
-              return;
-            }
-            const entry = rooms.cancelSchedule(viewerAccount(), typeof frame.scheduleId === "string" ? frame.scheduleId : "", hasCap(socket, "schedule.stop"));
-            if (entry?.error) {
-              send(socket, ackFrame(origId, false, entry), config);
-              return;
-            }
-            if (!entry) {
-              send(socket, ackFrame(origId, false, { error: "Scheduled message not found or already finished", code: "not_found" }), config);
-              return;
-            }
-            send(socket, ackFrame(origId, true, { room: entry.roomId, data: entry }), config);
-            break;
-          }
-          case "schedule_list": {
-            // Query schedules for one room (same source as room_list / schedule_update).
-            const origId = frame.id ? String(frame.id) : null;
-            if (!hasCap(socket, "room.schedule")) {
-              send(socket, errorFrame("unsupported", "This client did not declare the room.schedule capability", { id: origId }), config);
-              return;
-            }
-            const roomId = typeof frame.roomId === "string" ? frame.roomId : "";
-            send(socket, ackFrame(origId, true, { room: roomId || undefined, data: { schedules: rooms.scheduleList(viewerAccount(), roomId) } }), config);
-            break;
-          }
-          case "schedule_text": {
-            // One schedule's full text on demand: room lists carry only a
-            // preview, so a viewer that needs the text asks for it by id and
-            // is the only one that receives it. Same cap gate as schedule_list.
-            const origId = frame.id ? String(frame.id) : null;
-            if (!hasCap(socket, "room.schedule")) {
-              send(socket, errorFrame("unsupported", "This client did not declare the room.schedule capability", { id: origId }), config);
-              return;
-            }
-            const found = rooms.scheduleText(viewerAccount(), typeof frame.scheduleId === "string" ? frame.scheduleId : "");
-            if (!found) {
-              send(socket, ackFrame(origId, false, { error: "Scheduled message not found", code: "not_found" }), config);
-              return;
-            }
-            send(socket, ackFrame(origId, true, { room: found.roomId, data: { id: found.id, text: found.text } }), config);
-            break;
-          }
-          case "session_preview": {
-            requestPreview(socket, frame, { devices, rooms, index, accountId: viewerAccount(), config });
-            break;
-          }
-          case "session_check": {
-            if (!hasCap(socket, "session.cleanup") || !hasCap(socket, "session.purge")) break;
-            const deviceId = typeof frame.deviceId === "string" ? frame.deviceId.trim() : "";
-            if (!deviceId || deviceId.length > 256 || !Array.isArray(frame.ids) || frame.ids.length > 200) break;
-            // This is read-only. Neither absence, a loading error, nor an
-            // unfinished purge is authority to erase a browser's local work.
-            const accountId = viewerAccount();
-            const ids = [...new Set(frame.ids.filter(safeId))];
-            const deferred = () => send(socket, { type: "session_check_deferred", deviceId, ids }, config);
-            if (!ids.length) break;
-            if (rooms.cleanup?.unavailable) { deferred(); break; }
-            try {
-              const gone = [], restored = [];
-              for (const id of ids) {
-                if (rooms.cleanup?.has(accountId, deviceId, id)) continue;
-                const row = index.getSession(accountId, deviceId, id);
-                if (row?.deleted) {
-                  const live = rooms.peek(id);
-                  if (live?.online && ownsSession(live, deviceId, accountId)) restored.push([id, Math.trunc(row.updatedAt)]);
-                  else gone.push(id);
-                } else if (row?.clearedAt) restored.push([id, row.clearedAt]);
-              }
-              if (gone.length) send(socket, { type: "session_removed", deviceId, ids: gone }, config);
-              if (restored.length) send(socket, { type: "session_generations", deviceId, restored }, config);
-            } catch { deferred(); }
-            break;
-          }
-          case "get_sessions": {
-            const origId = frame.id ? String(frame.id) : null;
-            const deviceId = typeof frame.deviceId === "string" ? frame.deviceId.trim() : "";
-            // R-5: trust only the connection's authenticated account (viewerAccount), ignoring frame.accountId.
-            const accountId = viewerAccount();
-            if (origId) {
-              const key = queryKey(socket, origId);
-              // Clear any previous timer for the same (connection, id) so a duplicate query cannot time out the newer one.
-              const stale = rooms.viewerQueries.get(key);
-              if (stale) clearTimeout(stale.timer);
-              const timer = setTimeout(() => {
-                if (!rooms.viewerQueries.has(key)) return;
-                rooms.viewerQueries.delete(key);
-                send(socket, errorFrame("timeout", "Query timed out", { id: origId, deviceId }), config);
-              }, 10000);
-              timer.unref();
-              rooms.viewerQueries.set(key, { ws: socket, timer });
-            }
-            const finishQuery = () => {
-              const query = origId && rooms.viewerQueries.get(queryKey(socket, origId));
-              if (!query) return;
-              clearTimeout(query.timer);
-              rooms.viewerQueries.delete(queryKey(socket, origId));
-            };
-            try {
-              let row = null;
-              if (deviceId) {
-                try { row = index.getDeviceRow(accountId, deviceId); } catch (rosterError) { log("get_sessions roster read failed:", rosterError.message); }
-              }
-              if (!deviceId || !row) {
-                send(socket, errorFrame("no_device", DEVICE_ERRORS.no_device, { id: origId, deviceId }), config);
-                return;
-              }
-              const limit = config.maxSessionsListed || 200;
-              const listed = index.listSessions(accountId, deviceId, { limit });
-              const sessions = listed.sessions.filter(row => !rooms.cleanup?.has(accountId, deviceId, row.id)).map((listedSession) => {
-                const room = rooms.peek(listedSession.id);
-                return {
-                  ...(listedSession.clearedAt ? { clearedAt: listedSession.clearedAt } : {}),
-                  id: listedSession.id,
-                  name: listedSession.name || "",
-                  path: listedSession.path || "",
-                  // Forward fork lineage pointer (R3-3) stored by AccountIndex
-                  parentSession: listedSession.parentSession || null,
-                  // Crypto Phase 3: a sealed preview envelope stored on the
-                  // index row is served inside firstMessage -- the form the
-                  // web session parser reads (firstMessageEncOf) -- so the
-                  // device library list can decrypt it; plaintext rows are
-                  // served exactly as before.
-                  firstMessage: listedSession.firstMessage ? listedSession.firstMessage : (listedSession.firstMessageEnc || null),
-                  // Normalize legacy stored paths (e.g. D:/x) on output without mutating disk records
-                  cwd: canonicalCwd(listedSession.cwd || "", row.platform),
-                  messageCount: listedSession.messageCount || 0,
-                  sizeBytes: listedSession.sizeBytes || 0,
-                  updatedAt: listedSession.updatedAt || 0,
-                  active: !!listedSession.active,
-                  online: !!(room?.online && ownsSession(room, deviceId, accountId)),
-                  deleted: false,
-                };
-              });
-              send(socket, { type: "session_list", id: origId, deviceId, sessions, truncated: !!listed.truncated }, config);
-            } catch (queryError) {
-              log("get_sessions failed:", queryError.message);
-              send(socket, errorFrame("server_error", "Failed to read session list", { id: origId }), config);
-            } finally {
-              finishQuery();
-            }
+          case "mutation":
+          case "query":
+          case "cancel": {
+            queries ??= new ViewerQueries(socket, {
+              rooms, devices, config, index, store, controllers, adminProblem, deviceAdmin, source, usage: relayContext.usage,
+              host: relayContext.host, operations: relayContext.operations,
+            });
+            socket._dataQueries = queries;
+            queries.handle(frame);
             break;
           }
           case "subscribe": {
@@ -1666,12 +1025,34 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               send(socket, errorFrame("no_room", "Session not found", { room: rid, id }), config);
               return;
             }
-            if (rooms.cleanup?.holdsRoom(rid)) {
-              send(socket, errorFrame("cleanup_pending", undefined, { room: rid, id }), config);
+            if (peeked?.sealing) {
+              send(socket, errorFrame("crypto_required", "The computer is preparing this session's content key", { room: rid, id }), config);
               return;
             }
-            // Valid room = present in registry or transcript store; never create phantom rooms.
-            if (!peeked && !store.exists(rid)) {
+            if (rooms.cleanup?.holdsRoom(rid)) {
+              const deviceId = peeked?.deviceId || frame.expectedDeviceId;
+              const account = viewerAccount();
+              const known = !index.hasProjectRestrictions(account) ||
+                (safeId(deviceId) && rooms.cleanup.has(account, deviceId, rid) && index.getSession(account, deviceId, rid));
+              send(socket, errorFrame(known ? "cleanup_pending" : "no_room", undefined, { room: rid, id }), config);
+              return;
+            }
+            // On a cold start authorize the exact copy before looking at
+            // any metadata or making it part of the live registry.
+            let location;
+            const constrained = !peeked && index.hasProjectRestrictions(viewerAccount());
+            if (constrained) {
+              location = coldTarget({ index, store, devices }, viewerAccount(), rid, frame.expectedDeviceId);
+            } else if (!peeked) {
+              location = rooms.locateRoom(rid);
+            }
+            if (!peeked && (constrained ? !location : !store.exists(rid))) {
+              send(socket, errorFrame("no_room", "Session not found", { room: rid, id }), config);
+              return;
+            }
+            const target = peeked || { id: rid, accountId: viewerAccount(), deviceId: location?.deviceId };
+            if (rejectChangedTarget(socket, frame, target, id, true)) return;
+            if (constrained && !store.bindTranscript(rid, location, { replace: true })) {
               send(socket, errorFrame("no_room", "Session not found", { room: rid, id }), config);
               return;
             }
@@ -1694,7 +1075,14 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               return;
             }
             const room = rooms.get(rid);
-            if (!peeked) room.accountId = viewerAccount();
+            if (!peeked) {
+              room.accountId = viewerAccount();
+              if (location) {
+                room.deviceId = location.deviceId;
+                room.cwd = location.cwd;
+                room.platform = location.platform || null;
+              }
+            }
             const already = room.viewers.has(socket);
             // L-19: validate capacity and join the new room before leaving the old room so room_full never drops it.
             if (!already) {
@@ -1707,10 +1095,8 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             }
             if (socket._room && socket._room !== room) leaveRoom();
             socket._room = room;
-            // A new UI may subscribe behind the home screen or while a
-            // tab is hidden. Only legacy clients mark a turn read on join.
-            const explicitRead = hasCap(socket, "room.inbox") && hasCap(socket, "inbox.dismiss") && hasCap(socket, "inbox.read");
-            if (!explicitRead && clearRoomTurnEnd(room)) broadcastRoomAttention(rooms, room, config);
+            // A hidden tab can subscribe. Only an explicit read receipt
+            // may settle the unread turn for this account.
             const subscribedFrame = { type: "subscribed", room: room.id, online: room.online, busy: room.busy };
             if (id) subscribedFrame.id = id;
             if (room.online && room.turnStopped) subscribedFrame.turnStopped = true;
@@ -1719,7 +1105,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             const since = frame.since && typeof frame.since === "object" ? { rev: String(frame.since.rev || ""), seq: Number(frame.since.seq) } : null;
             // When persistence is off and memory has no snapshot, request resend from extension (3s fallback).
             const freshSnap = room.snap && room.snap.body && room.snap.at + config.snapshotCacheTtlMs > Date.now();
-            if (!config.persistTranscripts && room.online && room.local && !freshSnap) {
+            if (!config.persistTranscripts && room.online && room.local && !room.confirmedEmpty && !freshSnap) {
               let mem = null;
               try {
                 mem = store.snapshot(room.id, { limit: config.maxSnapshotRecords, maxBytes: config.maxSnapshotBytes });
@@ -1743,7 +1129,8 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
                     sendCachedRemoteQueue(socket, room, config);
                     sendCachedTaskList(socket, room, config);
                     sendCachedAgentState(socket, room, config);
-                    // Skip in-progress assistant draft and tool args on incremental `since` sync
+                    if (room.contentKeyHost) livePreview.request(socket, room, config);
+                    // Plain drafts already exist at the incremental subscriber.
                     sendCachedTools(socket, room, config);
                     sendCachedToolEnds(socket, room, config);
                     sendCachedAutoRetry(socket, room, config);
@@ -1803,83 +1190,56 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             if (previous) rooms.broadcastRoomList();
             break;
           }
-          case "history": {
-            // Pagination is deprecated (full-mirror semantics); reply explicitly instead of dropping silently
-            send(socket, ackFrame(frame.id, false, { error: "history pagination is deprecated; use the snapshot returned on subscribe", code: "unsupported" }), config);
-            break;
-          }
-          case "message": {
-            const room = ownRoom(frame.room);
-            if (!room) {
-              send(socket, ackFrame(frame.id, false, { error: "Session not found", code: "no_room" }), config);
-              return;
-            }
-            if (rejectChangedTarget(socket, frame, room, frame.id)) return;
-            const cid = cleanCid(frame.cid);
-            if (frame.cid != null && !cid) {
-              send(socket, ackFrame(frame.id, false, { room: room.id, error: "Invalid cid", code: "bad_args" }), config);
-              return;
-            }
-            // Enc rooms (design sections 4.1/7): the viewer sends the envelope
-            // form {enc:{ct,h}} instead of text; the relay forwards it verbatim
-            // and never sees the plaintext. A plaintext text aimed at an enc
-            // room is rejected, as is an envelope aimed at a plaintext room.
-            if (store.encInfo(room.id)) {
-              if (!hasCap(socket, "crypto.content")) {
-                send(socket, ackFrame(frame.id, false, { room: room.id, error: "This session is encrypted and requires a client with content encryption support", code: "crypto_required" }), config);
-                return;
-              }
-              // Two spellings: nested {enc:{ct, h}} or flat {enc:1, ct, h}.
-              const enc = frame.enc && typeof frame.enc === "object" ? frame.enc : (frame.enc === 1 ? frame : null);
-              if (!enc || typeof enc.ct !== "string" || !enc.ct || typeof enc.h !== "string" || !/^[0-9a-f]{64}$/.test(enc.h)) {
-                send(socket, ackFrame(frame.id, false, { room: room.id, error: "Encrypted message is missing a valid enc envelope (ct/h)", code: "bad_args" }), config);
-                return;
-              }
-              const encFrame = { type: "message", room: room.id, enc: 1, ct: enc.ct, h: enc.h };
-              if (cid && hasCap(room.local, "msg.cid")) encFrame.cid = cid;
-              return forwardToLocal(socket, room, encFrame, frame, {
-                offline: "Host is not connected; message could not be delivered",
-                backpressure: "Host message channel is congested; message could not be sent. Please try again later.",
-              }, cid);
-            }
-            if (frame.enc != null) {
-              send(socket, ackFrame(frame.id, false, { room: room.id, error: "This session is not encrypted; cannot send an enc envelope", code: "bad_args" }), config);
-              return;
-            }
-            if (plaintextPolicy() !== "allow") {
-              send(socket, ackFrame(frame.id, false, { room: room.id, error: "plaintext rooms are disabled by the cryptoPlaintextRooms policy", code: "unsupported" }), config);
-              return;
-            }
-            // Never silently truncate: half-sentences become bogus instructions (maxPayloadBytes bounds size)
-            const text = String(frame.text ?? "");
-            if (!text.trim()) {
-              send(socket, ackFrame(frame.id, false, { room: room.id, error: "Message is empty", code: "bad_args" }), config);
-              return;
-            }
-            // Include room so extensions reject delivery to a room left during session switching
-            const outboundFrame = { type: "message", room: room.id, text };
-            if (cid && hasCap(room.local, "msg.cid")) outboundFrame.cid = cid;
-            return forwardToLocal(socket, room, outboundFrame, frame, {
-              offline: "Host is not connected; message could not be delivered",
-              backpressure: "Host message channel is congested; message could not be sent. Please try again later.",
-            }, cid);
-          }
           case "command": {
-            // deviceId routes device-level commands; commands without deviceId stay room-addressed
-            if (frame.deviceId != null && String(frame.deviceId).trim()) {
-              // P9 B: device-level delete_session uses dedicated routing (see routeDeleteSession)
-              if (String(frame.command || "") === "delete_session") routeDeleteSession(socket, frame);
-              else routeDeviceCommand(socket, frame);
-              break;
+            const device = frame.deviceId !== undefined;
+            const roomCommand = ROOM_COMMANDS.has(frame.command);
+            const deviceCommand = DEVICE_COMMANDS.has(frame.command);
+            if (!roomCommand && !deviceCommand) {
+              send(socket, ackFrame(frame.id, false, { code: "unknown_command", error: "Unknown command" }), config);
+              return;
             }
+            if ((device && frame.room !== undefined) || (device && !safeId(frame.deviceId)) ||
+                (frame.args !== undefined && (!frame.args || typeof frame.args !== "object" || Array.isArray(frame.args)))) {
+              send(socket, ackFrame(frame.id, false, { code: "bad_args", error: "Invalid command or target" }), config);
+              return;
+            }
+            if (device ? !deviceCommand : !roomCommand) {
+              const error = device ? "This command requires a room" : "This command requires a computer";
+              send(socket, ackFrame(frame.id, false, { code: "bad_args", error }), config);
+              return;
+            }
+            if (device) return routeDeviceCommand(socket, frame);
             const room = ownRoom(frame.room);
             const origId = frame.id ? String(frame.id) : null;
             if (!room) { send(socket, ackFrame(origId, false, { error: "Session not found", code: "no_room" }), config); return; }
             if (rejectChangedTarget(socket, frame, room, origId)) return;
             const roomCmdName = String(frame.command || "");
             if (rejectPolicyBlockedCommand(socket, frame, roomCmdName, { room: room.id })) return;
-            if (config.requireAdminForCommands === true && ADMIN_ONLY_COMMANDS.has(roomCmdName) && rejectAdminAny(socket, frame)) break;
+            if (config.requireAdminForCommands === true && ADMIN_ONLY_COMMANDS.has(roomCmdName)) {
+              if (rejectAdminAny(socket, frame)) break;
+              frame = withoutAdminProof(frame);
+            }
+            const extra = {};
             const cmdEnc = store.encInfo(room.id);
+            extra.encrypted = !!cmdEnc;
+            extra.protection = commandProtection(relayContext.contentKeys, socket, room, frame, cmdEnc);
+            if (extra.protection?.code) {
+              const code = extra.protection.code;
+              send(socket, ackFrame(origId, false, { room: room.id, code, error: PROTOCOL.errors[code].message }), config);
+              return;
+            }
+            if (roomCmdName === "get_file" || roomCmdName === "get_image") {
+              extra.fileGrant = fileGrant(socket, room.local, devices.get(room.deviceId), room, cmdEnc, frame.args);
+              const code = checkRoom(room, frame.args, index.sessionPolicy(viewerAccount(), room.deviceId)) || extra.fileGrant.code;
+              if (code) {
+                send(socket, ackFrame(origId, false, { room: room.id, error: PROTOCOL.errors[code].message, code }), config);
+                return;
+              }
+              if (roomCmdName === "get_image" && !room.online) {
+                send(socket, ackFrame(origId, false, { room: room.id, code: "offline", error: "Open this session before fetching images" }), config);
+                return;
+              }
+            }
             if (cmdEnc) {
               if (!hasCap(socket, "crypto.content")) {
                 send(socket, ackFrame(origId, false, { room: room.id, error: "This session is encrypted and requires a client with content encryption support", code: "crypto_required" }), config);
@@ -1892,41 +1252,27 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
                 return;
               }
             }
-            // P9 B: legacy room-addressed delete_session also purges server copies on success
-            const extra = {};
+            if (!cmdEnc && (!validPlainApproval(roomCmdName, frame.args) ||
+                (roomCmdName === "queue_cancel" && !extra.protection))) {
+              send(socket, ackFrame(origId, false, { room: room.id, code: "bad_args", error: PROTOCOL.errors.bad_args.message }), config);
+              return;
+            }
             if (roomCmdName === "queue_cancel") {
-              // Earlier bridges emit an empty queue and a successful reply,
-              // but no cancel event. Only a matching positive result from the
-              // original host is proof. Disappearance alone is not a receipt.
-              const id = frame.args?.id;
-              const cid = room.remoteQueue?.items.find(item => item.id === id && item.status === "pending")?.cid;
-              const owner = room.local;
+              // A matching positive response from the same computer can
+              // arrive before the separate event. A missing item alone
+              // cannot confirm cancellation.
+              const cid = extra.protection.cancelCid;
               if (cid) extra.onResult = result => {
-                if (!result.ok || !result.data?.ok || result.data.id !== id || room.local !== owner || room.finalFrames?.has(cid)) return;
+                if (!result.ok || !acceptsReceipt(room, cid, "canceled")) return;
                 const at = Date.now();
+                store.settleRemote(room.id, cid);
                 rooms.rememberFinal(room, cid, "canceled", at);
                 rooms.schedule?.noteRemoteCanceled(cid, at, room);
                 const viewers = store.encInfo(room.id) ? [...room.viewers].filter(v => hasCap(v, "crypto.content")) : room.viewers;
                 broadcast(viewers, { type: "room_event", room: room.id, event: { type: "remote_message_canceled", cid, at } }, config);
               };
             }
-            if (roomCmdName === "delete_session") {
-              const sessionId = sessionIdFromPath(frame.args && frame.args.sessionPath);
-              if (sessionId) {
-                const deviceId = String(room.deviceId || UNREGISTERED_DEVICE);
-                const accountId = boundAccount(index, devices, deviceId, config.accountId);
-                extra.onResult = afterHostDelete(accountId, deviceId, sessionId);
-              }
-            }
-            // Body search over an enc room (design section 4.1): the relay cannot
-            // read ciphertext and the extension-side scan would have to decrypt
-            // per viewer — the room answers with an explicit unsupported marker
-            // instead of being silently omitted from the results.
-            if (roomCmdName === "search_session_bodies" && cmdEnc) {
-              send(socket, ackFrame(origId, false, { error: "This session is encrypted; body search is not supported", code: "unsupported", room: room.id, data: { unsupported: true, reason: "room_encrypted", roomId: room.id } }), config);
-              break;
-            }
-            if (roomCmdName === "get_file" && !cmdEnc && relayContext.fileCache) {
+            if (roomCmdName === "get_file" && !extra.fileGrant.sealed && relayContext.fileCache) {
               const roomArgs = frame.args && typeof frame.args === "object" ? frame.args : {};
               const roomDevId = String(room.deviceId || "");
               const roomDev = roomDevId ? devices.get(roomDevId) : null;
@@ -1935,7 +1281,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
                 deviceId: roomDevId,
                 roomId: room.id,
                 cwd: room.cwd || "",
-                platform: (roomDev && roomDev.platform) || "",
+                platform: roomDev?.platform || room.platform || "",
               };
               if (roomArgs.forceRefresh !== true) {
                 const cached = relayContext.fileCache.get(fileScope, roomArgs.path);
@@ -1946,6 +1292,14 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               }
               extra.onResult = fileCacheBackfill(fileScope, roomArgs.path);
             }
+            if (roomCmdName === "switch_session") {
+              const target = roomSwitch({ rooms, index, devices }, room, frame.args);
+              if (target.code) {
+                send(socket, ackFrame(origId, false, { room: room.id, code: target.code }), config);
+                return;
+              }
+              return runCommand(socket, { ...frame, args: target.args }, room, room.local, extra);
+            }
             return runCommand(socket, frame, room, room.local, extra);
           }
           case "dialog_answer_switch": {
@@ -1953,6 +1307,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             const room = ownRoom(frame.room);
             const origId = frame.id ? String(frame.id) : null;
             if (!room) { send(socket, ackFrame(origId, false, { error: "Session not found", code: "no_room" }), config); return; }
+            if (rejectChangedTarget(socket, frame, room, origId)) return;
             const enabled = frame.enabled === true;
             const accountId = viewerAccount();
             // Scope the trio per account so switches never cross account
@@ -1971,6 +1326,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             const room = ownRoom(frame.room);
             const origId = frame.id ? String(frame.id) : null;
             if (!room) { send(socket, ackFrame(origId, false, { error: "Session not found", code: "no_room" }), config); return; }
+            if (rejectChangedTarget(socket, frame, room, origId)) return;
             const enabled = frame.enabled === true;
             const accountId = viewerAccount();
             // Account-wide application within viewerAccount(), same as dialog_answer_switch above.
@@ -1984,24 +1340,25 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             break;
           }
           case "approval_gate_switch": {
-            // G2 approval gate switch: persists enabled + valid tier + tool list; invalid tier/tools omitted.
+            // This is a live action for the selected Pi session. Never
+            // retain or replay it into another room or a new process.
             const room = ownRoom(frame.room);
-            const origId = frame.id ? String(frame.id) : null;
-            if (!room) { send(socket, ackFrame(origId, false, { error: "Session not found", code: "no_room" }), config); return; }
-            const stored = { enabled: frame.enabled === true };
-            if (APPROVAL_GATE_TIERS.includes(frame.tier)) stored.tier = frame.tier;
-            if (Array.isArray(frame.tools)) {
-              stored.tools = frame.tools.filter((toolName) => typeof toolName === "string" && toolName && toolName.length <= 128).slice(0, 64);
-            }
-            const accountId = viewerAccount();
-            // Account-wide application within viewerAccount(), same as dialog_answer_switch above.
-            rooms.accountSwitchesFor(accountId).approvalGateSwitch = stored;
-            for (const anyRoom of rooms.map.values()) {
-              if ((anyRoom.accountId || DEFAULT_ACCOUNT) !== accountId) continue;
-              anyRoom.approvalGateSwitch = stored;
-              if (anyRoom.local) send(anyRoom.local, { type: "approval_gate_switch", room: anyRoom.id, ...stored }, config);
-            }
-            send(socket, ackFrame(origId, true, { room: room.id }), config);
+            const id = frame.id ? String(frame.id) : null;
+            const deny = code => send(socket, ackFrame(id, false, { code, room: room?.id }), config);
+            if (!room) return deny("no_room");
+            if (rejectChangedTarget(socket, frame, room, id)) return;
+            if (config.requireAdminForCommands && rejectAdminAny(socket, frame)) return;
+            const gate = { enabled: frame.enabled };
+            if (frame.tier !== undefined) gate.tier = frame.tier;
+            if (frame.tools !== undefined) gate.tools = frame.tools;
+            if (!approvalGate.is(gate)) return deny("bad_args");
+            if (!room.online || !room.local || room.sealing) return deny("offline");
+            if (store.encInfo(room.id)) {
+              if (!hasCap(socket, "crypto.content") ||
+                  !canSendProtected(relayContext.contentKeys, socket, room)) return deny("crypto_required");
+            } else if (room.contentKeyHost || plaintextPolicy() !== "allow") return deny("unsupported");
+            if (!send(room.local, { type: "approval_gate_switch", room: room.id, ...gate }, config)) return deny("busy");
+            send(socket, ackFrame(id, true, { room: room.id }), config);
             break;
           }
           case "prefs_set": {
@@ -2064,6 +1421,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             const room = ownRoom(frame.room);
             const origId = frame.id ? String(frame.id) : null;
             if (!room) { send(socket, ackFrame(origId, false, { error: "Session not found", code: "no_room" }), config); return; }
+            if (rejectChangedTarget(socket, frame, room, origId)) return;
             if (!store.encInfo(room.id) && plaintextPolicy() !== "allow") {
               send(socket, errorFrame("unsupported", "plaintext rooms are disabled by the cryptoPlaintextRooms policy", { id: origId, room: room.id }), config);
               return;
@@ -2164,403 +1522,16 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             }
             break;
           }
-          case "abort": {
-            const room = ownRoom(frame.room);
-            if (!room) {
-              send(socket, ackFrame(frame.id, false, { error: "Session not found", code: "no_room" }), config);
-              return;
-            }
-            if (rejectChangedTarget(socket, frame, room, frame.id)) return;
-            const abortEnc = store.encInfo(room.id);
-            if (abortEnc && !hasCap(socket, "crypto.content")) {
-              send(socket, ackFrame(frame.id, false, { room: room.id, error: "This session is encrypted and requires a client with content encryption support", code: "crypto_required" }), config);
-              return;
-            }
-            if (!abortEnc && plaintextPolicy() !== "allow") {
-              send(socket, ackFrame(frame.id, false, { room: room.id, error: "plaintext rooms are disabled by the cryptoPlaintextRooms policy", code: "unsupported" }), config);
-              return;
-            }
-            return forwardToLocal(socket, room, { type: "abort", room: room.id }, frame, {
-              offline: "Host is not connected; cannot interrupt",
-              backpressure: "Host message channel is congested; interrupt request could not be sent. Please try again later.",
-            });
-          }
-          case "pair_create": {
-            // Admin-gated pairing code creation (never logs the code itself)
-            if (rejectAdminAny(socket, frame)) break;
-            const origId = frame.id ? String(frame.id) : null;
-            const now = Date.now();
-            for (const [code, pairEntry] of relayContext.pairCodes) {
-              if (pairEntry.expiresAt <= now) {
-                relayContext.pairCodes.delete(code);
-                expirePendingPair(pairEntry);
-              }
-            }
-            const track = hasCap(socket, "device.pair-status");
-            if (track && typeof frame.replacePairRef === "string" && frame.replacePairRef) {
-              for (const [old, item] of relayContext.pairCodes) {
-                if (!item.pending && item.pairRef === frame.replacePairRef && item.accountId === viewerAccount()) {
-                  relayContext.pairCodes.delete(old);
-                  break;
-                }
-              }
-            }
-            if (relayContext.pairCodes.size >= PAIR_CODES_MAX) {
-              send(socket, ackFrame(origId, false, { error: "Too many unused pairing codes. Wait for older codes to expire before generating a new one.", code: "rate_limited" }), config);
-              return;
-            }
-            const code = newPairCode(relayContext.pairCodes);
-            const name = typeof frame.name === "string" ? frame.name.trim().slice(0, MAX_DEVICE_NAME) : "";
-            const expiresAt = now + (config.pairCodeTtlMs || PROTOCOL.limits.pairCodeTtlMs);
-            // An independent, non-secret correlation ID. Neither the pairing code
-            // nor any derivative of it belongs in a roster or broadcast.
-            const receipt = track ? { pairRef: crypto.randomUUID() } : {};
-            relayContext.pairCodes.set(code, { accountId: normalizeAccount(config.accountId), name, expiresAt, ...receipt });
-            log("generated pairing code:", name || "-", "expiresAt", new Date(expiresAt).toISOString());
-            send(socket, ackFrame(origId, true, { data: { code: formatPairCode(code), expiresAt, ...receipt } }), config);
-            break;
-          }
-          case "pair_lookup": {
-            // QR link confirmation lookup: returns non-secret metadata only for live pending pair_request codes.
-            const origId = frame.id ? String(frame.id) : null;
-            const now = Date.now();
-            if (pairSourceBlocked(relayContext.pairFailures, source, now)) {
-              send(socket, errorFrame("rate_limited", "Too many pairing attempts. Please try again in a minute.", { id: origId }), config);
-              return;
-            }
-            const code = normalizePairCode(frame.code);
-            const entry = code ? relayContext.pairCodes.get(code) : null;
-            const expired = !!entry && entry.expiresAt <= now;
-            if (!entry || !entry.pending || expired) {
-              notePairFailure(relayContext.pairFailures, source, now);
-              if (expired) {
-                relayContext.pairCodes.delete(code);
-                expirePendingPair(entry);
-              }
-              log("pair_lookup failed:", source, expired ? "code expired" : "invalid or non-pending code");
-              send(socket, errorFrame(expired ? "pair_expired" : "pair_invalid", undefined, { id: origId }), config);
-              return;
-            }
-            // Keyed requests use SAS v2 (binding signPub/boxPub) plus keyFp; legacy requests keep SAS v1.
-            const pendingKeys = entry.pending.keys || null;
-            const found = {
-              type: "pair_lookup_result",
-              name: entry.pending.device.name,
-              platform: entry.pending.device.platform,
-              expiresAt: entry.expiresAt,
-              checkDigits: pendingKeys ? pairCheckDigitsV2(code, pendingKeys.signPub, pendingKeys.boxPub) : pairCheckDigits(code),
-            };
-            if (pendingKeys) found.keyFp = keyFingerprint(pendingKeys.signPub);
-            // boxPub rides along so the approving web end can wrap the account content
-            // key to the pending device (contentKeyGrant on pair_approve, design 3.2);
-            // it is public key material and the SAS v2 check digits already bind it.
-            if (pendingKeys) found.boxPub = pendingKeys.boxPub;
-            if (origId) found.id = origId;
-            send(socket, found, config);
-            // Notify waiting device once that its code has been scanned/looked up.
-            if (!entry.pending.claimed && entry.pending.ws && entry.pending.ws.readyState === 1) {
-              entry.pending.claimed = true;
-              try { send(entry.pending.ws, { type: "pair_claimed" }, config); } catch {}
-            }
-            break;
-          }
-          case "pair_approve": {
-            // Admin-gated QR link approval: delegates issuance to issuePairEntry and replies to waiting socket.
-            if (rejectAdminAny(socket, frame)) break;
-            const origId = frame.id ? String(frame.id) : null;
-            const now = Date.now();
-            if (pairSourceBlocked(relayContext.pairFailures, source, now)) {
-              send(socket, ackFrame(origId, false, { error: "Too many pairing attempts. Please try again in a minute.", code: "rate_limited" }), config);
-              return;
-            }
-            const code = normalizePairCode(frame.code);
-            const entry = code ? relayContext.pairCodes.get(code) : null;
-            const expired = !!entry && entry.expiresAt <= now;
-            if (!entry || !entry.pending || expired) {
-              notePairFailure(relayContext.pairFailures, source, now);
-              if (expired) {
-                relayContext.pairCodes.delete(code);
-                expirePendingPair(entry);
-              }
-              log("pair_approve failed:", source, expired ? "code expired" : "invalid or non-pending code");
-              send(socket, ackFrame(origId, false, { code: expired ? "pair_expired" : "pair_invalid" }), config);
-              return;
-            }
-            const pendingWs = entry.pending.ws;
-            if (!pendingWs || pendingWs.readyState !== 1) {
-              // Waiting socket closed: drop code and ask approver to rerun attach --link
-              relayContext.pairCodes.delete(code);
-              log("pair_approve failed: waiting connection closed");
-              send(socket, ackFrame(origId, false, { error: "Device waiting connection closed. Run attach --link again on the device.", code: "offline" }), config);
-              return;
-            }
-            if (typeof relayContext.issuePairEntry !== "function") {
-              send(socket, ackFrame(origId, false, { error: "Relay is not ready internally", code: "server_error" }), config);
-              return;
-            }
-            const issuedPair = relayContext.issuePairEntry({ code, entry, cleaned: entry.pending.device, presentedToken: entry.pending.deviceToken, exceptWs: pendingWs, keys: entry.pending.keys || undefined });
-            if (!issuedPair.ok) {
-              // Notify waiting device of rejection immediately instead of letting it wait until expiry.
-              send(pendingWs, { type: "pair_result", ok: false, code: issuedPair.code, error: issuedPair.error }, config);
-              try { pendingWs.close(1000, "pair done"); } catch {}
-              relayContext.pairCodes.delete(code);
-              send(socket, ackFrame(origId, false, { error: issuedPair.error, code: issuedPair.code }), config);
-              return;
-            }
-            if (issuedPair.keyRegistered) {
-              // Keyed device: no token issued; validate shape of optional contentKeyGrant and forward verbatim.
-              const pairResult = { type: "pair_result", ok: true, accountId: issuedPair.accountId, deviceId: issuedPair.deviceId, keyRegistered: true, hasKeyHolder: !!issuedPair.hasKeyHolder };
-              const grant = frame.contentKeyGrant != null && typeof relayContext.cleanKeyGrant === "function" ? relayContext.cleanKeyGrant(frame.contentKeyGrant) : null;
-              if (grant) pairResult.contentKeyGrant = grant;
-              else if (frame.contentKeyGrant != null) log("pair_approve contentKeyGrant had invalid shape; ignored (approval proceeded)");
-              send(pendingWs, pairResult, config);
-            } else {
-              send(pendingWs, { type: "pair_result", ok: true, accountId: issuedPair.accountId, deviceId: issuedPair.deviceId, deviceToken: issuedPair.deviceToken }, config);
-            }
-            try { pendingWs.close(1000, "pair done"); } catch {}
-            log("QR link pairing approved:", issuedPair.accountId, issuedPair.deviceId);
-            send(socket, ackFrame(origId, true, { deviceId: issuedPair.deviceId, data: { deviceId: issuedPair.deviceId, name: entry.pending.device.name } }), config);
-            break;
-          }
-          case "device_revoke": {
-            // Admin-gated device revocation: rejects before checking device existence or revoking anything.
-            if (rejectAdminAny(socket, frame)) break;
-            const origId = frame.id ? String(frame.id) : null;
-            const deviceId = typeof frame.deviceId === "string" ? frame.deviceId.trim() : "";
-            if (!deviceId) {
-              send(socket, ackFrame(origId, false, { error: "Missing deviceId", code: "bad_args" }), config);
-              return;
-            }
-            const accountId = boundAccount(index, devices, deviceId, config.accountId);
-            if (accountId !== viewerAccount()) {
-              send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.no_device, code: "no_device", deviceId }), config);
-              return;
-            }
-            let revoked = 0;
-            try {
-              const known = devices.has(deviceId) || !!index.getDeviceRow(accountId, deviceId) || index.hasDeviceToken(accountId, deviceId);
-              if (!known) {
-                send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.no_device, code: "no_device", deviceId }), config);
-                return;
-              }
-              const row = index.getDeviceRow(accountId, deviceId);
-              const now = Date.now();
-              revoked = index.revokeDeviceTokens(accountId, deviceId, now, () => {
-                if (row?.keys?.sign?.pub && !row.keys.sign.revokedAt) {
-                  index.upsertDevice(accountId, {
-                    id: deviceId,
-                    keys: { ...row.keys, sign: { ...row.keys.sign, revokedAt: now } },
-                    pairRef: null,
-                  });
-                }
-              });
-            } catch (revokeError) {
-              log("failed to revoke device token:", deviceId, revokeError.message);
-              send(socket, ackFrame(origId, false, { error: "Revocation failed: unable to write token file", code: "server_error", deviceId }), config);
-              return;
-            }
-            try { ackTrackerOf(relayContext).forgetPrefix(accountId, "device:" + deviceId + "#"); } catch {}
-            const closed = relayContext.dropDevice(deviceId);
-            log("revoked device:", accountId, deviceId, "tokensRevoked", revoked, "connectionsClosed", closed);
-            send(socket, ackFrame(origId, true, { deviceId, data: { revoked, closed } }), config);
-            rooms.broadcastRoomList();
-            break;
-          }
-          case "viewer_register": {
-            // Viewer identity registration (crypto Phase 2, design §3.2 / §7): first
-            // registration is an admin operation on the dual-track gate. Keys may ride
-            // at the frame top level or nested under `keys`. The roster row written
-            // here is the only authority for key auth and grant stamping afterwards.
-            if (rejectAdminAny(socket, frame)) break;
-            const origId = frame.id ? String(frame.id) : null;
-            const viewerId = typeof frame.viewerId === "string" ? frame.viewerId.trim() : "";
-            if (!viewerId || !safeId(viewerId)) {
-              send(socket, ackFrame(origId, false, { error: "Invalid viewerId", code: "bad_args" }), config);
-              return;
-            }
-            const pubs = cleanViewerPubKeys(frame.keys && typeof frame.keys === "object" ? frame.keys : frame);
-            if (!pubs) {
-              send(socket, ackFrame(origId, false, { error: "Invalid public key: both signPub and boxPub must be P-256 spki public keys (base64)", code: "bad_args" }), config);
-              return;
-            }
-            const existingViewer = viewerRowSafe(viewerId);
-            if (existingViewer && !existingViewer.revokedAt && (existingViewer.signPub !== pubs.signPub || existingViewer.boxPub !== pubs.boxPub)) {
-              // Re-keying an active viewerId in place would silently swap identities;
-              // the only path is revoke-then-register with fresh keys.
-              send(socket, ackFrame(origId, false, { error: "This viewerId already has a different public key registered; revoke the old registration before registering a new key", code: "device_mismatch" }), config);
-              return;
-            }
-            if (existingViewer && existingViewer.revokedAt && existingViewer.signPub === pubs.signPub) {
-              // A revoked signing key stays dead even if the same viewerId returns.
-              send(socket, ackFrame(origId, false, { error: "This signing public key has been revoked. Generate a new key and register again.", code: "device_revoked" }), config);
-              return;
-            }
-            const row = { viewerId, signPub: pubs.signPub, boxPub: pubs.boxPub };
-            const name = typeof frame.name === "string" ? frame.name.trim().slice(0, MAX_DEVICE_NAME) : "";
-            if (name) row.name = name;
-            if (typeof frame.admin === "boolean") row.admin = frame.admin;
-            else if (!existingViewer) row.admin = false;
-            // Re-registration after a revoke (necessarily with new keys, per the check
-            // above) clears the revocation.
-            if (existingViewer && existingViewer.revokedAt) row.revokedAt = null;
-            try {
-              index.upsertViewer(viewerAccount(), row);
-            } catch (registerError) {
-              log("viewer registration failed:", viewerId, registerError.message);
-              send(socket, ackFrame(origId, false, { error: "Registration failed: unable to write roster file", code: "server_error" }), config);
-              return;
-            }
-            const saved = viewerRowSafe(viewerId);
-            log("registered viewer identity key:", viewerId, "keyFp", keyFingerprint(pubs.signPub), saved && saved.admin ? "(admin)" : "");
-            send(socket, ackFrame(origId, true, { data: { viewerId, keyFp: keyFingerprint(pubs.signPub), admin: !!(saved && saved.admin) } }), config);
-            break;
-          }
-          case "list_viewers": {
-            // Viewer roster listing (crypto Phase 2, design §7): admin-gated. Rows
-            // expose no key material beyond the fingerprint, plus live online state.
-            if (rejectAdminAny(socket, frame)) break;
-            const origId = frame.id ? String(frame.id) : null;
-            const online = new Set(viewerKeyEndpoints(viewerAccount()).map((endpoint) => endpoint.viewerId));
-            let rows = [];
-            try {
-              rows = index.listViewers(viewerAccount());
-            } catch {
-              rows = [];
-            }
-            const viewerListFrame = {
-              type: "viewer_list",
-              viewers: rows.map((viewerRow) => ({
-                viewerId: viewerRow.viewerId,
-                name: typeof viewerRow.name === "string" ? viewerRow.name : "",
-                keyFp: viewerRow.signPub ? keyFingerprint(viewerRow.signPub) : null,
-                admin: viewerRow.admin === true,
-                createdAt: Number(viewerRow.createdAt) || 0,
-                revokedAt: viewerRow.revokedAt || null,
-                online: online.has(viewerRow.viewerId),
-              })),
-            };
-            if (origId) viewerListFrame.id = origId;
-            send(socket, viewerListFrame, config);
-            break;
-          }
-          case "viewer_revoke": {
-            // Revoke a viewer identity (crypto Phase 2, design §3.5): admin-gated.
-            // Writes revokedAt and drops that viewer's live connections. The ack must
-            // carry the rotation hint: revocation closes the access layer only — the
-            // revoked viewer still holds its ACK copy, so cryptographic removal
-            // requires rotating the ACK and re-distributing it to the kept ends.
-            if (rejectAdminAny(socket, frame)) break;
-            const origId = frame.id ? String(frame.id) : null;
-            const viewerId = typeof frame.viewerId === "string" ? frame.viewerId.trim() : "";
-            if (!viewerId) {
-              send(socket, ackFrame(origId, false, { error: "Missing viewerId", code: "bad_args" }), config);
-              return;
-            }
-            if (!viewerRowSafe(viewerId)) {
-              send(socket, ackFrame(origId, false, { error: "Viewer not found", code: "not_found", viewerId }), config);
-              return;
-            }
-            try {
-              index.upsertViewer(viewerAccount(), { viewerId, revokedAt: Date.now() });
-            } catch (revokeError) {
-              log("failed to revoke viewer:", viewerId, revokeError.message);
-              send(socket, ackFrame(origId, false, { error: "Revocation failed: unable to write roster file", code: "server_error", viewerId }), config);
-              return;
-            }
-            ackTrackerOf(relayContext).forgetPrefix(viewerAccount(), "viewer:" + viewerId + "#");
-            let closed = 0;
-            for (const viewerConnection of [...rooms.viewers]) {
-              const state = viewerConnection._state;
-              if (!state || state.viewerId !== viewerId) continue;
-              send(viewerConnection, errorFrame("device_revoked"), config);
-              try { viewerConnection.close(4003, "viewer revoked"); } catch {}
-              closed++;
-            }
-            log("revoked viewer:", viewerId, "connectionsClosed", closed);
-            send(socket, ackFrame(origId, true, {
-              viewerId,
-              data: {
-                viewerId,
-                closed,
-                ackRotationRequired: true,
-                hint: "Revocation only cuts off access: this viewer still holds a copy of the account content key (ACK) and has not been cryptographically removed. To remove it completely, you must rotate the ACK: have any online key-holding client generate a new ACK and redistribute it to the remaining clients, excluding the revoked viewer.",
-              },
-            }), config);
-            break;
-          }
-          case "content_key_request": {
-            // Content-key delivery request from a keyed viewer (crypto Phase 2,
-            // design §7): the sender must be key-authed with an active roster row.
-            // The relay stamps `from`/`fromBoxPub` from the roster (never from the
-            // frame) and forwards to every other keyed end of the account.
-            if (state.auth !== "key" || !state.viewerId) {
-              send(socket, errorFrame("device_mismatch", "Only viewers signed in with a key can request content key delivery"), config);
-              return;
-            }
-            const row = viewerRowSafe(state.viewerId);
-            if (!row || row.revokedAt || !row.signPub || !row.boxPub) {
-              send(socket, errorFrame("device_mismatch", "Viewer roster key is unavailable; cannot request content key delivery"), config);
-              return;
-            }
-            const accountId = viewerAccount();
-            const requestFrame = { type: "content_key_request", from: keyFingerprint(row.signPub), fromBoxPub: row.boxPub, accountId };
-            let delivered = 0;
-            if (typeof relayContext.localKeyEndpoints === "function") {
-              for (const endpoint of relayContext.localKeyEndpoints(accountId)) {
-                if (send(endpoint.ws, requestFrame, config)) delivered++;
-              }
-            }
-            for (const endpoint of viewerKeyEndpoints(accountId)) {
-              if (endpoint.ws === socket) continue;
-              if (send(endpoint.ws, requestFrame, config)) delivered++;
-            }
-            if (!delivered) {
-              send(socket, errorFrame("offline", "No other key-holding client is currently online for this account. Wait for one to come online and request content key delivery again."), config);
-            }
-            break;
-          }
-          case "content_key_grant": {
-            // Content-key delivery from a keyed viewer (crypto Phase 2, design §7):
-            // shape-cleaned by the shared cleaner, stamped from the roster (a
-            // sender-supplied from/fromBoxPub inside the blob is never trusted), then
-            // routed by target fingerprint to devices and viewers alike.
-            if (state.auth !== "key" || !state.viewerId) {
-              send(socket, errorFrame("device_mismatch", "Only viewers signed in with a key can send content key delivery"), config);
-              return;
-            }
-            if (typeof relayContext.cleanKeyGrant !== "function" || typeof relayContext.routeContentKeyGrant !== "function") {
-              send(socket, errorFrame("server_error", "Relay is not ready internally"), config);
-              return;
-            }
-            const grant = relayContext.cleanKeyGrant(frame);
-            if (!grant) {
-              send(socket, errorFrame("bad_args", "Invalid content_key_grant fields (requires to fingerprint, nonce, and ct payload)"), config);
-              return;
-            }
-            const row = viewerRowSafe(state.viewerId);
-            if (!row || row.revokedAt || !row.signPub || !row.boxPub) {
-              send(socket, errorFrame("device_mismatch", "Viewer roster key is unavailable; cannot send content key delivery"), config);
-              return;
-            }
-            const grantFrame = { type: "content_key_grant", ...grant, from: keyFingerprint(row.signPub), fromBoxPub: row.boxPub };
-            if (!relayContext.routeContentKeyGrant(viewerAccount(), grant.to, grantFrame)) {
-              send(socket, errorFrame("offline", "Target client is offline; content key could not be delivered (relay does not buffer grants, so resend once it comes online)"), config);
-            }
-            break;
-          }
+          case "content_key_request":
+          case "content_key_grant":
           case "ack_report": {
-            // ackFp reconciliation (design §3.5 / §7): same contract as the local
-            // channel — fingerprints only, never the key itself.
-            if (state.auth !== "key" || !state.viewerId) return;
-            if (!isAckFp(frame.ackFp)) {
-              send(socket, errorFrame("bad_args", "ackFp must be a 16-character lowercase hex fingerprint"), config);
-              return;
-            }
-            ackTrackerOf(relayContext).report(viewerAccount(), "viewer:" + state.viewerId + "#" + state.connId, frame.ackFp, (reportFrame) => send(socket, reportFrame, config));
+            const waiting = frame.type === "ack_report" && !socket._state.ackFp;
+            relayContext.contentKeys.handle(socket, frame);
+            if (waiting && socket._state.ackFp && socket._room) livePreview.request(socket, socket._room, config);
             break;
           }
           case "ping":
-            send(socket, { type: "pong" }, config);
+            send(socket, { type: "pong", rosterRev: socket._rosterRev }, config);
             break;
           default:
             send(socket, errorFrame("unknown_type", `Unknown message type: ${frame.type}`, { id: typeof frame.id === "string" ? frame.id : undefined }), config);
@@ -2577,11 +1548,10 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
       const state = socket._state;
       if (state) {
         if (state.authTimer) { clearTimeout(state.authTimer); state.authTimer = null; }
-        if (state.authed && state.auth === "key" && state.viewerId) {
-          try { ackTrackerOf(relayContext).forget(viewerAccount(), "viewer:" + state.viewerId + "#" + state.connId); } catch {}
-        }
+        relayContext.contentKeys.forget(socket);
       }
-      relayContext.usage?.viewerDisconnected(socket);
+      queries?.dispose();
+      rooms.rosters.forget(socket);
       const wasViewer = rooms.viewers.delete(socket);
       const room = socket._room;
       leaveRoom();
@@ -2590,11 +1560,6 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
         if (waiter.ws !== socket) continue;
         rooms.dialogAnswerWaiters.delete(aid);
         if (waiter.timer) clearTimeout(waiter.timer);
-      }
-      for (const [queryId, query] of rooms.viewerQueries) {
-        if (query.ws !== socket) continue;
-        clearTimeout(query.timer);
-        rooms.viewerQueries.delete(queryId);
       }
       // Detach this socket's waiters from in-flight commands (results stay in dedupe cache for retries);
       // keep harness_start armed until result/timeout so startInFlight is not released early.
@@ -2615,7 +1580,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
         armOrphanCleanup(entry, rooms);
       }
       if (wasViewer || room) rooms.broadcastRoomList();
-      if (wasViewer) broadcastControllers();
+      if (wasViewer) controllers.changed(state?.accountId);
     });
   });
 

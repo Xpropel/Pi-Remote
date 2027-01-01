@@ -5,6 +5,8 @@ import "./styles/tokens.local.css"
 import "./styles/tokens.css"
 import "./styles/index.css"
 import { loadCatalog } from "../i18n/index.ts"
+import { initialMode } from "./team/mode"
+import { prepareReturningLogin } from "./personalEntry"
 import { installLanguageSync } from "../i18n/locale.ts"
 
 installLanguageSync()
@@ -15,10 +17,16 @@ async function boot() {
   } catch {
     // Catalog chunk load failed; continue with source strings.
   }
-  const { default: PiApp } = await import("./PiApp")
+  const mode = initialMode()
+  const entry = Promise.all([
+    import("./team/ModeGate"),
+    mode === "team" ? import("./team/TeamApp") : import("./PiApp"),
+  ])
+  if (mode === "personal") prepareReturningLogin()
+  const [{ ModeGate }, { default: Entry }] = await entry
   createRoot(document.getElementById("root")!).render(
     <StrictMode>
-      <PiApp />
+      <ModeGate initial={mode} entry={Entry} />
     </StrictMode>,
   )
   window.dispatchEvent(new Event("pi-boot-ready"))

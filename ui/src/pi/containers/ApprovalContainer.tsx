@@ -35,7 +35,6 @@ const STAGE_CARD_MAX = 264
  */
 export function ApprovalContainer(props: PiContainerProps) {
   const { relay, act, variant, keyboardOpen } = props
-  const now = useNow(1000)
   // P6.3 (lane c single exception, design §4.2 rule 4): phone approval card maxHeight = phoneDockLayout.approvalMax (from PiPhonePage via usePiDockLayout:
   // 40% with keyboard open = stage 203; 50% dock cap closed = 422); card + composer height is capped by PiComposerDock at dockMax.
   // Static mode with keyboard closed uses STAGE_CARD_MAX (screenshot parity).
@@ -45,6 +44,7 @@ export function ApprovalContainer(props: PiContainerProps) {
   const dialog: PiDialogCard | null = dialogs[0] ?? null
   const [local, setLocal] = useState<Record<string, LocalAnswer>>({})
   const [ended, setEnded] = useState<Ended | null>(null)
+  const now = useNow(dialog || ended || relay.uiPrompt ? 1000 : 0)
 
   // Card closed: capture receipt per close reason (adjust state during render, per React docs comparing against previous dialogs)
   const [seen, setSeen] = useState(dialogs)

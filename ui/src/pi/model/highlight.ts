@@ -72,9 +72,9 @@ const SHIKI_ALIASES: Record<string, string> = {
 export function highlightRouteOf(lang: string | null | undefined): HighlightRoute {
   const name = (lang ?? "").trim().split(/\s+/)[0].toLowerCase()
   if (PLAIN_LANGS.has(name)) return { via: "plain" }
-  const kit = KIT_LANGS[name]
+  const kit = Object.hasOwn(KIT_LANGS, name) ? KIT_LANGS[name] : null
   if (kit) return { via: "kit", lang: kit }
-  return { via: "shiki", lang: SHIKI_ALIASES[name] ?? name }
+  return { via: "shiki", lang: Object.hasOwn(SHIKI_ALIASES, name) ? SHIKI_ALIASES[name] : name }
 }
 
 /** Common extensionless files identified by filename */
@@ -92,7 +92,7 @@ const NAME_LANGS: Record<string, string> = {
  */
 export function highlightLangOfPath(path: string): string {
   const base = (path.split(/[\\/]/).pop() ?? "").toLowerCase()
-  const byName = NAME_LANGS[base]
+  const byName = Object.hasOwn(NAME_LANGS, base) ? NAME_LANGS[base] : null
   if (byName) return byName
   const dot = base.lastIndexOf(".")
   if (dot <= 0 || dot === base.length - 1) return "text"
@@ -145,7 +145,7 @@ const LANG_LABELS: Record<string, string> = {
 export function highlightLabelOf(lang: string | null | undefined): string | null {
   const route = highlightRouteOf(lang)
   if (route.via === "plain") return t("Plain text")
-  return LANG_LABELS[route.lang] ?? null
+  return Object.hasOwn(LANG_LABELS, route.lang) ? LANG_LABELS[route.lang] : null
 }
 
 /** Language lookup by mime for file view (from get_file); these are too generic so defer to extension */
@@ -164,7 +164,7 @@ const GENERIC_MIMES = new Set(["", "text/plain", "application/octet-stream"])
  * generic or unknown mimes fall back to extension (highlightLangOfPath -> highlightLabelOf), then raw mime.
  */
 export function fileLangLabelOf(mime: string, path: string): string {
-  const byMime = GENERIC_MIMES.has(mime) ? undefined : MIME_LABELS[mime]
+  const byMime = !GENERIC_MIMES.has(mime) && Object.hasOwn(MIME_LABELS, mime) ? MIME_LABELS[mime] : undefined
   return byMime ?? highlightLabelOf(highlightLangOfPath(path)) ?? (mime || t("Plain text"))
 }
 
@@ -276,12 +276,26 @@ export function toHighlightLines(
 type ShikiModule = typeof import("shiki")
 let shikiModule: Promise<ShikiModule> | null = null
 
-/** Load shiki lazily on first use; clear cache on failure so later calls can retry */
+// Long unbroken lines and generated files remain readable without the
+// memory or CPU cost of a second, tokenized copy.
+export function canHighlightSource(code: string, lang: string) {
+  if (!code || code.length > 32 * 1024 || !lang || lang.length > 64) return false
+  let start = 0, lines = 1
+  for (let at = 0; at < code.length; at++) {
+    if (code[at] === "\n") {
+      start = at + 1
+      if (++lines > 600) return false
+    } else if (at - start >= 2048) return false
+  }
+  return true
+}
+
+/** Use JavaScript regular expressions. The relay doesn't grant WebAssembly execution. */
 export function loadShiki(): Promise<ShikiModule> {
   if (!shikiModule) {
-    shikiModule = import("shiki").catch((error: unknown) => {
-      shikiModule = null
-      throw error
+    shikiModule = import("shiki").then(async module => {
+      await module.getSingletonHighlighter({ engine: module.createJavaScriptRegexEngine() })
+      return module
     })
   }
   return shikiModule
@@ -293,6 +307,7 @@ export function loadShiki(): Promise<ShikiModule> {
  * Returns null for unknown languages or shiki load failures so callers render plain text.
  */
 export async function highlightToLines(code: string, lang: string): Promise<HighlightLine[] | null> {
+  if (!canHighlightSource(code, lang)) return null
   const route = highlightRouteOf(lang)
   const name = route.via === "shiki" ? route.lang : route.via === "kit" ? route.lang : "text"
   const source = code.replace(/\r\n?/g, "\n")
@@ -300,7 +315,10 @@ export async function highlightToLines(code: string, lang: string): Promise<High
     const shiki = await loadShiki()
     if (name !== "text" && !Object.hasOwn(shiki.bundledLanguages, name)) return null
     const result = await shiki.codeToTokens(source, { lang: name as BundledLanguage | "text", theme: PI_SYNTAX_THEME })
-    return toHighlightLines(result.tokens)
+    const lines = toHighlightLines(result.tokens)
+    if (lines.reduce((n, line) => n + line.length, 0) > 4096 ||
+        lines.map(line => line.map(token => token.text).join("")).join("\n") !== source) return null
+    return lines
   } catch {
     return null
   }

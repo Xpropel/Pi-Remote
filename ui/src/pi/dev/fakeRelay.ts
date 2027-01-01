@@ -7,6 +7,10 @@
  * Function members default to no-ops: sync ones do nothing, async ones return resolved Promises,
  * and query helpers return "none".
  */
+import { sessionDirectoryOf } from "../model/sidebarSource.ts"
+import { ComputerMcp } from "@/relay/data/computerMcp"
+import { ComputerModels } from "@/relay/data/computerModels"
+import { ComputerProfiles } from "@/relay/data/computerProfiles"
 import type { Relay } from "@/relay/useRelay"
 import { deriveComposer } from "@/chat/composerMachine"
 import { emptyRemoteQueue } from "@/relay/remoteQueue"
@@ -14,6 +18,7 @@ import { emptyTranscript } from "@/relay/transcript"
 
 const noop = () => {}
 const resolved = async () => undefined
+const unavailable = async (): Promise<never> => { throw new Error("No preview profile") }
 
 function defaults(): Relay {
   return {
@@ -30,16 +35,29 @@ function defaults(): Relay {
     reconnectNow: noop,
     logout: noop,
     authError: "",
-    serverProto: 4,
+    serverProto: 5,
+    transcriptPersistence: null,
+    canSealCredentials: false,
+    historyEpoch: 0,
+    sealedSearch: true,
     serverCaps: [],
     canManageDevices: false,
+    requireAdminForCommands: false,
+    adminAccess: "viewer",
+    viewerGrant: { mode: "required", owner: "demo" },
     rooms: [],
+    sessionDirectory: { devices: [], sessions: [] },
     devices: [],
     selectedDeviceId: null,
     selectedDevice: null,
     deviceMode: false,
     sessionsByDevice: {},
     sessionsLoading: false,
+    sessionPages: {},
+    locateSession: async () => null,
+    loadMoreSessions: noop,
+    retrySessions: noop,
+    searchOlderSessions: undefined,
     sessionsTruncated: false,
     pendingStarts: {},
     pendingStart: null,
@@ -50,6 +68,8 @@ function defaults(): Relay {
     listedSessions: [],
     lazySession: null,
     sessionArchive: () => null,
+    previewStatus: null,
+    retrySessionPreview: noop,
     lazySend: null,
     roomId: "",
     // P9 B: one-shot signal when the current session is purged and none can be switched to (fake relay never emits it so the gallery won't jump to new-session)
@@ -70,10 +90,11 @@ function defaults(): Relay {
     dismissInbox: noop,
     schedules: [],
     schedulesByRoom: {},
-    createSchedule: async () => null,
+    createSchedule: unavailable,
     cancelSchedule: async () => undefined,
     fetchScheduleText: async () => null,
     extStatus: null,
+    updateSwitches: noop,
     switchSyncView: { mode: "pending", dialogRemoteAnswer: null, approvalGateEnabled: null, approvalGateTier: null, askUserEnabled: null },
     adoptedSwitches: null,
     activity: "",
@@ -116,6 +137,7 @@ function defaults(): Relay {
     captureDraft: () => ({ active: () => true, unchanged: () => true, read: () => "" }),
     dropSentPendingFiles: noop,
     setDraft: noop,
+    setDraftFocused: noop,
     restoreDraftAfterSwitch: noop,
     sendMode: "auto",
     setSendMode: noop,
@@ -130,34 +152,40 @@ function defaults(): Relay {
     composer: deriveComposer({}),
     retryReady: false,
     transcript: emptyTranscript(),
-    history: { room: "", status: "done", error: "", truncated: false, loads: 0, lastAdded: 0 },
-    loadEarlierHistory: async () => false,
+    history: { room: "", generation: 0, status: "done", error: "", truncated: false },
+    readHistory: async () => { throw new Error("No live Pi session") },
+    refreshHistory: () => {},
     login: noop,
     sendText: resolved,
     abort: resolved,
     runCommand: resolved,
-    getFile: resolved,
-    getUsage: async (deviceId: string) => ({ type: "usage_snapshot", deviceId, available: false, reason: "unsupported" as const }),
+    getFile: unavailable,
+    peekUsage: () => undefined,
+    getUsage: async (deviceId: string) => ({ deviceId, available: false, reason: "unsupported" as const }),
     serverName: null,
+    profiles: new ComputerProfiles(unavailable, unavailable),
+    mcp: new ComputerMcp({ query: unavailable, mutate: unavailable }),
+    models: new ComputerModels({ query: unavailable, mutate: unavailable }),
+    availableModels: unavailable,
     settingsSession: { id: "preview", current: () => true },
+    captureTransfer: () => () => true,
     sidebarOwner: undefined,
     syncedMobileNav: null,
     mobileNavMessage: "",
     pushMobileNav: () => false,
-    getImage: resolved,
+    getImage: unavailable,
     getHostDiag: resolved,
     runDeviceCommand: resolved,
     // P9 C: default response for list_dirs (empty dir); live fixtures override if they need browsing
     listDirs: async () => ({ root: "", path: "", parent: null, entries: [], truncated: false }),
-    searchSessionBodies: resolved,
-    deleteSessionFile: resolved,
-    // P9 B: new entry points (uses device command when session.purge exists; fake relay has no server so returning a success shape is enough for the gallery)
-    deleteSession: () => Promise.resolve({ status: "deleted", method: null }),
+    searchSessionBodies: unavailable,
+    deleteSession: unavailable,
+    refreshSessionFile: unavailable,
     showHiddenSessions: () => 0,
     hideSession: () => Promise.resolve({ status: "hidden" as const }),
     renameSessionFile: resolved,
-    exportSessionFile: resolved,
-    forkSessionFile: resolved,
+    exportSessionFile: unavailable,
+    forkSessionFile: unavailable,
     sessionNameForPath: () => "",
     notify: noop,
     selectRoom: noop,
@@ -167,9 +195,12 @@ function defaults(): Relay {
     refreshSessions: noop,
     cancelSessionStart: noop,
     createSession: async () => ({ ok: true as const }),
-    createPairCode: async () => ({ code: "", expiresAt: 0 }),
+    createPairCode: async () => ({ code: "", expiresAt: 0, pairRef: "demo" }),
+    pairingTicket: null,
+    pairingBusy: false,
+    cancelPairCode: async () => true,
     // QR device link: fake relay has no pending link entries; return an empty shape so the gallery can render the landing skeleton
-    lookupPairLink: async () => ({ name: "", platform: "", expiresAt: 0, checkDigits: "" }),
+    lookupPairLink: async () => ({ name: "", platform: "", expiresAt: 0, checkDigits: "", accountId: "demo", boot: "demo", pairRef: "demo", serverTime: 0 }),
     approvePairLink: resolved,
     // Viewer identity (crypto Phase 2): the fake has no identity; enable and
     // roster calls resolve honestly-empty, export finds no ACK.
@@ -207,8 +238,10 @@ function defaults(): Relay {
     retryViewerIdentityAuth: noop,
     exportViewerAck: async () => null,
     importViewerAck: resolved,
-    listViewers: async () => [],
-    revokeViewer: resolved,
+    markViewerBackup: resolved,
+    listViewers: async () => ({ accountId: "demo", boot: "preview", offset: 0, total: 0, nextCursor: null, viewers: [], revision: "0".repeat(32) }),
+    updateViewer: async (viewerId, registration, name, admin) => ({ accountId: "demo", boot: "preview", viewerId, registration, name, admin }),
+    revokeViewer: async (viewerId, registration) => ({ accountId: "demo", boot: "preview", viewerId, registration, closed: 0, ackRotationRequired: true }),
     revokeDevice: resolved,
     subscribeShellEvents: () => () => {},
   }
@@ -216,5 +249,7 @@ function defaults(): Relay {
 
 /** Defaults + caller-supplied fields (shallow merge: passing transcript replaces it wholesale) */
 export function makeFakeRelay(state: Partial<Relay> = {}): Relay {
-  return { ...defaults(), ...state }
+  const relay = { ...defaults(), ...state }
+  relay.sessionDirectory = state.sessionDirectory ?? sessionDirectoryOf(relay.devices, relay.rooms, relay.sessionsByDevice)
+  return relay
 }

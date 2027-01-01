@@ -5,51 +5,66 @@
  * A device confirmation authorizes relay cleanup for this account and
  * device only. Record unfinished work before removing a copy. Reconcile
  * metadata even if transcript storage is temporarily unavailable. Clients
- * receive session_removed only after every store has committed the change.
+ * receive a removal update only after every store has committed the change.
  */
 const fs = require("node:fs");
-const { broadcast, hasCap } = require("./wire");
-const { log, safeId } = require("./util");
+const { broadcast } = require("./wire");
+const { announce } = require("./api/lifecycle");
+const { discardPreview, updateWatchers } = require("./previewRequests");
+const { fileErrorCode, log, safeId } = require("./util");
+
+/**
+ * @import {Store} from "./store"
+ * @import {Audience} from "./api/lifecycle"
+ * @import {WireLimits} from "./wire"
+ * @typedef {import("./rooms").Rooms & Audience & {archiveCache?: import("./sessionArchive").ArchiveCache}} Rooms
+ * @typedef {Pick<Store, "drop"> & Partial<Pick<Store, "dropMany" | "roomFileExists">> & {_file?: (id: string) => string}} RoomStore
+ * @typedef {{accountId: string, deviceId: string, ids: readonly string[], rooms: Rooms,
+ *   store: RoomStore, devices: ReadonlyMap<string, {conn?: unknown}>, index: import("./index").AccountIndex,
+ *   config: WireLimits, recovering?: boolean}} Removal
+ */
 
 /**
  * Delete the transcript copy in the store and return whether it is confirmed gone.
  * Older store.drop() implementations swallow unlink failures and return undefined, so after calling it
  * we double-check whether the room file still exists (an explicit false return is also treated as failure).
  * Any error during verification is conservatively treated as failure so a later pass can retry.
+ * @param {RoomStore} roomStore @param {string} roomId @param {string} deviceId @param {boolean} recovering
  */
 function dropStoredRoom(roomStore, roomId, deviceId, recovering) {
   let result;
   try {
     result = roomStore.drop(roomId, { deviceId, recovering });
   } catch (dropError) {
-    log("purge store.drop failed:", roomId, dropError.message);
+    log("purge store.drop failed:", fileErrorCode(dropError) || "io");
     return false;
   }
   if (result === false) return false;
   try {
     if (typeof roomStore.roomFileExists === "function") return !roomStore.roomFileExists(roomId, { deviceId });
     const file = typeof roomStore._file === "function" ? roomStore._file(roomId) : "";
-    if (file) return !fs.existsSync(file);
+    if (file) return !fs.lstatSync(file, { throwIfNoEntry: false });
   } catch (verifyError) {
-    log("purge failed to verify transcript deletion:", roomId, verifyError.message);
+    log("purge failed to verify transcript deletion:", fileErrorCode(verifyError) || "io");
     return false;
   }
   return true;
 }
 
+/** @param {Pick<Rooms, "peek">} rooms @param {string} accountId @param {string} deviceId @param {string} id */
 function canRemove(rooms, accountId, deviceId, id) {
   if (!safeId(id) || typeof accountId !== "string" || !accountId) return false;
   const room = rooms.peek(id);
-  return !room || (!room.online && (!room.deviceId || room.deviceId === deviceId) &&
+  return !room || (!room.online && !room.local && (!room.deviceId || room.deviceId === deviceId) &&
     room.accountId === accountId);
 }
 
 /**
- * @param {{accountId:string, deviceId:string, ids:string[], rooms:object, store:object,
- *          devices:Map<string,object>, index:object, config:object}} args
+ * @param {Removal} args
  * @returns {string[]} ids actually purged (online rooms and failed transcript deletions are excluded)
  */
 function purgeSessions({ accountId, deviceId, ids, rooms, store, devices, index, config, recovering = false }) {
+  /** @type {Set<string>} */
   const candidates = new Set();
   const deviceRecord = devices.get(deviceId);
   for (const rawId of ids || []) {
@@ -66,8 +81,9 @@ function purgeSessions({ accountId, deviceId, ids, rooms, store, devices, index,
   // A confirmation also invalidates queued archive replays. An unrelated
   // disk error may keep the transcript on disk for longer.
   if (journal) for (const id of candidates) {
-    deviceRecord?.archives?.delete(id);
-    deviceRecord?.conn?._previewRequests?.delete(id);
+    rooms.archiveCache?.forget(deviceRecord, id);
+    discardPreview(deviceRecord?.conn, id);
+    if (rooms.viewers) updateWatchers(rooms, accountId, deviceId, id, "cleanup_pending", config);
   }
   // A timer must never send after the original file was removed, even
   // when the body or the final index rewrite needs another attempt.
@@ -76,14 +92,26 @@ function purgeSessions({ accountId, deviceId, ids, rooms, store, devices, index,
     metadataSaved = rooms.purgeSessionState?.(accountId, deviceId, candidates) !== false;
   } catch (error) {
     metadataSaved = false;
-    log("session metadata cleanup will retry:", error.code || "io");
+    log("session metadata cleanup will retry:", fileErrorCode(error) || "io");
   }
+  /** @type {Set<string>} */
   const removed = new Set();
-  const batch = typeof store.dropMany === "function" && candidates.size > 1
-    ? store.dropMany(candidates, { deviceId, recovering }) : null;
+  // RoomStore verifies all remaining generations in a second discovery
+  // pass even for one id. Only legacy stores need a separate file check.
+  /** @type {Set<string> | undefined} */
+  let batch;
+  if (typeof store.dropMany === "function") {
+    try {
+      batch = store.dropMany(candidates, { deviceId, recovering });
+      if (!(batch instanceof Set)) return [];
+    } catch (error) {
+      log("purge batch failed; leaving cleanup pending:", fileErrorCode(error) || "io");
+      return [];
+    }
+  }
   for (const id of candidates) {
     if (batch ? !batch.has(id) : !dropStoredRoom(store, id, deviceId, recovering)) {
-      log("purge transcript deletion failed. Keeping session for retry:", id);
+      log("purge transcript deletion failed. Keeping session for retry.");
       continue;
     }
     const room = rooms.peek(id);
@@ -96,7 +124,7 @@ function purgeSessions({ accountId, deviceId, ids, rooms, store, devices, index,
       room.viewers.clear();
       rooms.map.delete(id);
     }
-    if (deviceRecord && deviceRecord.archives) deviceRecord.archives.delete(id);
+    rooms.archiveCache?.forget(deviceRecord, id);
     removed.add(id);
   }
   if (!removed.size) return [];
@@ -112,19 +140,12 @@ function purgeSessions({ accountId, deviceId, ids, rooms, store, devices, index,
       purgedIds = cleaned.filter((id) => index.forgetSession(accountId, deviceId, id, now) !== false);
     }
   } catch (error) {
-    log("purge index failed:", error.message);
+    log("purge index failed:", fileErrorCode(error) || "io");
     return [];
   }
   if (purgedIds.length) {
     if (!metadataSaved || (journal && !journal.finish(deviceId, purgedIds, accountId))) return [];
-    // Match the viewer's SESSION_REMOVED_MAX_IDS. A full manifest may retire
-    // many more sessions than one viewer frame accepts.
-    const recipients = [...rooms.viewers].filter((viewer) => hasCap(viewer, "session.purge") &&
-      viewer._state?.accountId === accountId);
-    const batchSize = 200;
-    for (let i = 0; i < purgedIds.length; i += batchSize) {
-      broadcast(recipients, { type: "session_removed", deviceId, ids: purgedIds.slice(i, i + batchSize) }, config);
-    }
+    announce(rooms, config, accountId, deviceId, "removed", purgedIds, index);
     rooms.broadcastRoomList();
   }
   return purgedIds;

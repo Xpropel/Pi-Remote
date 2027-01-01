@@ -5,7 +5,7 @@
  * Android 16+ / ColorOS 16+ native apps provide Fluid Cloud / Live Updates controls and preview;
  * iOS 16.1+ native apps provide Dynamic Island / Live Activities controls, live preview, and system settings link.
  */
-import { useCallback, useEffect, useState } from "react"
+import { useContext, useEffect, useRef, useState, useSyncExternalStore } from "react"
 import { isAndroidNative, isIosNative } from "@/relay/relayEndpoint"
 import { nativeRequestNotificationPermission } from "@/platform/android"
 import { PiLiveIslandPreview } from "@/components/pi/shell"
@@ -13,14 +13,19 @@ import {
   androidLiveUpdateClear,
   androidLiveUpdateGetStatus,
   androidLiveUpdateOpenSettings,
+  androidLiveUpdateOpenBatterySettings,
   androidLiveUpdateRequestBatteryOptimization,
   androidLiveUpdateRequestPermission,
   androidLiveUpdateRunDemo,
+  getLiveCapsuleSnapshot,
   readAndroidLiveUpdateEnabled,
+  subscribeLiveCapsule,
+  watchLiveUpdates,
   writeAndroidLiveUpdateEnabled,
   type LiveUpdateStatus,
 } from "@/platform/liveActivity"
-import { useSettings } from "../../SettingsContext.tsx"
+import { LiveDetailContext } from "../../../hooks/useAndroidLiveUpdate.ts"
+import { useSettings } from "../../useSettings.ts"
 import {
   MobileActionBar,
   MobileActionButton,
@@ -31,6 +36,7 @@ import {
   MobileRow,
   MobileStatusLine,
   MobileSwitch,
+  MobileValue,
 } from "../atoms.tsx"
 import { t } from "../../../../i18n/index.ts"
 
@@ -39,72 +45,132 @@ const CONDITION_OPTIONS = [
   { value: "always", title: t("Always remind me") },
 ] as const
 
+function previewState() {
+  const capsule = getLiveCapsuleSnapshot()
+  return capsule.phase === "idle" ? "idle" : capsule.demo ? "demo" : "task"
+}
+
+/** A settings round trip can deliver focus and visibility together.
+ * Read once on return, and ignore the old permission result even when
+ * the native bridge resolves requests out of order. */
+function useLivePermission(enabled: boolean) {
+  const [liveStatus, setStatus] = useState<LiveUpdateStatus | null>()
+  const request = useRef<(() => void) | null>(null)
+  useEffect(() => {
+    if (!enabled) return
+    let revision = 0
+    let frame: number | undefined
+    const refresh = () => {
+      revision++
+      if (document.hidden) {
+        if (frame !== undefined) cancelAnimationFrame(frame)
+        frame = undefined
+        return
+      }
+      if (frame !== undefined) return
+      frame = requestAnimationFrame(() => {
+        frame = undefined
+        if (document.hidden) return
+        const current = revision
+        setStatus(previous => previous ?? undefined)
+        void androidLiveUpdateGetStatus().then(status => {
+          if (current === revision && !document.hidden) setStatus(status ?? null)
+        })
+      })
+    }
+    request.current = refresh
+    window.addEventListener("focus", refresh)
+    document.addEventListener("visibilitychange", refresh)
+    refresh()
+    return () => {
+      request.current = null
+      revision++
+      if (frame !== undefined) cancelAnimationFrame(frame)
+      window.removeEventListener("focus", refresh)
+      document.removeEventListener("visibilitychange", refresh)
+    }
+  }, [enabled])
+  return { liveStatus, refreshLiveStatus: () => request.current?.() }
+}
+
+function permissionLabel(ios: boolean, status: LiveUpdateStatus | null | undefined) {
+  if (status === undefined) return { tone: "waiting", text: t("Checking…") } as const
+  if (status === null) return { tone: "error", text: t("Unavailable") } as const
+  if (!ios && !status.notificationGranted) return { tone: "offline", text: t("Notification permission off") } as const
+  if (status.canPostPromoted) {
+    return { tone: "online", text: ios ? t("Ready · Dynamic Island active") : t("Ready · Live Updates active") } as const
+  }
+  if (status.supported) return { tone: "offline", text: t("Enable Live Updates in system settings") } as const
+  return { tone: "online", text: ios ? t("In-app live capsule mode") : t("Standard live progress notification") } as const
+}
+
 export function NotificationsPage() {
   const { prefs, act } = useSettings()
+  const details = useContext(LiveDetailContext)
   const android = isAndroidNative()
   const ios = isIosNative()
   const nativeMobile = android || ios
   const [liveEnabled, setLiveEnabled] = useState(() => (nativeMobile ? readAndroidLiveUpdateEnabled() : false))
-  const [liveStatus, setLiveStatus] = useState<LiveUpdateStatus | null>(null)
-  const [demoRunning, setDemoRunning] = useState(false)
-
-  const refreshLiveStatus = useCallback(() => {
-    if (!nativeMobile) return
-    void androidLiveUpdateGetStatus().then((st) => {
-      if (st) setLiveStatus(st)
-    })
-  }, [nativeMobile])
-
-  useEffect(() => {
-    if (!nativeMobile) return
-    refreshLiveStatus()
-    const onFocus = () => refreshLiveStatus()
-    window.addEventListener("focus", onFocus)
-    document.addEventListener("visibilitychange", onFocus)
-    return () => {
-      window.removeEventListener("focus", onFocus)
-      document.removeEventListener("visibilitychange", onFocus)
-    }
-  }, [nativeMobile, refreshLiveStatus])
+  const preview = useSyncExternalStore(subscribeLiveCapsule, previewState, () => "idle")
+  useEffect(() => nativeMobile ? watchLiveUpdates(setLiveEnabled) : undefined, [nativeMobile])
+  const { liveStatus, refreshLiveStatus } = useLivePermission(nativeMobile)
+  const [startingDemo, setStartingDemo] = useState(false)
+  const demoRunning = startingDemo || preview === "demo"
 
   const toggleLiveUpdate = (checked: boolean) => {
-    setLiveEnabled(checked)
-    writeAndroidLiveUpdateEnabled(checked)
+    const saved = writeAndroidLiveUpdateEnabled(checked)
+    if (!saved) act.notify(t("Unable to save settings. Please allow browser storage."), "warn")
     if (!checked) {
       void androidLiveUpdateClear()
       return
     }
-    void androidLiveUpdateRequestPermission().then(() => refreshLiveStatus())
+    if (saved) void androidLiveUpdateRequestPermission().then(() => refreshLiveStatus())
   }
 
   const handleOpenLiveSettings = () => {
     void (async () => {
       await androidLiveUpdateRequestPermission()
-      await androidLiveUpdateOpenSettings()
+      if (!await androidLiveUpdateOpenSettings()) {
+        act.notify(t("Open Android settings and select Pi-Remote to change this setting."), "warn")
+      }
     })()
   }
 
-  const handleRequestBatteryKeepAlive = () => {
-    void (async () => {
-      const res = await androidLiveUpdateRequestBatteryOptimization()
+  const battery = useRef<symbol | null>(null)
+  const [openingBattery, setOpeningBattery] = useState(false)
+  useEffect(() => () => { battery.current = null }, [])
+  const batteryAction = liveStatus?.ignoringBatteryOptimizations ? t("Battery settings") : t("Request exemption")
+  const handleBattery = async () => {
+    if (!android || !liveStatus || battery.current) return
+    const ticket = Symbol()
+    battery.current = ticket
+    setOpeningBattery(true)
+    const res = liveStatus.ignoringBatteryOptimizations
+      ? await androidLiveUpdateOpenBatterySettings()
+      : await androidLiveUpdateRequestBatteryOptimization()
+    if (battery.current !== ticket) return
+    battery.current = null
+    setOpeningBattery(false)
+    if (res.alreadyIgnoring) {
       refreshLiveStatus()
-      if (res.alreadyIgnoring) {
-        act.notify(t("Background keep-alive is already enabled"))
-      }
-    })()
+      act.notify(t("Battery optimization is already off for this app."))
+    } else if (!res.opened) {
+      act.notify(t("Open Android settings and select Pi-Remote to change this setting."), "warn")
+    }
+    // Returning from Settings triggers the normal focus/visibility check.
   }
 
   const handleTestLiveUpdate = () => {
     if (demoRunning) return
-    setDemoRunning(true)
+    setStartingDemo(true)
     void (async () => {
-      const perm = await androidLiveUpdateRequestPermission()
-      if (android && perm && !perm.granted) {
-        setDemoRunning(false)
+      const res = await androidLiveUpdateRunDemo()
+      setStartingDemo(false)
+      if (res.reason === "notification_permission_denied") {
         act.notify(t("Enable notification permission in system settings first"), "warn")
         return
       }
-      const res = await androidLiveUpdateRunDemo()
+      if (res.reason === "superseded") return
       refreshLiveStatus()
       if (ios) {
         if (res.ok) {
@@ -116,12 +182,11 @@ export function NotificationsPage() {
         act.notify(
           res.canPostPromoted
             ? t("Fluid Cloud 5-stage preview started (Working → Thinking → Running → Asking → Worked)")
-            : t("Live notification sent; tap \"Enable Live Updates\" if not shown in capsule"),
+            : t("Android accepted the preview. If it does not appear, check Live Updates in system settings."),
         )
       } else {
-        act.notify(t("Could not start live preview; check notification permission"), "warn")
+        act.notify(t("Android could not start the preview. Check notification and background activity settings."), "warn")
       }
-      window.setTimeout(() => setDemoRunning(false), 12500)
     })()
   }
 
@@ -155,36 +220,16 @@ export function NotificationsPage() {
     })
   }
 
-  const liveStatusText = ios
-    ? !liveStatus
-      ? t("Checking…")
-      : liveStatus.canPostPromoted
-        ? t("Ready · Dynamic Island active")
-        : liveStatus.supported
-          ? t("Enable Live Updates in system settings")
-          : t("In-app live capsule mode")
-    : !liveStatus
-      ? t("Checking…")
-      : !liveStatus.notificationGranted
-        ? t("Notification permission off")
-        : liveStatus.supported
-          ? liveStatus.canPostPromoted
-            ? t("Ready · Live Updates active")
-            : t("Enable Live Updates in system settings")
-          : t("Standard live progress notification")
-
-  const liveReady = ios
-    ? Boolean(!liveStatus || liveStatus.canPostPromoted || !liveStatus.supported)
-    : Boolean(liveStatus?.notificationGranted && (!liveStatus.supported || liveStatus.canPostPromoted))
+  const permission = permissionLabel(ios, liveStatus)
 
   return (
     <MobilePageBody page="notifications">
       {nativeMobile ? (
         <MobileGroup label={ios ? t("Dynamic Island / Live Activities") : t("Fluid Cloud / Live Updates")}>
-          <PiLiveIslandPreview platform={ios ? "ios" : "android"} />
+          {preview !== "idle" && <PiLiveIslandPreview platform={ios ? "ios" : "android"} />}
           <MobileRow
             title={ios ? t("Dynamic Island & Lock Screen") : t("Live status capsule")}
-            tooltip={t("Shows Working / Thinking / Running / Asking in the capsule, task progress, live thinking, or model questions in the card, and Worked when finished")}
+            description={t("By default, live updates show task status and progress only.")}
           >
             <MobileSwitch
               label={ios ? t("Dynamic Island & Lock Screen") : t("Live status capsule")}
@@ -192,30 +237,49 @@ export function NotificationsPage() {
               onChange={toggleLiveUpdate}
             />
           </MobileRow>
+          {liveEnabled && (
+            <MobileRow
+              title={t("Show details on the lock screen")}
+              description={prefs.privacyMode
+                ? t("Privacy mode hides lock screen details.")
+                : details.available
+                  ? t("Anyone nearby could read the session title, model, reasoning, replies, tasks, commands and questions. Details turn off when you switch sessions or disconnect.")
+                  : t("Open a verified, unencrypted session to enable details. Encrypted sessions show status and progress only.")}
+            >
+              <MobileSwitch
+                label={t("Show details on the lock screen")}
+                checked={details.enabled}
+                disabled={!details.available || prefs.privacyMode}
+                onChange={details.change}
+              />
+            </MobileRow>
+          )}
           <MobileRow title={t("System permission")}>
-            <MobileStatusLine tone={liveReady ? "online" : "offline"}>{liveStatusText}</MobileStatusLine>
+            <span role="status"><MobileStatusLine tone={permission.tone}>{permission.text}</MobileStatusLine></span>
           </MobileRow>
           {android && liveStatus ? (
             <MobileRow
-              title={t("Background keep-alive")}
-              tooltip={t("Allowing background activity prevents ColorOS from pausing live animations after 5s in background")}
+              title={t("Battery optimization")}
+              description={t("An exemption may help updates arrive in the background. It can increase battery use.")}
             >
-              <MobileStatusLine tone={liveStatus.ignoringBatteryOptimizations ? "online" : "offline"}>
-                {liveStatus.ignoringBatteryOptimizations ? t("Enabled · Animates smoothly in background") : t("Recommended · Prevents background freeze")}
-              </MobileStatusLine>
+              <MobileValue>{liveStatus.ignoringBatteryOptimizations ? t("Exempt for this app") : t("System default")}</MobileValue>
             </MobileRow>
           ) : null}
           <MobileActionBar>
+            {liveStatus === null && (
+              <MobileActionButton title={t("Retry")} label={t("Retry")} onClick={refreshLiveStatus} />
+            )}
             <MobileActionButton
               title={ios ? t("Enable Live Activities") : t("Enable Live Updates")}
               label={ios ? t("Enable Live Activities") : t("Enable Live Updates")}
               onClick={handleOpenLiveSettings}
             />
-            {android && liveStatus && !liveStatus.ignoringBatteryOptimizations ? (
+            {android && liveStatus ? (
               <MobileActionButton
-                title={t("Allow Background")}
-                label={t("Allow Background")}
-                onClick={handleRequestBatteryKeepAlive}
+                title={batteryAction}
+                label={batteryAction}
+                onClick={() => void handleBattery()}
+                disabled={openingBattery}
               />
             ) : null}
             <MobileActionButton

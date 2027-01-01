@@ -1,5 +1,11 @@
 package com.piremote.app;
 
+import static com.piremote.app.LiveUpdateText.compactModelId;
+import static com.piremote.app.LiveUpdateText.ellipsizeMiddlePath;
+import static com.piremote.app.LiveUpdateText.ellipsizeVisual;
+import static com.piremote.app.LiveUpdateText.sanitizeCardLine;
+import static com.piremote.app.LiveUpdateText.sanitizeCardMultiline;
+
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -47,6 +53,9 @@ public class LiveUpdateService extends Service {
     public static final String ACTION_CLEAR = "com.piremote.app.action.LIVE_CLEAR";
     public static final String ACTION_DEMO = "com.piremote.app.action.LIVE_DEMO";
 
+    static final String EXTRA_TICKET = "ticket";
+    static final LiveUpdateOrder updates = new LiveUpdateOrder();
+
     public static final String EXTRA_PHASE = "phase";
     public static final String EXTRA_CHIP = "chip";
     public static final String EXTRA_TITLE = "title";
@@ -92,18 +101,20 @@ public class LiveUpdateService extends Service {
     private long finishedAtMs = 0L;
     private boolean inForeground = false;
 
-    private final Runnable autoDismissRunnable = this::clearAndStop;
+    @Nullable private String activeTicket;
+    private final Runnable autoDismissRunnable = () -> updates.ifCurrent(activeTicket, this::clearAndStop);
 
     private final Runnable elapsedRefreshRunnable = new Runnable() {
         @Override
         public void run() {
-            if (!isActiveWorkPhase(phase)) return;
+            if (!isActiveWorkPhase(phase) || !updates.current(activeTicket)) return;
             postCurrentNotification(false);
             handler.postDelayed(this, ELAPSED_REFRESH_MS);
         }
     };
 
     private final Runnable demoThinkingRunnable = () -> {
+        if (!updates.current(activeTicket)) return;
         phase = "thinking";
         currentPhase = phase;
         chipBase = "Thinking";
@@ -123,6 +134,7 @@ public class LiveUpdateService extends Service {
     };
 
     private final Runnable demoRunningRunnable = () -> {
+        if (!updates.current(activeTicket)) return;
         phase = "running";
         currentPhase = phase;
         chipBase = "Running";
@@ -146,6 +158,7 @@ public class LiveUpdateService extends Service {
     };
 
     private final Runnable demoAskingRunnable = () -> {
+        if (!updates.current(activeTicket)) return;
         handler.removeCallbacks(elapsedRefreshRunnable);
         phase = "asking";
         currentPhase = phase;
@@ -166,6 +179,7 @@ public class LiveUpdateService extends Service {
     };
 
     private final Runnable demoCompleteRunnable = () -> {
+        if (!updates.current(activeTicket)) return;
         handler.removeCallbacks(elapsedRefreshRunnable);
         phase = "done";
         currentPhase = phase;
@@ -223,7 +237,6 @@ public class LiveUpdateService extends Service {
     }
 
     public static boolean isIgnoringBatteryOptimizations(Context context) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true;
         PowerManager pm = context.getSystemService(PowerManager.class);
         if (pm == null) return false;
         try {
@@ -234,8 +247,8 @@ public class LiveUpdateService extends Service {
     }
 
     /** Direct notification fallback if background FGS start is restricted by the OS. */
-    public static void postDirectNotification(
-        Context context,
+    static boolean postDirectNotification(
+        Context context, String ticket,
         @Nullable String rawPhase,
         @Nullable String rawChip,
         @Nullable String rawTitle,
@@ -252,11 +265,12 @@ public class LiveUpdateService extends Service {
         int rawTaskTotal,
         long startedAt
     ) {
+        if (updates.claim(ticket) != LiveUpdateOrder.Action.SHOW) return false;
         ensureChannel(context);
         String p = sanitizePhase(rawPhase);
         if ("idle".equals(p)) {
-            cancelDirect(context);
-            return;
+            updates.ifCurrent(ticket, () -> cancelDirect(context));
+            return true;
         }
         String chip = cleanWord(sanitizeAscii(rawChip, defaultChipFor(p), 12), defaultChipFor(p), 10);
         String title = sanitizeCardLine(rawTitle, defaultTitleFor(p), 56);
@@ -295,20 +309,24 @@ public class LiveUpdateService extends Service {
         if (Build.VERSION.SDK_INT >= 36) {
             try {
                 lastHasPromotable = notif.hasPromotableCharacteristics();
-                Log.i(TAG, "direct phase=" + p + " chip=" + chip
+                Log.i(TAG, "direct phase=" + p
                     + " hasPromotable=" + lastHasPromotable
                     + " canPostPromoted=" + canPostPromoted(context));
             } catch (Throwable ignored) {
                 /* ignore */
             }
         }
-        currentPhase = p;
-        NotificationManager nm = context.getSystemService(NotificationManager.class);
-        if (nm != null) {
+        synchronized (updates) {
+            if (!updates.current(ticket)) return false;
+            NotificationManager nm = context.getSystemService(NotificationManager.class);
+            if (nm == null) return false;
             try {
                 nm.notify(NOTIFICATION_ID, notif);
-            } catch (Throwable t) {
-                Log.w(TAG, "direct notify failed", t);
+                currentPhase = p;
+                return true;
+            } catch (RuntimeException unavailable) {
+                Log.w(TAG, "direct notify failed", unavailable);
+                return false;
             }
         }
     }
@@ -343,9 +361,21 @@ public class LiveUpdateService extends Service {
     public int onStartCommand(@Nullable Intent intent, int flags, int startId) {
         ensureChannel(this);
         String action = intent != null ? intent.getAction() : null;
-        if (ACTION_CLEAR.equals(action)) {
-            clearAndStop();
-            return START_NOT_STICKY;
+        String ticket = intent == null || ACTION_CLEAR.equals(action) ? null : intent.getStringExtra(EXTRA_TICKET);
+        synchronized (updates) {
+            LiveUpdateOrder.Action next = updates.claim(ticket);
+            if (next == LiveUpdateOrder.Action.STOP) {
+                clearAndStop();
+                return START_NOT_STICKY;
+            }
+            if (next == LiveUpdateOrder.Action.IGNORE) {
+                // A newer intent is queued or already displayed. Leave its
+                // notification alone, including a direct fallback.
+                if (!inForeground) stopSelfResult(startId);
+                return START_NOT_STICKY;
+            }
+            activeTicket = ticket;
+            serviceRunning = true;
         }
         if (ACTION_DEMO.equals(action)) {
             handler.removeCallbacks(autoDismissRunnable);
@@ -475,6 +505,7 @@ public class LiveUpdateService extends Service {
     }
 
     private void clearAndStop() {
+        activeTicket = null;
         serviceRunning = false;
         handler.removeCallbacksAndMessages(null);
         phase = "idle";
@@ -497,14 +528,16 @@ public class LiveUpdateService extends Service {
     }
 
     private void postCurrentNotification(boolean alertIfTerminal) {
+        if (!updates.current(activeTicket)) return;
         Notification notification = buildNotification(alertIfTerminal);
+        updates.ifCurrent(activeTicket, () -> postBuiltNotification(notification));
+    }
+
+    private void postBuiltNotification(Notification notification) {
         if (Build.VERSION.SDK_INT >= 36) {
             try {
                 lastHasPromotable = notification.hasPromotableCharacteristics();
-                Log.i(TAG, "phase=" + phase + " chip=" + currentChipText()
-                    + " title=" + (sessionTitle != null ? sessionTitle : titleBase)
-                    + " model=" + (modelId != null ? modelId : "-")
-                    + " tasks=" + taskCompleted + "/" + taskTotal
+                Log.i(TAG, "phase=" + phase
                     + " hasPromotable=" + lastHasPromotable
                     + " canPostPromoted=" + canPostPromoted(this));
             } catch (Throwable t) {
@@ -581,8 +614,7 @@ public class LiveUpdateService extends Service {
     ) {
         Intent launchIntent = new Intent(context, MainActivity.class);
         launchIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT
-            | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
         PendingIntent contentIntent = PendingIntent.getActivity(context, 1001, launchIntent, piFlags);
 
         boolean active = isActiveWorkPhase(phase) || "waiting".equals(phase) || "asking".equals(phase);
@@ -820,66 +852,6 @@ public class LiveUpdateService extends Service {
         return s;
     }
 
-    static String compactModelId(String s, int maxLen) {
-        // Trim trailing date stamp (e.g. "-20250514" or "-1017"), then middle-truncate so
-        // critical version or speed suffixes (e.g. "-4-6", "-flash", "-fast") stay visible.
-        String cleaned = s.replaceFirst("-\\d{4,8}$", "");
-        if (cleaned.length() <= maxLen) return cleaned;
-        if (maxLen <= 5) {
-            return cleaned.substring(0, Math.max(1, maxLen - 1)).trim() + "…";
-        }
-        int tailLen = Math.max(4, Math.min(7, (maxLen - 1) / 2));
-        int headLen = Math.max(2, maxLen - 1 - tailLen);
-        String head = cleaned.substring(0, headLen).replaceAll("[-_.\\s]+$", "");
-        String tail = cleaned.substring(cleaned.length() - tailLen).replaceAll("^[-_.\\s]+", "");
-        if (head.isEmpty() || tail.isEmpty()) {
-            return cleaned.substring(0, Math.max(1, maxLen - 1)).trim() + "…";
-        }
-        return head + "…" + tail;
-    }
-
-    /**
-     * Middle-truncate path-like activity snippets (e.g. "read · ui/src/.../PiModelMenu.tsx")
-     * so filenames stay visible on narrow Fluid Cloud rows; falls back to normal visual ellipsize.
-     */
-    private static String ellipsizeMiddlePath(@Nullable String raw, float maxUnits) {
-        if (raw == null) return "";
-        String cleaned = raw.replaceAll("[\\p{Cntrl}]+", " ").replaceAll("\\s+", " ").trim();
-        if (cleaned.isEmpty()) return "";
-        float total = 0f;
-        for (int i = 0; i < cleaned.length(); i++) {
-            total += charVisualUnits(cleaned.charAt(i));
-        }
-        if (total <= maxUnits) return cleaned;
-        int lastSlash = cleaned.lastIndexOf('/');
-        if (lastSlash > 3 && lastSlash < cleaned.length() - 2) {
-            String tail = cleaned.substring(lastSlash + 1);
-            float tailUnits = 0f;
-            for (int i = 0; i < tail.length(); i++) {
-                tailUnits += charVisualUnits(tail.charAt(i));
-            }
-            if (tailUnits + 6f <= maxUnits) {
-                float headBudget = maxUnits - tailUnits - 2.6f;
-                float acc = 0f;
-                int cut = 0;
-                for (int i = 0; i < lastSlash; i++) {
-                    float w = charVisualUnits(cleaned.charAt(i));
-                    if (acc + w > headBudget) break;
-                    acc += w;
-                    cut = i + 1;
-                }
-                String head = cleaned.substring(0, Math.max(1, cut)).trim();
-                while (head.endsWith("/") || head.endsWith("·") || head.endsWith("-")) {
-                    head = head.substring(0, head.length() - 1).trim();
-                }
-                if (!head.isEmpty()) {
-                    return head + "/…/" + tail;
-                }
-            }
-        }
-        return ellipsizeVisual(cleaned, maxUnits);
-    }
-
     private static String contextRingGlyph(int pct) {
         if (pct <= 0) return "○";
         if (pct <= 35) return "◔";
@@ -985,71 +957,6 @@ public class LiveUpdateService extends Service {
         String cleaned = sb.toString().replaceAll("\\s+", " ").trim();
         if (cleaned.isEmpty()) return fallback;
         return cleaned.length() > maxLen ? cleaned.substring(0, maxLen).trim() : cleaned;
-    }
-
-    /**
-     * Strict visual-width single-line truncation with "..." so ColorOS 17 Fluid Cloud rows
-     * never wrap onto a second line (CJK / full-width chars count as 2.0 units, Latin ~1.0).
-     */
-    private static String ellipsizeVisual(@Nullable String raw, float maxUnits) {
-        if (raw == null) return "";
-        String cleaned = raw.replaceAll("[\\p{Cntrl}]+", " ").replaceAll("\\s+", " ").trim();
-        if (cleaned.isEmpty()) return "";
-        float total = 0f;
-        for (int i = 0; i < cleaned.length(); i++) {
-            total += charVisualUnits(cleaned.charAt(i));
-        }
-        if (total <= maxUnits) return cleaned;
-        float budget = Math.max(4f, maxUnits - 2.1f);
-        float acc = 0f;
-        int cut = 0;
-        for (int i = 0; i < cleaned.length(); i++) {
-            float w = charVisualUnits(cleaned.charAt(i));
-            if (acc + w > budget) break;
-            acc += w;
-            cut = i + 1;
-        }
-        String prefix = cleaned.substring(0, Math.max(1, cut)).trim();
-        while (prefix.endsWith(".") || prefix.endsWith("·") || prefix.endsWith("-")) {
-            prefix = prefix.substring(0, prefix.length() - 1).trim();
-        }
-        return prefix + "...";
-    }
-
-    private static float charVisualUnits(char c) {
-        if (c >= 0x2E80 && c <= 0x9FFF) return 1.95f;
-        if (c >= 0xAC00 && c <= 0xD7AF) return 1.95f;
-        if (c >= 0xF900 && c <= 0xFAFF) return 1.95f;
-        if (c >= 0xFF00 && c <= 0xFFEF) return 1.95f;
-        if (c == 'i' || c == 'l' || c == 'I' || c == '1' || c == '.' || c == ',' || c == ':' || c == ';' || c == ' ' || c == '·' || c == '|') {
-            return 0.55f;
-        }
-        if (c == 'W' || c == 'M' || c == 'm' || c == 'w' || c == '%' || c == '@') {
-            return 1.3f;
-        }
-        if (c >= 'A' && c <= 'Z') return 1.15f;
-        return 1.0f;
-    }
-
-    /** Clean single-line readable Unicode text for conversation titles, task names, and model IDs. */
-    private static String sanitizeCardLine(@Nullable String raw, String fallback, int maxLen) {
-        if (raw == null) return fallback;
-        String cleaned = raw.replaceAll("[\\p{Cntrl}]+", " ").replaceAll("\\s+", " ").trim();
-        if (cleaned.isEmpty()) return fallback;
-        return cleaned.length() > maxLen ? cleaned.substring(0, Math.max(1, maxLen - 1)).trim() + "…" : cleaned;
-    }
-
-    /** Clean multiline readable Unicode text for expanded card body. */
-    private static String sanitizeCardMultiline(@Nullable String raw, String fallback, int maxLen) {
-        if (raw == null) return fallback;
-        String cleaned = raw
-            .replace("\r\n", "\n")
-            .replace('\r', '\n')
-            .replaceAll("[\\x00-\\x09\\x0B-\\x1F\\x7F]+", " ")
-            .replaceAll("[ \\t]+", " ")
-            .trim();
-        if (cleaned.isEmpty()) return fallback;
-        return cleaned.length() > maxLen ? cleaned.substring(0, Math.max(1, maxLen - 1)).trim() + "…" : cleaned;
     }
 
     @Nullable

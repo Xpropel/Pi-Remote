@@ -18,6 +18,7 @@ const stripComments = (source) =>
 
 const FILES = {
   piApp: "ui/src/pi/PiApp.tsx",
+  connected: "ui/src/pi/PersonalRelay.tsx",
   liveRoute: "ui/src/pi/dev/LiveRoute.tsx",
   host: "ui/src/pi/hooks/PiSettingsHost.tsx",
   prefsHook: "ui/src/pi/hooks/usePiSettingsPrefs.ts",
@@ -47,10 +48,12 @@ const shortcutsLogic = await import("../ui/src/pi/settings/pages/shortcutsLogic.
 /* ------------------------------------------------------------------ entry wiring */
 
 test("product entry PiApp mounts PiSettingsHost without legacy notification hooks", () => {
-  assert.match(code.piApp, /from "@\/pi\/hooks\/PiSettingsHost"/)
-  assert.match(code.piApp, /<PiSettingsHost\b[^>]*relay=\{relay\}[^>]*ui=\{ui\}[^>]*act=\{act\}/, "PiSettingsHost must receive relay / ui / act")
-  assert.match(code.piApp, /<CursorApp \{\.\.\.app\} \/>/, "UI tree remains inside PiSettingsHost")
-  assert.doesNotMatch(code.piApp, /useCompletionBadge\(|useCompletionSound\(|usePageTitle\(/, "PiApp must not wire notification hooks separately")
+  assert.match(code.piApp, /<PersonalRelay formFactorState=\{formFactorState\} entry=\{entry\}/)
+  assert.match(code.connected, /const relay = useRelay\(entry\.account, entry\.phoneEntry\)/)
+  assert.match(code.connected, /from "@\/pi\/hooks\/PiSettingsHost"/)
+  assert.match(code.connected, /<PiSettingsHost\b[^>]*relay=\{relay\}[^>]*ui=\{ui\}[^>]*act=\{act\}/, "PiSettingsHost must receive relay / ui / act")
+  assert.match(code.connected, /<CursorApp \{\.\.\.app\} \/>/, "UI tree remains inside PiSettingsHost")
+  assert.doesNotMatch(code.piApp + code.connected, /useCompletionBadge\(|useCompletionSound\(|usePageTitle\(/, "PiApp must not wire notification hooks separately")
   assert.match(code.piApp, /import "@\/pi\/styles\/privacy\.css"/, "product entry must load privacy styles")
 })
 
@@ -183,7 +186,7 @@ test("settings privacy toggle writes local pref on desktop & mobile without touc
   ]) {
     assert.match(page, /prefs\.privacyMode/, `${label} privacy switch must read local pref`)
     assert.match(page, /act\.setPref\("privacyMode"/, `${label} privacy switch must write local pref`)
-    assert.match(page, /(?:doesn't|does not) modify device data/, `${label} privacy switch must explain local-only redaction`)
+    assert.match(page, /Blurs session titles and summaries on this device/, `${label} privacy switch must explain local-only redaction`)
     assert.doesNotMatch(page, /status="reserved"/, `${label} privacy switch must not stay reserved`)
     assert.doesNotMatch(page, /writer\.save\("privacyMode"/, `${label} privacy mode must not go through settings_set`)
   }

@@ -2,7 +2,7 @@ import { useState, type ReactNode } from "react"
 import { cn } from "@/lib/utils"
 import { Check, ChevronRight } from "@/components/kit/icons"
 import { hapticSelection } from "@/platform/haptics"
-import { middleTruncateText } from "./PiMiddleTruncate"
+import { middleTruncateText } from "./middleTruncate"
 import { t, tpl } from "../../../i18n/index.ts"
 
 /* ============================================================================

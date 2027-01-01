@@ -6,9 +6,9 @@
  * Persistent fallback copy when idle has 3 modes: loading / read-only reason / saved pending restart (not read-only).
  * Tone is set via data-settings-write-feedback; desktop .settings-note and phone .sm-note style colors via --st-*.
  */
-import { useEffect, useState, type ReactNode } from "react"
+import type { ReactNode } from "react"
 import { CircleAlert, CircleCheck, Info, LoaderCircle, Lock, RotateCw, TriangleAlert, type LucideIcon } from "lucide-react"
-import { useOptionalSettings } from "../SettingsContext.tsx"
+import { useOptionalSettings } from "../useSettings.ts"
 import {
   SETTINGS_RESTART_APPLIED_TEXT,
   SETTINGS_WRITE_OK_TEXT,
@@ -16,7 +16,8 @@ import {
   SETTINGS_WRITE_READING_TEXT,
 } from "./settingsWrite.ts"
 import type { SettingsWriteFeedback } from "./settingsWriteHooks.ts"
-import { SettingsPiRestartDialog, useSettingsPiRestart } from "./useSettingsPiRestart.tsx"
+import { SettingsPiRestartDialog } from "./SettingsPiDialogs.tsx"
+import { useSettingsPiRestart } from "./useSettingsPiRestart.ts"
 import { t } from "../../../i18n/index.ts"
 
 type NoteTone = SettingsWriteFeedback["tone"] | "pending" | "readonly" | "loading"
@@ -75,11 +76,7 @@ function WriteNote({
 }) {
   const settings = useOptionalSettings()
   const restart = useSettingsPiRestart(settings?.p.relay, settings?.act.notify)
-  const [triggeredHere, setTriggeredHere] = useState(false)
-
-  useEffect(() => {
-    if (restart.phase === "idle") setTriggeredHere(false)
-  }, [restart.phase])
+  const { triggeredHere } = restart
 
   const feedbackNeedsRestart = Boolean(feedback && feedback.text === SETTINGS_WRITE_OK_TEXT)
   const fallbackNeedsRestart = !feedback && fallback === SETTINGS_WRITE_PENDING_RESTART_TEXT
@@ -129,10 +126,7 @@ function WriteNote({
               data-settings-restart-pi=""
               disabled={!restart.target.canRestart || restart.running}
               title={!restart.target.canRestart ? restart.target.reason : undefined}
-              onClick={() => {
-                setTriggeredHere(true)
-                restart.requestRestart()
-              }}
+              onClick={restart.requestRestart}
             >
               <RotateCw size={12} strokeWidth={2} aria-hidden="true" />
               <span>{restart.running ? t("Restarting…") : restart.phase === "failed" ? t("Retry restart") : t("Restart Pi")}</span>
@@ -166,10 +160,7 @@ function WriteNote({
             data-settings-restart-pi=""
             disabled={!restart.target.canRestart || restart.running}
             title={!restart.target.canRestart ? restart.target.reason : undefined}
-            onClick={() => {
-              setTriggeredHere(true)
-              restart.requestRestart()
-            }}
+            onClick={restart.requestRestart}
           >
             <RotateCw size={12} strokeWidth={2} aria-hidden="true" />
             <span>{restart.running ? t("Restarting…") : restart.phase === "failed" ? t("Retry restart") : t("Restart Pi")}</span>

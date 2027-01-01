@@ -5,6 +5,8 @@
  * and extract turn entries as seeds for RoomTurnTracker -- count and list derivation still go solely through attention.ts;
  * no second count implementation is allowed here.
  */
+import type { Mutate } from "./data/mutationClient.ts"
+import { resultUnknown } from "./data/mutationClient.ts"
 import type { RoomTurnSeed } from "./attention.ts"
 import { TITLE_ENC_MAX_CHARS } from "./devices.ts"
 
@@ -19,6 +21,8 @@ export type InboxEntry = {
   deviceId: string | null
   kind: InboxKind
   subkind: InboxSubkind
+  /** Only a settled reminder can be acknowledged. */
+  receiptId?: string
   /** Dialog kind for dialog/prompt entries (confirm/select/input/editor...); optional for ask entries */
   dialogKind?: string
   /** Short title (<=120 chars, protocol summary); always omitted for turn entries */
@@ -35,7 +39,7 @@ export type InboxEntry = {
 const KINDS: ReadonlySet<string> = new Set(["waiting", "error", "done"])
 const SUBKINDS: ReadonlySet<string> = new Set(["dialog", "prompt", "ask", "turn", "schedule"])
 
-function cleanEntry(raw: unknown): InboxEntry | null {
+export function parseInboxEntry(raw: unknown): InboxEntry | null {
   if (!raw || typeof raw !== "object") return null
   const r = raw as Record<string, unknown>
   if (typeof r.key !== "string" || !r.key || typeof r.roomId !== "string" || !r.roomId) return null
@@ -51,6 +55,7 @@ function cleanEntry(raw: unknown): InboxEntry | null {
     subkind: r.subkind as InboxSubkind,
     at: r.at,
   }
+  if (typeof r.receiptId === "string" && /^[a-f0-9]{32}$/.test(r.receiptId)) entry.receiptId = r.receiptId
   if (typeof r.dialogKind === "string" && r.dialogKind) entry.dialogKind = r.dialogKind
   if (typeof r.title === "string" && r.title) entry.title = r.title
   if (typeof r.titleEnc === "string" && r.titleEnc) entry.titleEnc = r.titleEnc.slice(0, TITLE_ENC_MAX_CHARS)
@@ -58,19 +63,32 @@ function cleanEntry(raw: unknown): InboxEntry | null {
   return entry
 }
 
+/** Acknowledgement carries only the verified reminder coordinates. The
+ * roster remains authoritative even if a response was lost or delayed. */
+export async function markReminder(mutate: Mutate, row: InboxEntry, seen: boolean, current: () => boolean) {
+  const { key, accountId, roomId, deviceId, at, receiptId } = row
+  if (!receiptId) throw resultUnknown()
+  const saved = await mutate(seen ? "inbox.read" : "inbox.dismiss", {
+    key, ifAccountId: accountId, roomId, deviceId, expectedAt: at, ifReceiptId: receiptId,
+  }, current)
+  if (saved.key !== key || saved.at !== at || saved.receiptId !== receiptId ||
+      saved.accountId !== accountId || saved.roomId !== roomId || saved.deviceId !== deviceId) throw resultUnknown()
+}
+
 /** Sanitize ledger snapshot attached to auth_result / room_list (older relay without field -> empty array, falling back to existing behavior). */
 export function parseInboxEntries(raw: unknown): InboxEntry[] {
   if (!Array.isArray(raw)) return []
   const out: InboxEntry[] = []
   for (const item of raw) {
-    const entry = cleanEntry(item)
+    const entry = parseInboxEntry(item)
     if (entry) out.push(entry)
   }
   return out
 }
 
 function sameEntry(a: InboxEntry, b: InboxEntry): boolean {
-  return a.roomId === b.roomId && a.deviceId === b.deviceId && a.kind === b.kind &&
+  return a.accountId === b.accountId && a.receiptId === b.receiptId &&
+    a.roomId === b.roomId && a.deviceId === b.deviceId && a.kind === b.kind &&
     a.subkind === b.subkind && a.dialogKind === b.dialogKind && a.title === b.title &&
     a.titleEnc === b.titleEnc &&
     a.answerable === b.answerable && a.at === b.at

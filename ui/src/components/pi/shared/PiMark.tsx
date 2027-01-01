@@ -1,7 +1,8 @@
 import type { ReactNode } from "react"
 import { cn } from "@/lib/utils"
-import { GhostIconButton, type GhostIconButtonProps } from "@/components/kit"
-import { LaptopMinimal, Monitor, Server, type IconComponent } from "@/components/kit/icons"
+import { GhostIconButton, type GhostIconButtonProps } from "@/components/kit/controls/GhostIconButton"
+import { KitIcon } from "@/components/kit/icons"
+import { piPlatformIconOf } from "./icons"
 
 export interface PiMarkProps {
   /** Side length (CSS px), default 20 */
@@ -35,14 +36,6 @@ export function PiMark({ size = 20, className }: PiMarkProps) {
   )
 }
 
-/** Device platform -> icon: darwin / macos -> laptop; win32 / windows -> monitor; linux -> server; other -> monitor */
-export function piPlatformIconOf(platform: string | null | undefined): IconComponent {
-  const key = (platform || "").trim().toLowerCase()
-  if (key === "darwin" || key === "macos" || key === "mac") return LaptopMinimal
-  if (key === "linux") return Server
-  return Monitor
-}
-
 export interface PiPlatformIconProps {
   platform: string
   /** Default 14 */
@@ -51,8 +44,7 @@ export interface PiPlatformIconProps {
 }
 
 export function PiPlatformIcon({ platform, size = 14, className }: PiPlatformIconProps) {
-  const Icon = piPlatformIconOf(platform)
-  return <Icon aria-hidden size={size} strokeWidth={1.5} className={cn("shrink-0 text-(--cw-text-3)", className)} data-pi-platform={platform} />
+  return <KitIcon icon={piPlatformIconOf(platform)} size={size} className={cn("text-(--cw-text-3)", className)} data-pi-platform={platform} />
 }
 
 export interface PiIconButtonProps extends Omit<GhostIconButtonProps, "label"> {

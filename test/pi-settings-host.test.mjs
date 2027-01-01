@@ -195,6 +195,9 @@ test("shortcuts: 16 default actions, custom binding match, modifier-order agnost
 
   assert.equal(host.shortcutHitOf(defaults, key("N", { metaKey: true }), "mac").id, "newSession")
   assert.equal(host.shortcutHitOf(defaults, key("k", { metaKey: true }), "mac").id, "globalSearch")
+  assert.equal(host.shortcutHitOf(defaults, key("k", { ctrlKey: true }), "other").id, "globalSearch")
+  assert.equal(host.shortcutHitOf({ ...defaults, globalSearch: ["Ctrl", "A"] }, key("k", { ctrlKey: true }), "other"), null)
+  assert.equal(host.shortcutHitOf({ ...defaults, newSession: ["Ctrl", "K"] }, key("k", { ctrlKey: true }), "other").id, "newSession")
   assert.equal(host.shortcutHitOf(defaults, key("Enter"), "mac").id, "sendMessage")
   assert.equal(host.shortcutHitOf(defaults, key("Enter", { shiftKey: true }), "mac").id, "insertNewline")
   assert.equal(host.shortcutHitOf(defaults, key("Escape"), "mac").id, "stopGeneration")

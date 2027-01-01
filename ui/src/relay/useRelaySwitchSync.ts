@@ -2,11 +2,11 @@
  * Device-owned switch sync hook extracted from `useRelay.ts` (`model/switchSync`
  * discipline for dialogRemoteAnswer, approvalGate, and askUserEnabled).
  */
-import { useEffect, useRef, useState, type MutableRefObject } from "react"
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MutableRefObject } from "react"
 import { extStatusSwitchesOf } from "@/chat/composer/promptModel"
 import { saveLegacyStyle } from "@/pi/hooks/useLegacyStyle"
-import { askGatePrefsOf, legacyStyleOf, LEGACY_STYLE_KEY } from "@/pi/model/legacyStyle"
-import type { PiApprovalGateTier } from "@/pi/model/prefs"
+import { legacyPrefsOf, LEGACY_STYLE_KEY } from "@/pi/model/legacyStyle"
+import type { PiApprovalGateTier, PiLegacyStylePrefs } from "@/pi/model/settingsView"
 import {
   SWITCH_SYNC_PENDING_VIEW,
   switchSyncEntryInit,
@@ -25,13 +25,30 @@ function readLegacyRaw(): string | null {
   }
 }
 
-export function useRelaySwitchSync(roomId: string, roomRef: MutableRefObject<string>, rooms: ReadonlyArray<{ id: string }>) {
+type SwitchReport = {
+  room: string
+  login: string
+  signature: string
+  view: SwitchSyncView
+  adopted: AdoptedSwitchValues | null
+}
+
+export function useRelaySwitchSync(
+  roomId: string, roomRef: MutableRefObject<string>, rooms: ReadonlyArray<{ id: string }>, login: string,
+) {
   const dialogSyncRef = useRef(new Map<string, SwitchSyncEntry>())
   const gateSyncRef = useRef(new Map<string, SwitchSyncEntry>())
   const askSyncRef = useRef(new Map<string, SwitchSyncEntry>())
-  const [switchSyncView, setSwitchSyncView] = useState<SwitchSyncView>(SWITCH_SYNC_PENDING_VIEW)
-  const [adoptedSwitches, setAdoptedSwitches] = useState<AdoptedSwitchValues | null>(null)
-  const adoptedSwitchesSigRef = useRef("")
+  const [report, setReport] = useState<SwitchReport | null>(null)
+  // No device truth is available for a new selection until its own report.
+  // Keep per-room push baselines separate from what the viewer can display.
+  const active = report?.room === roomId && report.login === login ? report : null
+  if (report && !active) setReport(null)
+
+  useLayoutEffect(() => {
+    const stores = [dialogSyncRef.current, gateSyncRef.current, askSyncRef.current]
+    return () => { for (const store of stores) store.clear() }
+  }, [login])
 
   useEffect(() => {
     const visible = new Set(rooms.map(room => room.id))
@@ -39,91 +56,57 @@ export function useRelaySwitchSync(roomId: string, roomRef: MutableRefObject<str
     for (const ref of [dialogSyncRef, gateSyncRef, askSyncRef]) {
       for (const key of ref.current.keys()) if (!visible.has(key)) ref.current.delete(key)
     }
-    if (!visible.size) {
-      adoptedSwitchesSigRef.current = ""
-      setAdoptedSwitches(null)
-    }
   }, [roomId, rooms])
 
-  const refreshSwitchSyncView = (room: string | null) => {
-    setSwitchSyncView(
-      room
-        ? switchSyncViewFromEntries(dialogSyncRef.current.get(room), gateSyncRef.current.get(room), askSyncRef.current.get(room))
-        : SWITCH_SYNC_PENDING_VIEW,
-    )
-  }
+  const retireSwitches = useCallback((expired: ReadonlySet<string>) => {
+    if (!expired.size) return
+    for (const room of expired) {
+      dialogSyncRef.current.delete(room)
+      gateSyncRef.current.delete(room)
+      askSyncRef.current.delete(room)
+    }
+    setReport(previous => previous && expired.has(previous.room) ? null : previous)
+  }, [])
 
-  const noteSwitchReport = (room: string, event: unknown) => {
-    if (!room) return
+  const noteSwitchReport = useCallback((room: string, event: unknown) => {
+    if (!room || room !== roomRef.current) return
     const switches = extStatusSwitchesOf(event as { switches?: unknown })
-    if (switches === null && event !== null && typeof event === "object" && "switches" in (event as Record<string, unknown>)) return
-    const adopted: AdoptedSwitchValues = {}
-    {
-      const entry = dialogSyncRef.current.get(room) ?? switchSyncEntryInit()
-      const next = switchSyncOnReport(
-        entry,
-        switches ? String(switches.dialogRemoteAnswer) : null,
-        String(legacyStyleOf(readLegacyRaw()).dialogRemoteAnswer),
-      )
-      dialogSyncRef.current.set(room, next.entry)
-      if (next.adopt !== null && switches) adopted.dialogRemoteAnswer = switches.dialogRemoteAnswer
-      if (next.adopt !== null && switches && legacyStyleOf(readLegacyRaw()).dialogRemoteAnswer !== switches.dialogRemoteAnswer) {
-        saveLegacyStyle({ dialogRemoteAnswer: switches.dialogRemoteAnswer })
-      }
+    if (!switches) return
+    const current = legacyPrefsOf(readLegacyRaw())
+    const fold = (store: Map<string, SwitchSyncEntry>, value: string, local: string) => {
+      const next = switchSyncOnReport(store.get(room) ?? switchSyncEntryInit(), value, local)
+      store.set(room, next.entry)
+      return next
     }
-    {
-      const entry = gateSyncRef.current.get(room) ?? switchSyncEntryInit()
-      const cur = askGatePrefsOf(readLegacyRaw())
-      const next = switchSyncOnReport(
-        entry,
-        switches ? String(switches.approvalGate.enabled) + "|" + switches.approvalGate.tier : null,
-        String(cur.approvalGateEnabled) + "|" + cur.approvalGateTier,
-      )
-      gateSyncRef.current.set(room, next.entry)
-      if (next.adopt !== null && switches) {
-        adopted.approvalGateEnabled = switches.approvalGate.enabled
-        adopted.approvalGateTier = switches.approvalGate.tier
-      }
-      if (next.adopt !== null && switches) {
-        if (cur.approvalGateEnabled !== switches.approvalGate.enabled || cur.approvalGateTier !== switches.approvalGate.tier) {
-          saveLegacyStyle({ approvalGateEnabled: switches.approvalGate.enabled, approvalGateTier: switches.approvalGate.tier as PiApprovalGateTier })
-        }
-      }
+    const dialog = fold(dialogSyncRef.current, String(switches.dialogRemoteAnswer), String(current.dialogRemoteAnswer))
+    const ask = fold(askSyncRef.current, String(switches.askUserEnabled), String(current.askUserEnabled))
+    const { enabled, tier } = switches.approvalGate
+    const gate = fold(gateSyncRef.current, `${enabled}|${tier}`, `${current.approvalGateEnabled}|${current.approvalGateTier}`)
+    const adopted: PiLegacyStylePrefs = {}
+    if (dialog.adopt !== null) adopted.dialogRemoteAnswer = switches.dialogRemoteAnswer
+    if (ask.adopt !== null) adopted.askUserEnabled = switches.askUserEnabled
+    if (gate.adopt !== null) {
+      adopted.approvalGateEnabled = enabled
+      adopted.approvalGateTier = tier as PiApprovalGateTier
     }
-    {
-      const entry = askSyncRef.current.get(room) ?? switchSyncEntryInit()
-      const next = switchSyncOnReport(
-        entry,
-        switches ? String(switches.askUserEnabled) : null,
-        String(askGatePrefsOf(readLegacyRaw()).askUserEnabled),
-      )
-      askSyncRef.current.set(room, next.entry)
-      if (next.adopt !== null && switches) adopted.askUserEnabled = switches.askUserEnabled
-      if (next.adopt !== null && switches && askGatePrefsOf(readLegacyRaw()).askUserEnabled !== switches.askUserEnabled) {
-        saveLegacyStyle({ askUserEnabled: switches.askUserEnabled })
-      }
-    }
-    if (switches && Object.keys(adopted).length) {
-      const sig = JSON.stringify(adopted)
-      if (sig !== adoptedSwitchesSigRef.current) {
-        adoptedSwitchesSigRef.current = sig
-        setAdoptedSwitches(adopted)
-      }
-    }
-    if (room === roomRef.current) refreshSwitchSyncView(room)
-  }
-
-  useEffect(() => {
-    refreshSwitchSyncView(roomId)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [roomId])
+    // One coherent preference update. Never publish a partially applied report
+    // or overwrite a local value whose change is still awaiting confirmation.
+    const keys = Object.keys(adopted) as (keyof PiLegacyStylePrefs)[]
+    if (keys.some(key => adopted[key] !== current[key])) saveLegacyStyle(adopted)
+    const view = switchSyncViewFromEntries(dialog.entry, gate.entry, ask.entry)
+    const signature = JSON.stringify([room, login, view, adopted])
+    setReport(previous => previous?.signature === signature ? previous : {
+      room, login, signature, view, adopted: keys.length ? adopted : null,
+    })
+  }, [login, roomRef])
 
   return {
     dialogSyncRef,
     gateSyncRef,
     askSyncRef,
-    switchSyncView,
-    adoptedSwitches,
+    switchSyncView: active?.view ?? SWITCH_SYNC_PENDING_VIEW,
+    adoptedSwitches: active?.adopted ?? null,
     noteSwitchReport,
+    retireSwitches,
   }
 }

@@ -1,45 +1,27 @@
-/**
- * Local cleanup when a session is purged on the server (P9 B, session.purge / session_removed): pure functions tested with node --test.
- *
- * After the device confirms deletion, relay purges all server copies and broadcasts `session_removed{deviceId,ids}` to
- * session.purge viewers. Clients remove the session from five surfaces: sessionsByDevice, offline rooms, archives cache,
- * room-keyed drafts (drafts.ts), and redirect away if the deleted session is currently open.
- *
- * This file handles pure data transforms only (returning input references unchanged when unmodified so callers can skip setState)
- * plus frame validation (invalid frames dropped whole). Side effects stay in useRelay.
- */
+/** Device-bound removal and restoration. Only an authoritative update or
+ * a checked answer can retire local data. An absent list item cannot. */
+import { DATA_LIMITS, isUpdateFrame, type SessionCheck } from "./data/contract.generated.ts"
 import type { DraftTable } from "./drafts.ts"
 import { roomDeviceId, type RoomInfo, type SessionEntry } from "./devices.ts"
 
-/** session_removed frame payload (`{ type, deviceId, ids }`, protocol §4.3). */
+/** Internal set of IDs owned by one computer. */
 export type SessionRemoved = { deviceId: string; ids: string[] }
+export const SESSION_REMOVED_MAX_IDS = DATA_LIMITS.check
 
-/** Max ids accepted per frame to guard against malformed payloads. */
-export const SESSION_REMOVED_MAX_IDS = 200
-
-/**
- * Validate a session_removed frame: non-empty deviceId and deduplicated array of valid session ids
- * (including dotted room IDs accepted by the relay, excluding standalone path segments).
- */
-export function parseSessionRemoved(msg: { deviceId?: unknown; ids?: unknown }): SessionRemoved | null {
-  const deviceId = typeof msg.deviceId === "string" ? msg.deviceId.trim() : ""
-  if (!deviceId) return null
-  const raw = Array.isArray(msg.ids) ? msg.ids : []
-  const ids: string[] = []
-  const seen = new Set<string>()
-  for (const item of raw) {
-    if (ids.length >= SESSION_REMOVED_MAX_IDS) break
-    if (typeof item !== "string" || !item || seen.has(item)) continue
-    if (item === "." || item === ".." || !/^[A-Za-z0-9._-]{1,200}$/.test(item)) continue
-    seen.add(item)
-    ids.push(item)
-  }
-  return ids.length ? { deviceId, ids } : null
+/** Reject a malformed event in full. In particular never trim an ID,
+ * truncate the event, or allow one ID to be both deleted and restored. */
+export function parseSessionUpdate(frame: unknown): SessionCheck | null {
+  if (!isUpdateFrame(frame) || frame.op !== "sessions.check") return null
+  const { removed, restored, pending } = frame.data
+  const count = removed.length + restored.length
+  if (pending.length || !count || count > SESSION_REMOVED_MAX_IDS) return null
+  const ids = new Set([...removed, ...restored.map(([id]) => id)])
+  return ids.size === count ? frame.data : null
 }
 
 /**
- * B1 (full-snapshot race under latency): session ids already purged by session_removed on each device.
- * Purge is permanent, so late get_sessions snapshots must never re-add them (kept for the lifetime of the page).
+ * B1 (full-snapshot race under latency): session ids already purged by a removal update on each device.
+ * Purge is permanent, so late sessions.list snapshots must never re-add them (kept for the lifetime of the page).
  */
 export type PurgedSessionTable = ReadonlyMap<string, ReadonlySet<string>>
 
@@ -75,8 +57,8 @@ export function purgedIdsOf(table: PurgedSessionTable, deviceId: string): Readon
 }
 
 /**
- * B1: strip already-purged sessions before applying a get_sessions snapshot.
- * Covers the race where session_removed arrives while get_sessions is in flight; the reverse order is handled
+ * B1: strip already-purged sessions before applying a sessions.list snapshot.
+ * Covers the race where a removal update arrives while sessions.list is in flight; the reverse order is handled
  * by withoutRemovedSessions. Returns the original array reference when unchanged.
  */
 export function withoutPurgedSessions<T extends Pick<SessionEntry, "id">>(
@@ -156,7 +138,7 @@ export function removalTargetOf(
 }
 
 /** Only an authoritative state change or a new connection retires a
- * deletion fence. A partial get_sessions snapshot cannot do this. */
+ * deletion fence. A partial sessions.list snapshot cannot do this. */
 export function restoreSessions(table: PurgedSessionTable, restored: SessionRemoved): PurgedSessionTable {
   const current = table.get(restored.deviceId)
   if (!current || !restored.ids.some(id => current.has(id))) return table
@@ -190,11 +172,11 @@ export function sessionChecks(keys: string[], queue: StoredBindings, relay: stri
   for (const entries of Object.values(queue.byRoom)) {
     for (const item of entries) add(item.roomId, item.deviceId, item.accountId, item.relayId)
   }
-  const frames: Array<{ type: "session_check"; deviceId: string; ids: string[] }> = []
+  const frames: Array<{ deviceId: string; ids: string[] }> = []
   for (const [deviceId, ids] of groups) {
     const ordered = [...ids].sort()
     for (let i = 0; i < ordered.length; i += SESSION_REMOVED_MAX_IDS) {
-      frames.push({ type: "session_check", deviceId, ids: ordered.slice(i, i + SESSION_REMOVED_MAX_IDS) })
+      frames.push({ deviceId, ids: ordered.slice(i, i + SESSION_REMOVED_MAX_IDS) })
     }
   }
   return frames

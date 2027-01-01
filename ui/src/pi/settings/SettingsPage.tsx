@@ -14,13 +14,18 @@ import { useCallback, useMemo, useRef, useState, type ComponentType } from "reac
 import { ArrowUpCircle, RotateCw, Search, X } from "lucide-react"
 import { openPiDialog, PI_UI_IDS, piDialogOf, type PiContainerProps } from "@/pi/containers/types"
 import { useNow } from "@/pi/hooks/useNow"
+import { ProfileAccess } from "./ProfileAccess.tsx"
+import { IdentitySection } from "./pages/IdentitySection"
 import { useSettingsDialogFocus } from "./dialogFocus"
-import { SettingsProvider, useSettings, useSettingsLocalState } from "./SettingsContext"
-import { getRememberedSettingsPage, rememberSettingsPage as setRememberedSettingsPage } from "./rememberPage"
+import { SettingsProvider } from "./SettingsContext"
+import { useSettings } from "./useSettings"
+import { useSettingsLocalState } from "./useSettingsLocalState"
+import { getRememberedSettingsPage, rememberSettingsPage } from "./rememberPage"
 import { settingsPiRestartBannerOf } from "./pages/settingsPiRestart.ts"
 import { settingsPiUpdateRowOf } from "./pages/settingsPiUpdate.ts"
-import { SettingsPiRestartDialog, useSettingsPiRestart } from "./pages/useSettingsPiRestart.tsx"
-import { SettingsPiUpdateDialog, useSettingsPiUpdate } from "./pages/useSettingsPiUpdate.tsx"
+import { SettingsPiRestartDialog, SettingsPiUpdateDialog } from "./pages/SettingsPiDialogs.tsx"
+import { useSettingsPiRestart } from "./pages/useSettingsPiRestart.ts"
+import { useSettingsPiUpdate } from "./pages/useSettingsPiUpdate.ts"
 import {
   SETTINGS_PAGE_GROUP_LABELS,
   SETTINGS_PAGES,
@@ -77,6 +82,7 @@ function themeFromDocument(): SettingsTheme {
 }
 
 export interface SettingsPageProps {
+  identityOnly?: boolean
   p: PiContainerProps
   /** Resolved theme; falls back to <html data-pi-theme>, then system preference. */
   theme?: SettingsTheme
@@ -90,28 +96,9 @@ export interface SettingsPageProps {
   onBack?: () => void
 }
 
-/**
- * Last active settings tab, kept at module level so a remount of this page
- * restores it instead of bouncing back to "general" (F1). An explicit
- * `page` / `initialPage` from a host still wins over the remembered tab.
- */
-let lastSettingsPage: SettingsPageId | null = null
-
-/**
- * Deep-link entry for other surfaces: preselect the tab the settings
- * page opens on at its next mount (e.g. the encrypted-room guidance in
- * the transcript jumps straight to the devices tab, where the viewer
- * identity is enabled). It only seeds the initial tab -- once the page
- * is open, the user's own navigation takes over as usual.
- */
-export function rememberSettingsPage(page: SettingsPageId): void {
-  lastSettingsPage = settingsPageIdOf(page)
-  setRememberedSettingsPage(lastSettingsPage)
-}
-
-export function SettingsPage({ p, theme, page, initialPage, onPageChange, onBack }: SettingsPageProps) {
+export function SettingsPage({ p, theme, page, initialPage, onPageChange, onBack, identityOnly }: SettingsPageProps) {
   const [innerPage, setInnerPage] = useState<SettingsPageId>(() =>
-    settingsPageIdOf(page ?? initialPage ?? getRememberedSettingsPage() ?? lastSettingsPage ?? "general"),
+    settingsPageIdOf(page ?? initialPage ?? getRememberedSettingsPage() ?? "general"),
   )
   const [documentTheme] = useState<SettingsTheme>(themeFromDocument)
   const [navQuery, setNavQuery] = useState("")
@@ -134,8 +121,7 @@ export function SettingsPage({ p, theme, page, initialPage, onPageChange, onBack
   const setPage = useCallback(
     (next: SettingsPageId) => {
       // Remember every tab the user lands on so a remount restores it.
-      lastSettingsPage = next
-      setRememberedSettingsPage(next)
+      rememberSettingsPage(next)
       if (page === undefined) setInnerPage(next)
       onPageChange?.(next)
     },
@@ -212,7 +198,7 @@ export function SettingsPage({ p, theme, page, initialPage, onPageChange, onBack
         aria-label={t("Settings")}
         tabIndex={-1}
       >
-        <aside className="settings-rail" aria-label={t("Settings navigation")}>
+        {!identityOnly && <aside className="settings-rail" aria-label={t("Settings navigation")}>
           <div className="settings-rail-title">{t("Settings")}</div>
           <div className="settings-rail-top">
             <SettingsBackButton onClick={act.back} />
@@ -224,9 +210,11 @@ export function SettingsPage({ p, theme, page, initialPage, onPageChange, onBack
                 aria-label={t("Search settings")}
                 placeholder={t("Search settings")}
                 value={navQuery}
+                data-settings-local-escape={navQuery ? "" : undefined}
                 onChange={(event) => setNavQuery(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.key === "Escape" && navQuery) {
+                    event.preventDefault()
                     event.stopPropagation()
                     setNavQuery("")
                   }
@@ -286,10 +274,16 @@ export function SettingsPage({ p, theme, page, initialPage, onPageChange, onBack
             )}
           </nav>
           <SettingsRailRestart />
-        </aside>
+        </aside>}
         <main className="settings-main">
           <div className={wide ? "settings-column settings-column--wide" : "settings-column"}>
-            <ActivePage />
+            {identityOnly ? <>
+              <SettingsBackButton label={t("Back")} onClick={act.back} />
+              <IdentitySection />
+            </> : <>
+              <ProfileAccess page={activePage} />
+              <ActivePage />
+            </>}
           </div>
         </main>
         <SettingsToast toast={toast} prefix="settings-toast" />

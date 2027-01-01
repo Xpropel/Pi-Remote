@@ -1,9 +1,11 @@
+import type { RowPosition } from "../sidebar/components/SessionRows.tsx"
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react"
 import { hapticImpact } from "@/platform/haptics"
 import type { PiSidebarSession } from "../sidebar/types.ts"
+import { mobileSessionMarkerOf } from "./groupTone.ts"
 import { IconDot } from "./icons"
 import { shouldSuppressPenSwipe } from "../../platform/android.ts"
-import { t, tpl } from "../../i18n/index.ts"
+import { tpl } from "../../i18n/index.ts"
 
 const LONG_PRESS_MS = 480
 const TAP_SLOP_PX = 8
@@ -15,12 +17,14 @@ const TAP_SLOP_PX = 8
  */
 export function SwipeRow({
   session,
+  position,
   onOpen,
   onLongPress,
   minimal = false,
   menuOpen = false,
 }: {
   session: PiSidebarSession
+  position?: RowPosition
   onOpen: (sessionKey: string) => void
   onPin?: (sessionKey: string) => void
   onArchive?: (sessionKey: string) => void
@@ -34,18 +38,7 @@ export function SwipeRow({
   const longPress = useRef<number | null>(null)
   const clickSuppress = useRef(false)
   const longPressFired = useRef(false)
-  const tone = session.status.tone
-  const indicator = tone !== "idle" ? tone : session.unread ? "unread" : null
-  const indicatorLabel =
-    indicator === "waiting"
-      ? t("Waiting for your response")
-      : indicator === "error"
-        ? t("Unread errors")
-        : indicator === "unread"
-          ? t("Unread completions")
-          : indicator === "running"
-            ? t("Running")
-            : undefined
+  const { marker, label } = mobileSessionMarkerOf(session)
 
   useEffect(() => () => {
     if (longPress.current != null) window.clearTimeout(longPress.current)
@@ -79,7 +72,7 @@ export function SwipeRow({
   }
 
   return (
-    <div className="pm-swipe" data-pi-mobile-surface="P11-MOB-08">
+    <div {...position} className="pm-swipe" data-pi-mobile-surface="P11-MOB-08">
       <div
         ref={rowRef}
         className={minimal ? "pm-swipe-row pm-swipe-row-minimal" : "pm-swipe-row"}
@@ -87,11 +80,13 @@ export function SwipeRow({
         data-pressed={pressed ? "" : undefined}
         data-menu-open={menuOpen ? "" : undefined}
         onPointerDown={(event) => {
-          if (event.pointerType === "mouse" && event.button !== 0) return
-          if (shouldSuppressPenSwipe(event.pointerType)) return
-          pressOrigin.current = { x: event.clientX, y: event.clientY }
           clickSuppress.current = false
           longPressFired.current = false
+          if (!event.isPrimary || event.button !== 0 || shouldSuppressPenSwipe(event.pointerType)) {
+            endPress()
+            return
+          }
+          pressOrigin.current = { x: event.clientX, y: event.clientY }
           setPressed(true)
           startLongPress()
         }}
@@ -105,15 +100,12 @@ export function SwipeRow({
         }}
         onPointerUp={endPress}
         onPointerCancel={endPress}
-        onPointerLeave={() => {
-          setPressed(false)
-          cancelLongPress()
-        }}
-        onClick={() => {
+        onPointerLeave={endPress}
+        onClick={(event) => {
           endPress()
           if (clickSuppress.current) {
             clickSuppress.current = false
-            return
+            if (event.detail !== 0) return
           }
           onOpen(session.key)
         }}
@@ -128,6 +120,9 @@ export function SwipeRow({
         }}
         role="button"
         tabIndex={0}
+        aria-current={session.selected ? "page" : undefined}
+        aria-keyshortcuts="Shift+F10"
+        aria-description={label}
         aria-label={`${session.title}${session.dateTimeLabel ? ` · ${session.dateTimeLabel}` : ""}${session.summary ? tpl`: ${session.summary}` : ""}`}
         onKeyDown={(event) => {
           if (event.key === "Enter" || event.key === " ") {
@@ -143,15 +138,15 @@ export function SwipeRow({
         {minimal ? (
           <>
             <span className="pm-minimal-title">{session.title}</span>
-            {indicator ? (
-              <span className="pm-row-dot pm-minimal-dot" data-marker={indicator} role="img" aria-label={indicatorLabel} title={indicatorLabel}>
+            {marker !== "idle" ? (
+              <span className="pm-row-dot pm-minimal-dot" data-marker={marker} aria-hidden title={label}>
                 <IconDot size={8} />
               </span>
             ) : null}
           </>
         ) : (
           <>
-            <span className="pm-row-dot" data-marker={indicator ?? tone} aria-hidden>
+            <span className="pm-row-dot" data-marker={marker} aria-hidden>
               <IconDot size={8} />
             </span>
             <span className="pm-row-main">

@@ -16,6 +16,11 @@ read_pi_launch_values() {
     IFS= read -r -d '' val <&8 || return 1
     case "$scope:$key" in
       pi:PI_REMOTE_TOKEN|pi:PI_REMOTE_DEVICE_TOKEN|pi:PI_REMOTE_RELAY) ;;
+      pi:PI_REMOTE_LAUNCH_ID)
+        [ "${#val}" = 32 ] || return 1
+        case "$val" in *[!0-9a-f]*) return 1 ;; esac ;;
+      pi:PI_REMOTE_DEVICE_KEY_FILE)
+        case "$val" in /*) ;; *) return 1 ;; esac ;;
       window:PI_CODING_AGENT_DIR|window:PI_CODING_AGENT_SESSION_DIR) ;;
       window:PI_REMOTE_*)
         case "$key" in *[!A-Z0-9_]*) return 1 ;; esac ;;

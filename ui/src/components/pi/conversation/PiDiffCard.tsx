@@ -1,16 +1,16 @@
 import { useState } from "react"
-import { DiffStat, FileTypeIcon, UnifiedDiff, type SyntaxLang } from "@/components/kit"
+import { DiffStat, FileTypeIcon, UnifiedDiff } from "@/components/kit"
 import { fileKindOf } from "@/components/kit/diff/shared"
 import { Check, Copy, ExternalLink } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
 import { piBaseName } from "@/components/pi/shared/format"
-import { middleTruncateText } from "@/components/pi/shared/PiMiddleTruncate"
+import { middleTruncateText } from "@/components/pi/shared/middleTruncate"
 import { usePiStatic } from "@/components/pi/shared/layers"
 import { hapticSelection, hapticSuccess } from "@/platform/haptics"
 import { usePiTranscriptActions } from "./actions"
 import { piCopyText, PI_COPIED_MS } from "./clipboard"
 import { CARD, CARD_DIVIDER, CARD_GAP, CARD_HEAD, CARD_HEAD_H, CARD_HEAD_H_PHONE, CARD_PEEK, PiCardFoot, PiCardPeekFade } from "./PiCard"
-import { contentToRows, editsToLines, patchLines } from "./patch"
+import { contentToRows, editsToLines, langOf, patchLines } from "./patch"
 import { T_ERROR, T_SECONDARY } from "./styles"
 import { t } from "../../../i18n/index.ts"
 
@@ -32,18 +32,6 @@ export interface PiDiffCardProps {
   /** Interrupted on stop / streaming stopped mid-args: gray "Cancelled" label at header end (shows intended content, not written to disk) */
   cancelled?: boolean
   className?: string
-}
-
-/** File extension -> kit tokenizer language */
-export function langOf(path: string): SyntaxLang {
-  const p = path.toLowerCase()
-  if (p.endsWith(".tsx")) return "tsx"
-  if (p.endsWith(".ts") || p.endsWith(".mts")) return "ts"
-  if (/\.(m?js|cjs)$/.test(p)) return "js"
-  if (p.endsWith(".jsx")) return "jsx"
-  if (p.endsWith(".json")) return "json"
-  if (p.endsWith(".html")) return "html"
-  return "text"
 }
 
 /** Phone: narrow line-number gutter to 36 and soft-wrap code by character (matches PHONE_DIFF in PiChangesPane); wrapped lines stay in the code column */

@@ -1,9 +1,11 @@
-import { sessionTime } from "../../../i18n/relative.ts"
 /**
  * Display formatting helpers (design §6.3 format.ts). Pure functions shared by screens and mocks; all relative times use the supplied `now` instead of the system clock.
  */
 
+import type { PiDevice, PiRowMarkerKind } from "./types.ts"
+import { sessionTime } from "../../../i18n/relative.ts"
 import { t, tpl } from "../../../i18n/index.ts"
+
 const SEC = 1000
 const MIN = 60 * SEC
 const HOUR = 60 * MIN
@@ -29,6 +31,16 @@ export function piAgo(ts: number | null | undefined, now: number): string {
 }
 
 const MONTHS_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/** First instant at which this label can change. Dated replies no longer
+ * need a clock; future timestamps remain "just now" through their first minute. */
+export function nextReplyTime(at: number, now: number): number | null {
+  if (!at || !Number.isFinite(at)) return null
+  const diff = Math.max(0, now - at)
+  if (diff >= 7 * DAY) return null
+  const step = diff < HOUR ? MIN : diff < DAY ? HOUR : DAY
+  return at + (Math.floor(diff / step) + 1) * step
+}
 
 /** English relative timestamp for conversation reply metadata: just now / 5m ago / 3h ago / 1d ago / Oct 21. */
 export function piAgoEn(ts: number | null | undefined, now: number): string {
@@ -110,4 +122,20 @@ export function piThinkSeconds(ms: number): string {
 export function piModelShort(modelId: string): string {
   const id = modelId.replace(/^claude-/, "")
   return id.replace(/-(\d+)-(\d+)$/, "-$1.$2")
+}
+
+/** Localized accessible label for the leading marker (design §4.7); `idle` is silent (aria-hidden). */
+export const PI_ROW_MARKER_LABEL: Record<PiRowMarkerKind, string | null> = {
+  waiting: t("Waiting for your response"),
+  error: t("Unread errors"),
+  unread: t("Unread completions"),
+  running: t("Running"),
+  idle: null,
+  unloaded: t("Not loaded"),
+}
+
+export function piDeviceStatusText(device: Pick<PiDevice, "online" | "lastAttachAt">, now: number): string {
+  if (device.online) return t("Online")
+  const ago = piAgo(device.lastAttachAt, now)
+  return ago ? tpl`Disconnected · ${ago} online` : t("Not connected")
 }

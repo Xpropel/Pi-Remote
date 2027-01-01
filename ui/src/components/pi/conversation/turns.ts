@@ -63,8 +63,10 @@ export function notYetWithPi(user: PiUserItem): boolean {
  * Currently running turn (-1 = none): last turn whose user message pi has accepted. Skip trailing user cards not handed to pi and without replies yet --
  * queued messages wait until the previous turn's tools finish, so until then pi is still in the previous turn (no duration or action row; thinking timer and subagent rows stay attached).
  */
-export function runningTurnOf(turns: readonly Turn[], running: boolean): number {
-  if (!running) return -1
+export function runningTurnOf(turns: readonly Turn[], running: boolean, newer = 0): number {
+  // Working and Regenerate belong to the actual tail, never to a page
+  // which has more recent messages outside this reading window.
+  if (!running || newer > 0) return -1
   let t = turns.length - 1
   for (; t > 0; t--) {
     const { user, rest } = turns[t]
@@ -115,8 +117,8 @@ export function turnDurationOf(turns: readonly Turn[], index: number): number | 
  * Which turn owns "Regenerate" (-1 = none): it re-sends the last user message pi received, so pick the latest turn with a reply
  * (trailing unsent / failed user cards don't count); omit while pi is running (regenerate is rejected while busy).
  */
-export function retryTurnOf(turns: readonly Turn[], running: boolean): number {
-  if (running) return -1
+export function retryTurnOf(turns: readonly Turn[], running: boolean, newer = 0): number {
+  if (running || newer > 0) return -1
   for (let t = turns.length - 1; t >= 0; t--) if (turns[t].rest.some((r) => r.kind === "assistant")) return t
   return -1
 }

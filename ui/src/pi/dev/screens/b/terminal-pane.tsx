@@ -1,4 +1,4 @@
-import type { PiScreenMeta, PiScreenProps } from "@/pi/dev/registry"
+import type { PiScreenProps } from "@/pi/dev/registry"
 import { BDesktop, BPhonePushed } from "@/pi/dev/frames/BFrames"
 import {
   CHANGES_TOTAL,
@@ -18,26 +18,12 @@ import { PiComposerDock } from "@/components/pi/composer"
 import { C_MODEL_LABEL } from "@/pi/dev/fixtures/gallery/c"
 import { PiRoot } from "@/components/pi/shared"
 
-export const piScreen: PiScreenMeta = {
-  id: "terminal-pane",
-  area: "b",
-  title: "Terminal view",
-  states: [
-    "No commands run yet (\"No commands run in this session yet\")",
-    "Retained after exit (\"Ended · removes in 30s\", 60s on failure)",
-    "Disconnected with unknown result (state unknown: muted \"Connection lost, outcome unknown\")",
-    "Scrolled up (\"↓ Latest\")",
-  ],
-  notes:
-    "B10 B12 F03 K11. 3 commands in this session (TerminalItem[], matching the 3 bash blocks in the stream): git diff --stat succeeded 0.4s, npm run lint failed (red stderr, collapsed), npm test -- mobile --grep landscape running (expanded, following bottom). Both finished entries are still within retention (30 / 60s). Inline running terminal cards show only the last 4 lines; full output expands only here (§1.8). Running/failed card styles inferred; phone soft-wraps output (fixes U-15) with line numbers off by default; phone toolbar pins below top bar (PiPhonePage.subHeader, M-10).",
-}
-
-export default function Screen({ viewport, theme }: PiScreenProps) {
+export default function Screen({ viewport, theme, keyboard }: PiScreenProps) {
   const phone = viewport === "phone"
   // Phone: toolbar pinned below top bar (PiPhonePage.subHeader, M-10), omitted inside pane; line numbers off by default
   const pane = <PiTerminalPane items={TERMINALS} now={NOW} variant={phone ? "phone" : "desktop"} toolbar={!phone} />
   return (
-    <PiRoot viewport={viewport} theme={theme} keyboard={piScreen.keyboard}>
+    <PiRoot viewport={viewport} theme={theme} keyboard={keyboard}>
       {phone ? (
         <BPhonePushed
           title={<PiPaneTitle active="terminal" />}

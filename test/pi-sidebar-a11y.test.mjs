@@ -97,12 +97,60 @@ test("D-3 stored row time: desktop and mobile sidebars switch between storedTime
     "pi/containers/CursorUnifiedSidebar.tsx",
     "pi/mobile/useMobileSidebarData.ts",
   ]
-  for (const path of shells) {
-    const source = await readRoot(path)
-    assert.equal(source.includes("storedTimeLabel"), true, path)
-    assert.equal(source.includes("fullTimeLabel"), true, path)
-    assert.equal(source.includes("dateTimeLabel:"), true, path)
+  for (const path of shells) assert.match(await readRoot(path), /useSessionSidebar/)
+  const { createSidebarRowFormatter } = await import("../ui/src/pi/sidebar/sessionRows.ts")
+  const { fullTimeLabel, relativeTimeLabel, storedTimeLabel } = await import("../ui/src/pi/sidebar/model.ts")
+  const now = new Date(2026, 5, 21, 15).getTime()
+  const at = now - 2 * 3600000
+  const row = { id: "s", title: "Notes", marker: "idle", at }
+  const input = { key: "pc::s", cwd: "/one", deviceName: "PC", groupId: "one", selected: false, pinned: false, archived: false }
+  const source = { ...row, deviceId: "pc", online: false, updatedAt: at, cwd: "/one" }
+  for (const phone of [false, true]) {
+    const format = createSidebarRowFormatter(now, phone)
+    const stored = format(row, { ...input, source })
+    const live = format(row, { ...input, source: { ...source, online: true } })
+    assert.equal(stored.timeLabel, storedTimeLabel(now, at))
+    assert.equal(live.timeLabel, relativeTimeLabel(now, at))
+    assert.notEqual(stored.timeLabel, live.timeLabel)
+    assert.equal(stored.dateTimeLabel, fullTimeLabel(at))
+    assert.equal(live.dateTimeLabel, fullTimeLabel(at))
+    assert.equal(format(row, { ...input, source }), stored)
+    const later = createSidebarRowFormatter(now + 3600000, phone)
+    assert.equal(later(row, { ...input, source: live.source }).timeLabel, "3h")
   }
+})
+
+test("sidebar rows reuse the same display only while the source, signals and local controls still match", async () => {
+  const { createSidebarRowFormatter } = await import("../ui/src/pi/sidebar/sessionRows.ts")
+  const row = { id: "s", deviceId: "pc", title: "Notes", marker: "idle", at: 100 }
+  const source = { ...row, deviceId: "pc", online: true, updatedAt: 100, accessRevision: "one" }
+  const room = { id: "s", online: true, deviceId: "pc" }
+  const input = { key: "pc::s", cwd: "/one", deviceName: "PC", groupId: "one", selected: false, pinned: false, archived: false, source, room }
+  const format = createSidebarRowFormatter(300, true)
+  const original = format(row, input)
+  assert.equal(format({ ...row }, { ...input }), original)
+  const changed = [
+    [{ marker: "waiting", trailingText: "Respond" }, {}],
+    [{ marker: "error", trailingText: "Failed" }, {}],
+    [{ marker: "unread" }, {}],
+    [{ subtitle: "Next" }, {}],
+    [{}, { selected: true }], [{}, { pinned: true }], [{}, { archived: true }],
+    [{}, { deviceName: "New name" }], [{}, { groupId: "two" }], [{}, { cwd: "/two" }],
+    [{}, { turnEnd: { roomId: "s", seq: 7, at: 108, error: true } }],
+    [{}, { room: { ...room, busy: true } }],
+    [{}, { source: { ...source, accessRevision: "two", fileRevision: "latest" } }],
+  ]
+  for (const [marker, fields] of changed) {
+    const data = { ...row, ...marker }, context = { ...input, ...fields }
+    const before = format(row, input)
+    const after = format(data, context)
+    assert.notEqual(after, before)
+    assert.deepEqual(after, createSidebarRowFormatter(300, true)(data, context))
+    assert.equal(format(data, context), after)
+    assert.deepEqual(format(row, input), original)
+  }
+  assert.equal(original.source, source)
+  assert.equal(original.source.accessRevision, "one")
 })
 
 test("D-3 group reachability: truncated groups render More N / Collapse and hosts wire toggleExpanded", async () => {
@@ -138,4 +186,61 @@ test("P2 wrap-up: portal bubble inside .sb-root, raised ink3 contrast, light non
   assert.equal(sidebar.includes("wasSearchOpen"), true)
   const menu = await read("components/SidebarDeviceMenu.tsx")
   assert.equal(menu.includes("[role=\"menuitem\"]',)") || menu.includes('.querySelector<HTMLButtonElement>'), true)
+})
+
+test("device-scoped selection builds one index per visible window, only on demand", async () => {
+  const { sidebarSessionLookup } = await import("../ui/src/pi/sidebar/sessionRows.ts")
+  let reads = 0
+  const first = { id: "copy", get deviceId() { reads++; return "one" }, accessRevision: "first" }
+  const second = { id: "copy", get deviceId() { reads++; return "two" }, accessRevision: "second" }
+  const next = { id: "copy", deviceId: "two", accessRevision: "new" }
+  const current = sidebarSessionLookup([first, second])
+  assert.equal(reads, 0)
+  assert.equal(current.get("two::copy"), second)
+  assert.equal(current.get("one::copy"), first)
+  assert.equal(current.get("copy"), undefined)
+  assert.equal(reads, 2)
+  const changed = sidebarSessionLookup([next])
+  assert.equal(changed.get("one::copy"), undefined)
+  assert.equal(changed.get("two::copy"), next)
+  assert.equal(current.get("two::copy"), second)
+})
+
+test("projected rows keep the exact source and device after folder normalization, capping and recent sorting", async () => {
+  const { mapSidebarGroups, sidebarGroups } = await import("../ui/src/pi/model/sidebarGroups.ts")
+  const { sidebarRoomLookup } = await import("../ui/src/pi/sidebar/sessionRows.ts")
+  const devices = [
+    { id: "one", name: "One", projects: ["C:/Work"], online: true, platform: "windows" },
+    { id: "two", name: "Two", projects: ["/work"], online: true, platform: "linux" },
+  ]
+  const src = (id, deviceId, updatedAt) => ({
+    id, deviceId, title: "Shared", accessRevision: deviceId, updatedAt, online: true,
+    cwd: deviceId === "one" ? "c:\\work\\" : "/work",
+  })
+  const rows = [src("copy", "one", 300), src("copy", "two", 400), src("older", "one", 20), src("missing", "gone", 900)]
+  const rooms = [
+    { ...rows[0], busy: true }, { ...rows[1], busy: false }, { ...rows[2], previewOnly: true },
+  ]
+  const live = sidebarRoomLookup(rooms)
+  assert.equal(live("one", "copy"), rooms[0])
+  assert.equal(live("two", "copy"), rooms[1])
+  assert.equal(live("one", "older"), undefined)
+  assert.equal(sidebarRoomLookup(rooms, "two")("one", "copy"), undefined)
+  for (const options of [{ maxRows: 1 }, { grouping: "flat", limit: 2 }, { filter: "two" }]) {
+    let count = 0
+    const result = mapSidebarGroups(rows, devices, [], options, (row, source, device, cwd) => {
+      count++
+      assert.equal(source, device === devices[0] ? rows[0] : rows[1])
+      assert.equal(device.id, source.deviceId)
+      assert.equal(cwd, options.grouping ? "" : device.projects[0])
+      assert.equal(live(device.id, row.id).busy, device === devices[0])
+      return { row, source }
+    })
+    const expected = sidebarGroups(rows, devices, [], options)
+    assert.equal(count, options.filter ? 1 : 2)
+    assert.equal(result.truncated, expected.truncated)
+    assert.deepEqual(result.groups.map(group => ({ ...group, rows: group.rows.map(x => x.row) })), expected.groups)
+    assert.deepEqual(result.groups.flatMap(group => group.rows.map(x => x.source.accessRevision)),
+      options.filter ? ["two"] : options.grouping ? ["two", "one"] : ["one", "two"])
+  }
 })

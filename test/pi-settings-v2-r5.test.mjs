@@ -85,8 +85,8 @@ test("MULTI-01 settingsPrefsEqual checks every field including shortcut actions"
   assert.equal(model.settingsPrefsEqual(base, sameShortcuts), true)
 })
 
-test("MULTI-01 SettingsContext: reads latest storage before writing, listens to storage, never writes stale full object", () => {
-  const source = read("ui/src/pi/settings/SettingsContext.tsx")
+test("MULTI-01 useSettingsLocalState: reads latest storage before writing, listens to storage, never writes stale full object", () => {
+  const source = read("ui/src/pi/settings/useSettingsLocalState.ts")
   assert.match(source, /loadSettingsLocal\(target\(\)\)\.prefs/, "must read latest storage before write")
   assert.match(source, /mergeSettingsPrefs\(latest, effective\)/, "must merge patch onto latest prefs")
   assert.match(source, /mergeSettingsShortcuts\(/, "shortcuts must merge per action")
@@ -125,25 +125,26 @@ test("device offline checks only relay devices / selectedDevice.online fields", 
 /* OFFLINE-01 / OFFLINE-02                                            */
 /* ------------------------------------------------------------------ */
 
-test("OFFLINE-01 Usage: marks cached state and locks segmented controls when device offline or relay cached", () => {
+test("OFFLINE-01 Usage: cached measurements remain explorable, only device scans require connectivity", () => {
   const page = read("ui/src/pi/settings/pages/UsagePage.tsx")
-  assert.match(page, /settingsDeviceOfflineOf\(relay\)/)
-  assert.match(page, /const offlineCache = deviceOffline \|\| usage\.stale \|\| usage\.reason === "device_offline"/)
-  assert.match(page, /disabled=\{offlineCache\}/, "metric / view toggles must be disabled in cache mode")
-  assert.match(page, /data-settings-usage-offline=/, "missing testable offline cache marker")
-  assert.match(page, /Device offline; showing the last cached data \(may not be up to date\)/)
-  assert.match(page, /Metrics \/ view options are locked/)
-
   const mobile = read("ui/src/pi/settings/mobile/pages/UsagePage.tsx")
-  assert.match(mobile, /disabled=\{offlineCache\}/)
-  assert.match(mobile, /Device offline; showing the last cached data \(may not be up to date\)/)
+  for (const source of [page, mobile]) {
+    assert.match(source, /usageStatus\(usage, deviceId, settingsDeviceOfflineOf\(relay\)\)/)
+    assert.match(source, /disabled=\{!status\.canRefresh\}/)
+    assert.match(source, /status\.coverage/)
+    assert.match(source, /status\.warning/)
+    assert.doesNotMatch(source, /disabled=\{offlineCache\}|setTimeout/)
+  }
+  assert.match(page, /data-settings-usage-offline=/, "missing testable offline cache marker")
 })
 
-test("OFFLINE-02 ModelPage: disables model catalog refresh when device is offline with reason", () => {
-  const page = read("ui/src/pi/settings/pages/ModelPage.tsx")
-  assert.match(page, /const deviceOffline = settingsDeviceOfflineOf\(relay\)/)
-  assert.match(page, /disabled=\{!refreshReady \|\| modelsLoading\}/, "refresh button must stay disabled when offline")
-  assert.match(page, /Device is offline, so the model catalog can't be refreshed; try again when the device reconnects/, "missing offline reason")
+test("OFFLINE-02 model catalog stops fetching when the selected computer goes offline", () => {
+  const ui = read("ui/src/pi/settings/pages/ModelCatalog.tsx")
+  const data = read("ui/src/pi/settings/pages/useComputerModels.ts")
+  assert.match(data, /relay\.authed && relay\.browserOnline && !!relay\.selectedDevice\?\.online/)
+  assert.match(data, /pending\.current\?\.abort\(\)/)
+  assert.match(ui, /if \(!source\) return <p[^>]*>\{t\("Reconnect to the host to reload the model list"\)/)
+  assert.match(ui, /disabled=\{data\.loading\} onClick=\{data\.reload\}/)
 })
 
 /* ------------------------------------------------------------------ */

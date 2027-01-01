@@ -2,7 +2,7 @@
  * Unstyled root viewport geometry calculation (P2.5 headless, extracted from PiRoot).
  *
  * Matches P6.1 `PiRoot` exactly (stage safe area / product env() probe / keyboard frame), without React, CSS, or className:
- * - cursor's PiRoot reuses this via `usePiRootGeometry` (./root.tsx);
+ * - cursor's PiRoot reuses this via `usePiRootGeometry` (./usePiRootGeometry.ts);
  * - variant v2 uses `PiHeadlessRoot` + `usePiRootGeometry` with its own root DOM / classes / tokens.
  *
  * Pure functions + constants: directly loadable by node --test (test/pi-ui-independence.test.mjs).

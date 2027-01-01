@@ -1,3 +1,4 @@
+import { observeRoster } from "./helpers/observe-roster.cjs"
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -29,8 +30,9 @@ function wsClient(port) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/`);
   const frames = [];
   const waiters = [];
+  const observe = observeRoster()
   ws.on("message", (buf) => {
-    const msg = JSON.parse(buf.toString());
+    const msg = observe(JSON.parse(buf.toString()));
     frames.push(msg);
     for (const w of [...waiters]) {
       if (!w.pred(msg)) continue;
@@ -326,7 +328,7 @@ test("E2E: plain pi profile auto-spawns attach --auto-background, brings device 
   const viewer = wsClient(relay.viewerPort);
   t.after(() => viewer.close());
   await viewer.opened;
-  viewer.send({ type: "auth", role: "viewer", proto: 4, caps: ["err.v4"], token: VIEWER_TOKEN });
+  viewer.send({ type: "auth", role: "viewer", proto: 5, caps: ["err.v5"], token: VIEWER_TOKEN });
   const authRes = await viewer.wait((f) => f.type === "auth_result");
   assert.equal(authRes.ok, true);
 
@@ -348,7 +350,7 @@ test("E2E: plain pi profile auto-spawns attach --auto-background, brings device 
 
   // Verify the remote viewer automatically sees the device come ONLINE!
   const onlineList = await viewer.wait(
-    (f) => f.type === "room_list" && (f.devices || []).some((d) => d.id === DEV_ID && d.online === true && d.name === "AutoTestPC"),
+    (f) => f.type === "roster" && (f.devices || []).some((d) => d.id === DEV_ID && d.online === true && d.name === "AutoTestPC"),
     10_000,
     "device online room_list",
   );
@@ -387,7 +389,7 @@ test("E2E: plain pi profile auto-spawns attach --auto-background, brings device 
   );
   assert.equal(stopRun.status, 0);
   await viewer.wait(
-    (f) => f.type === "room_list" && (f.devices || []).some((d) => d.id === DEV_ID && d.online === false),
+    (f) => f.type === "roster" && (f.devices || []).some((d) => d.id === DEV_ID && d.online === false),
     8000,
     "device offline after --stop",
   );
@@ -509,7 +511,7 @@ test("a resumed bridge repeats registration and its full sync once per new socke
   bridge.roomId = "room-resume";
   const calls = [];
   bridge.requestSync = (reason, register) => calls.push([reason, register]);
-  bridge.enqueueManifest = opts => calls.push(opts);
+  bridge.sessionChanged = () => calls.push("session_changed");
   bridge.pushUsage = () => {};
   bridge.send = () => true;
   bridge.onAuthSuccess();
@@ -517,6 +519,6 @@ test("a resumed bridge repeats registration and its full sync once per new socke
   bridge.suspendConnection();
   bridge.onAuthSuccess();
   bridge.onAuthSuccess();
-  assert.deepEqual(calls, [["reconnect", true], { full: true }, ["reconnect", true], { full: true }]);
+  assert.deepEqual(calls, [["reconnect", true], "session_changed", ["reconnect", true], "session_changed"]);
   bridge.clearTimers();
 });

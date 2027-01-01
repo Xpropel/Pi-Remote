@@ -1,3 +1,4 @@
+import { issuePairing } from "./helpers/device-admin.cjs";
 // Regression: key-auth startup race (found by frame capture in Wave 3
 // verification). A real pi session binds its session BEFORE the relay
 // socket opens, so Bridge.connect()'s onopen used to emit room_register /
@@ -143,15 +144,15 @@ const popFor = (keys, code) => crypto.sign(null, Buffer.from(normalizePairCode(c
 async function authedViewer() {
   const v = client(relay.viewerPort);
   await v.opened;
-  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 4 });
+  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 5 });
   const res = await v.type("auth_result");
   assert.equal(res.ok, true);
   return v;
 }
 
 async function adminPairCode(v, id) {
-  v.send({ type: "pair_create", id, adminToken: ADMIN_TOKEN });
-  const ack = await v.type("ack", (f) => f.id === id);
+  v.send(issuePairing(relay, id, ADMIN_TOKEN));
+  const ack = await v.type("result", (f) => f.id === id);
   assert.equal(ack.ok, true, JSON.stringify(ack));
   return ack.data.code;
 }
@@ -159,7 +160,7 @@ async function adminPairCode(v, id) {
 async function pairWithCode({ code, device, keys, pop, deviceToken }) {
   const c = client(relay.localPort);
   await c.opened;
-  const frame = { type: "pair", code, device };
+  const frame = { type: "pair", proto: 5, code, device };
   if (keys) frame.keys = { signPub: keys.signPub, boxPub: keys.boxPub, pop };
   if (deviceToken) frame.deviceToken = deviceToken;
   c.send(frame);
@@ -174,6 +175,9 @@ function keyFileData(deviceId, keys) {
     v: 1,
     deviceId,
     createdAt: Date.now(),
+    // Pairing provisions the first computer's account key before Pi
+    // starts. A keyless computer intentionally waits for authorization.
+    contentKeys: { admin: crypto.randomBytes(32).toString("base64") },
     sign: { alg: "ed25519", pub: keys.signPub, priv: keys.signPrivDer },
     box: { alg: "p256", pub: keys.boxPub, priv: keys.boxPrivDer },
   };
@@ -197,7 +201,7 @@ const ext = await jiti.import(new URL("../extension/pi-remote-sync.ts", import.m
 /** The attach window the extension's gate reads: unexpired, owned by this test
  *  process, and bound to the device the env names. */
 function openWindow(deviceId) {
-  fs.writeFileSync(attachFile, JSON.stringify({ pid: process.pid, deviceId, accountId: "admin", expiresAt: Date.now() + 3600e3 }));
+  fs.writeFileSync(attachFile, JSON.stringify({ pid: process.pid, deviceId, accountId: "admin", sessionAccess: "all", expiresAt: Date.now() + 3600e3 }));
 }
 
 function bridgeCtx(room) {
@@ -251,6 +255,8 @@ test("key auth: start + bindSession in the same tick -> challenge completes, roo
 
   await until(() => bridge.authed && relay.rooms.peek(ROOM_KEY) && relay.rooms.peek(ROOM_KEY).online, 4000, "key-authed room online");
   assert.equal(bridge.relayAuth, "key");
+  assert.equal(relay.store.info(ROOM_KEY).enc, 1);
+  assert.ok(relay.store.encInfo(ROOM_KEY).rckWrap);
   assert.equal(bridge.authFailed, false);
   // Settled stability: no flap, no late latch, room stays bound to this bridge.
   await sleep(400);
@@ -306,7 +312,7 @@ test("relay: business frames pipelined during the key challenge are dropped; aut
   c.send({
     type: "auth",
     role: "local",
-    proto: 4,
+    proto: 5,
     caps: ["crypto.auth"],
     deviceId,
     keyFp: keyFingerprint(keys.signPub),

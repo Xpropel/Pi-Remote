@@ -2,6 +2,7 @@ package com.piremote.app;
 
 import android.content.ContentResolver;
 import android.content.ContentValues;
+import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
@@ -13,9 +14,8 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import java.io.File;
-import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.OutputStream;
-import java.nio.charset.StandardCharsets;
 
 /**
  * Native Android file-download bridge for Capacitor WebView.
@@ -40,27 +40,24 @@ public class PiFileSaverPlugin extends Plugin {
             call.reject("Missing file data");
             return;
         }
-        String safeName = sanitizeFilename(rawName);
         String safeMime = (mimeType == null || mimeType.trim().isEmpty())
             ? "application/octet-stream"
             : mimeType.trim();
 
-        byte[] bytes;
-        try {
-            if ("base64".equalsIgnoreCase(encoding)) {
-                String compact = data.replaceAll("\\s+", "");
-                bytes = Base64.decode(compact, Base64.DEFAULT);
-            } else {
-                bytes = data.getBytes(StandardCharsets.UTF_8);
-            }
-        } catch (IllegalArgumentException err) {
-            call.reject("Invalid file payload encoding: " + err.getMessage());
+        DownloadFile download;
+        if ("base64".equalsIgnoreCase(encoding)) {
+            download = DownloadFile.base64(data, (block, length) -> Base64.decode(block, 0, length, Base64.DEFAULT));
+        } else if ("utf8".equalsIgnoreCase(encoding)) {
+            download = DownloadFile.utf8(data);
+        } else {
+            call.reject("Invalid file payload encoding");
             return;
         }
 
         try {
             JSObject res = new JSObject();
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                String safeName = DownloadFile.sanitizeFilename(rawName);
                 ContentResolver resolver = getContext().getContentResolver();
                 ContentValues values = new ContentValues();
                 values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
@@ -73,42 +70,34 @@ public class PiFileSaverPlugin extends Plugin {
                     call.reject("Failed to create MediaStore download entry");
                     return;
                 }
-                try (OutputStream out = resolver.openOutputStream(uri)) {
-                    if (out == null) {
-                        resolver.delete(uri, null, null);
-                        call.reject("Failed to open output stream");
-                        return;
+                download.savePending(new DownloadFile.Pending() {
+                    @Override public OutputStream open() throws IOException {
+                        return resolver.openOutputStream(uri);
                     }
-                    out.write(bytes);
-                    out.flush();
-                } catch (Exception writeErr) {
-                    resolver.delete(uri, null, null);
-                    throw writeErr;
-                }
-                ContentValues done = new ContentValues();
-                done.put(MediaStore.Downloads.IS_PENDING, 0);
-                resolver.update(uri, done, null, null);
-
+                    @Override public boolean publish() {
+                        ContentValues done = new ContentValues();
+                        done.put(MediaStore.Downloads.IS_PENDING, 0);
+                        return resolver.update(uri, done, null, null) == 1;
+                    }
+                    @Override public void discard() {
+                        resolver.delete(uri, null, null);
+                    }
+                });
+                // MediaStore can assign a different name if this file exists.
+                String savedName = displayName(resolver, uri, safeName);
                 res.put("saved", true);
-                res.put("displayName", safeName);
-                res.put("relativePath", "Download/" + SUBDIR + "/" + safeName);
+                res.put("displayName", savedName);
+                res.put("relativePath", Environment.DIRECTORY_DOWNLOADS + "/" + SUBDIR + "/" + savedName);
                 res.put("uri", uri.toString());
                 call.resolve(res);
                 return;
             }
 
-            File dir = new File(getContext().getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), SUBDIR);
-            if (!dir.exists() && !dir.mkdirs()) {
-                call.reject("Failed to create download directory");
-                return;
-            }
-            File target = new File(dir, safeName);
-            try (FileOutputStream fos = new FileOutputStream(target)) {
-                fos.write(bytes);
-                fos.flush();
-            }
+            File root = getContext().getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+            if (root == null) throw new IOException("Download directory unavailable");
+            File target = download.saveIn(new File(root, SUBDIR), rawName);
             res.put("saved", true);
-            res.put("displayName", safeName);
+            res.put("displayName", target.getName());
             res.put("relativePath", target.getAbsolutePath());
             call.resolve(res);
         } catch (Exception err) {
@@ -116,22 +105,15 @@ public class PiFileSaverPlugin extends Plugin {
         }
     }
 
-    static String sanitizeFilename(String raw) {
-        String base = raw == null ? "" : raw.trim();
-        int slash = Math.max(base.lastIndexOf('/'), base.lastIndexOf('\\'));
-        if (slash >= 0) base = base.substring(slash + 1);
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < base.length(); i++) {
-            char ch = base.charAt(i);
-            if (ch < 32 || "<>:\"/\\|?*".indexOf(ch) >= 0) {
-                sb.append('_');
-            } else {
-                sb.append(ch);
+    private static String displayName(ContentResolver resolver, Uri uri, String fallback) {
+        try (Cursor cursor = resolver.query(uri, new String[]{MediaStore.MediaColumns.DISPLAY_NAME}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                String name = cursor.getString(0);
+                if (name != null && !name.isEmpty()) return name;
             }
+        } catch (RuntimeException ignored) {
+            // The item is already published. A metadata failure must not trigger a second download.
         }
-        String cleaned = sb.toString().replaceAll("^\\.+", "").trim();
-        if (cleaned.isEmpty()) cleaned = "download";
-        if (cleaned.length() > 160) cleaned = cleaned.substring(0, 160);
-        return cleaned;
+        return fallback;
     }
 }

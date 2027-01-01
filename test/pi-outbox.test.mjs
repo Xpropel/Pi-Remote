@@ -23,6 +23,7 @@ import {
   outboxSize,
   parseOutbox,
   saveOutbox,
+  sameOutbox,
   serializeOutbox,
 } from "../ui/src/pi/model/outbox.ts"
 import { CommandChannel } from "../ui/src/relay/commands.ts"
@@ -41,7 +42,7 @@ function memoryStorage(initial = {}) {
   }
 }
 
-/** Mirrors the useRelay.replayOutbox loop: take next -> claim -> send -> sent / fail / requeue */
+/** Mirrors the useRelay.replayOutbox loop: take next -> claim -> send -> receipt / fail / requeue */
 async function drain(state, roomId, send) {
   for (;;) {
     const entry = nextReplay(state, roomId)
@@ -49,7 +50,7 @@ async function drain(state, roomId, send) {
     state = outboxReducer(state, { type: "replay", roomId, cid: entry.cid })
     try {
       await send(entry)
-      state = outboxReducer(state, { type: "sent", roomId, cid: entry.cid })
+      state = outboxReducer(state, { type: "delivered", roomId, cid: entry.cid })
     } catch (error) {
       if (error.code === "offline") return outboxReducer(state, { type: "requeue", roomId, cid: entry.cid })
       state = outboxReducer(state, { type: "fail", roomId, cid: entry.cid, error: error.message, unknown: error.code === "result_unknown" })
@@ -103,7 +104,7 @@ test("ordered replay: claims head only, single in-flight per room, advances only
   assert.deepEqual(statuses(s, "r1"), ["c1:replaying", "c2:queued", "c3:queued"])
   assert.equal(nextReplay(s, "r1"), null, "returns null while c1 is in flight")
   assert.equal(outboxReducer(s, { type: "replay", roomId: "r1", cid: "c1" }), s, "cannot re-claim an already claimed entry")
-  s = outboxReducer(s, { type: "sent", roomId: "r1", cid: "c1" })
+  s = outboxReducer(s, { type: "delivered", roomId: "r1", cid: "c1" })
   assert.equal(nextReplay(s, "r1").cid, "c2")
 })
 
@@ -229,16 +230,16 @@ test("malformed data: bad JSON, wrong version, wrong types, bad entries, and dup
   })
   const s = parseOutbox(raw)
   assert.deepEqual(Object.keys(s.byRoom), ["r1"])
-  assert.deepEqual(outboxOf(s, "r1").map((e) => [e.cid, e.status, e.error]), [["c1", "queued", undefined], ["c7", "failed", "Send failed"]])
+  assert.deepEqual(outboxOf(s, "r1").map((e) => [e.cid, e.status, e.error]), [["c1", "queued", undefined], ["unconfirmed:k5", "failed", "This saved message has no receipt ID. Check the conversation before sending it again."], ["c7", "failed", "Send failed"]])
   assert.equal(outboxOf(s, "r1")[0].roomId, "r1")
 })
 
 test("command channel: outbox replay carries its own dedupeKey, preserved when channel resends the frame", () => {
   const frames = []
   const channel = new CommandChannel({ acceptTimeoutMs: 60_000 })
-  channel.attach({ readyState: 1, send: (data) => frames.push(JSON.parse(data)) })
+  channel.attach({ readyState: 1, send: (data) => frames.push(JSON.parse(data)) }, () => ({ deviceId: "pc", accountId: "admin", enc: false }))
   void channel.command("r1", "prompt", { message: "hi", cid: "c1" }, "lost", "ob_k1").catch(() => {})
-  void channel.command("r1", "prompt", { message: "hi" }).catch(() => {})
+  void channel.command("r1", "prompt", { cid: "test-241", message: "hi" }).catch(() => {})
   assert.equal(frames[0].dedupeKey, "ob_k1")
   assert.equal(frames[0].args.cid, "c1")
   assert.equal(frames[1].dedupeKey, frames[1].id, "defaults to frame id when omitted (online send path unchanged)")
@@ -340,7 +341,7 @@ test("B-3 useRelay wiring: replay transitions to handoff, delivered/failed event
   const relay = readFileSync(new URL("../ui/src/relay/useRelay.ts", import.meta.url), "utf8")
   const replay = relay.slice(relay.indexOf("const replayOutbox = useCallback"), relay.indexOf("const outboxCancel = useCallback"))
   assert.match(replay, /type: "handoff"/, "command success moves to awaiting rather than clearing immediately")
-  assert.match(replay, /if \(confirmable\) await commitFlight\(\{ type: "handoff"/, "waits for confirmation only when cid is present")
+  assert.doesNotMatch(replay, /msg\.cid|type: "sent"/, "no unconfirmed success path")
   assert.match(relay, /case "remote_message_delivered":[\s\S]{0,400}type: "delivered"/, "device delivered frame updates outbox")
   assert.match(relay, /case "remote_message_failed":[\s\S]{0,600}type: "delivery-failed"/, "device failed frame updates outbox")
   assert.match(relay, /outboxFlightExpired\(entry, now\)/, "confirmation timeout sweep exists")
@@ -396,6 +397,7 @@ test("E1/E2 finalFramesOf: validates snapshot finalFrames entries, drops bad one
       { cid: "c3", disposition: "failed" },
       { cid: "bad cid!", disposition: "delivered", at: 1 },
       { cid: "c4", disposition: "unknown", at: 1 },
+      { cid: "c5", disposition: "bad-result", at: 1 },
       { disposition: "delivered", at: 1 },
       null,
       "x",
@@ -404,6 +406,7 @@ test("E1/E2 finalFramesOf: validates snapshot finalFrames entries, drops bad one
       { cid: "c1", disposition: "delivered", at: 123 },
       { cid: "c2", disposition: "failed", at: 456 },
       { cid: "c3", disposition: "failed", at: 0 },
+      { cid: "c4", disposition: "unknown", at: 1 },
     ],
   )
 })
@@ -411,7 +414,7 @@ test("E1/E2 finalFramesOf: validates snapshot finalFrames entries, drops bad one
 test("E2 wiring: useRelay consumes snapshot finalFrames to settle pending entries; direct awaiting bubbles join the same sweep", () => {
   const relay = readFileSync(new URL("../ui/src/relay/useRelay.ts", import.meta.url), "utf8")
   assert.match(relay, /finalFramesOf\(msg\.finalFrames\)/, "snapshot consumer parses finalFrames")
-  assert.match(relay, /applyFinalFrames\(msg\)/, "snapshot handler invokes final-frame reconciliation")
+  assert.match(relay, /applyFinalFrames\(msg, finals\)/, "snapshot handler invokes final-frame reconciliation")
   assert.match(relay, /directAwaitingRef/, "direct awaiting bubbles have a dedicated registry")
   assert.match(relay, /noteDirectAwaiting\(roomId, cid\)/, "registered when direct send is queued by device")
   assert.match(relay, /error: DELIVERY_CONFIRM_TIMEOUT_COPY/, "sweep settles direct bubbles with the same copy as outbox")
@@ -536,7 +539,7 @@ test("room command preflight accounts for routing fields and never sends the loc
   assert.equal(relayStorageId("wss://demo:pw@example.test/path/?token=private#data"),"wss://example.test/path/");
   const sent = [];
   const socket={readyState:1,send:x=>sent.push(x)};
-  const target={deviceId:"active",accountId:"admin",relayId:"wss://example.test/"};
+  const target={deviceId:"active",accountId:"admin",enc:false,relayId:"wss://example.test/"};
   const channel=new CommandChannel();
   channel.attach(socket,()=>target);
   const request=channel.command("r","prompt",{message:"portable",cid:"m"});
@@ -650,6 +653,79 @@ test("a legacy queue upgrade preserves foreign rows and never automatically repl
     JSON.stringify({ v: 1, rooms: { same: [{ ...rows[0], mode: "bad" }] } })]) assert.equal(completeOutbox(bad), null)
 })
 
+test("a passive queue update may skip only when each room has the same entries in the same order", () => {
+  const target = { deviceId: "work", relayId: "ws://local", accountId: "me", accessRevision: "a".repeat(32) }
+  const state = reduce(EMPTY_OUTBOX, enq("room", 1, { target }), enq("room", 2, { target }), enq("other", 3))
+  const copy = structuredClone(state)
+  assert.ok(sameOutbox(state, copy))
+  assert.ok(sameOutbox(EMPTY_OUTBOX, { byRoom: {} }))
+  assert.equal(sameOutbox(state, EMPTY_OUTBOX), false)
+  copy.byRoom.room.reverse()
+  assert.equal(sameOutbox(state, copy), false)
+  const claim = reduce(state, { type: "replay", roomId: "room", target, cid: "c1", owner: "writer", at: 5040 })
+  assert.equal(sameOutbox(state, claim), false)
+  const [first, second] = claim.byRoom.room
+  assert.equal(first.claim, "writer")
+  const changed = update => ({ byRoom: { ...claim.byRoom, room: [{ ...first, ...update }, second] } })
+  for (const update of [
+    { claim: "replacement" }, { status: "failed", error: "retry" }, { unknown: true }, { claimedAt: 5041 },
+    { accessRevision: "b".repeat(32) }, { clearedAt: 8 }, { deviceId: "home" }, { relayId: "ws://elsewhere" },
+    { text: "Edited elsewhere" }, { cid: "other" }, { dedupeKey: "another" }, { mode: "steer" },
+  ]) {
+    assert.equal(sameOutbox(claim, changed(update)), false)
+    assert.equal(sameOutbox(changed(update), claim), false)
+  }
+  const fewer = { byRoom: { ...claim.byRoom, room: [first] } }
+  assert.equal(sameOutbox(claim, fewer), false)
+  assert.equal(sameOutbox({ byRoom: { constructor: [first] } }, { byRoom: { other: [first] } }), false)
+})
+
+test("a burst of peer queue changes needs one outstanding read and a final check, even during the second read", async () => {
+  const { queueRefresh } = await import("../ui/src/relay/outboxDatabase.ts")
+  const reads = []
+  const queue = queueRefresh(() => new Promise(resolve => reads.push(resolve)))
+  const done = queue.refresh()
+  for (let n = 0; n < 60; n++) void queue.refresh()
+  assert.equal(reads.length, 1)
+  reads[0]()
+  await Promise.resolve()
+  assert.equal(reads.length, 2)
+  void queue.refresh()
+  reads[1]()
+  await Promise.resolve()
+  assert.equal(reads.length, 3)
+  void queue.refresh()
+  queue.close()
+  reads[2]()
+  await done
+  await queue.refresh()
+  assert.equal(reads.length, 3, "a retired observer cannot reopen the login queue")
+})
+
+test("an old database open or close event cannot displace the current queue handle", async () => {
+  const { outboxConnection } = await import("../ui/src/relay/outboxDatabase.ts")
+  const queue = outboxConnection()
+  const make = () => ({ closed: 0, close() { this.closed++ } })
+  const first = make(), second = make(), late = make()
+  const scope = queue.generation
+  queue.keep(first, scope)
+  queue.keep(late, scope)
+  assert.equal(queue.database, first)
+  first.onversionchange()
+  assert.equal(first.closed, 1)
+  assert.equal(queue.database, undefined)
+  queue.keep(late, scope)
+  assert.equal(queue.database, undefined)
+  queue.keep(second, queue.generation)
+  first.onclose()
+  assert.equal(queue.database, second)
+  assert.equal(second.closed, 0)
+  queue.close()
+  queue.close()
+  assert.equal(second.closed, 1)
+  assert.equal(late.closed, 0, "the transaction owning a private connection closes it")
+})
+
 test("a locally delayed handoff can only settle the original claim, without resurrecting a final receipt", async () => {
   const { pendingSettlements } = await import("../ui/src/relay/outboxDatabase.ts")
   const { reconcileOutbox } = await import("../ui/src/pi/model/outbox.ts")
@@ -705,4 +781,71 @@ test("replay uses the committed message, mode and key for the exact owner and de
     assert.equal(claimedOutboxEntry(result, "r", next.cid, "this-tab", { ...target, ...change }), null)
   }
   assert.equal(claimedOutboxEntry(original, "r", next.cid, "this-tab", target), null)
+})
+
+test("a saved prompt missing a receipt id stays quarantined until reviewed and explicitly retried", async () => {
+  const { completeOutbox, importLegacyQueue, legacyRemainder } = await import("../ui/src/relay/outboxDatabase.ts")
+  const target = { deviceId: "work", relayId: "ws://local", accountId: "me", accessRevision: "b".repeat(32) }
+  const a = { ...target, dedupeKey: "retained", text: "Check before retry", at: 1, status: "queued" }
+  const other = { ...a, dedupeKey: "other", cid: "malformed id", relayId: "ws://other", text: "Other account", extra: true }
+  const raw = JSON.stringify({ v: 1, rooms: { old: [a, other] } })
+  const entries = completeOutbox(raw)
+  assert.ok(entries)
+  const { state, left } = importLegacyQueue(EMPTY_OUTBOX, entries, target.relayId, new Set())
+  assert.deepEqual(JSON.parse(legacyRemainder(raw, left)).rooms.old, [other])
+  const rows = outboxOf(state, "old", target)
+  assert.equal(rows.length, 1)
+  const [saved] = rows
+  assert.equal(saved.text, a.text)
+  assert.equal(saved.status, "failed")
+  assert.equal(saved.unknown, true)
+  assert.equal(nextReplay(state, "old", target), null)
+  assert.deepEqual(completeOutbox(serializeOutbox(state)), state)
+  const retry = { type: "retry", roomId: "old", target, cid: saved.cid, nextCid: "newCid", nextDedupeKey: "newKey" }
+  assert.equal(outboxReducer(state, retry), state)
+  const reviewed = outboxReducer(state, { ...retry, reviewed: true })
+  assert.equal(nextReplay(reviewed, "old", target).cid, retry.nextCid)
+  assert.equal(nextReplay(reviewed, "old", target).text, a.text)
+  const handoff = reduce(reviewed, { type: "replay", roomId: "old", target, cid: retry.nextCid },
+    { type: "handoff", roomId: "old", cid: retry.nextCid, at: 1200 })
+  assert.equal(outboxOf(handoff, "old")[0].status, "awaiting")
+  assert.deepEqual(outboxOf(outboxReducer(handoff, { type: "delivered", roomId: "old", cid: retry.nextCid }), "old"), [])
+})
+
+test("an uncertain workstation receipt survives reload, blocks automatic retry and yields to a later final verdict", () => {
+  const target = { deviceId: "A", accountId: "me", relayId: "ws://local/", accessRevision: "b".repeat(32) }
+  const stored = memoryStorage()
+  const claim = { type: "replay", roomId: "r", cid: "c1", target, owner: "tab", at: 12 }
+  const handoff = { type: "handoff", roomId: "r", cid: "c1", owner: "tab", at: 20 }
+  const queued = reduce(EMPTY_OUTBOX, enq("r", 1, { target }))
+  const awaiting = reduce(queued, claim, handoff)
+  const notice = { type: "delivery-unknown", roomId: "r", cid: "c1" }
+  for (const prior of [queued, outboxReducer(queued, claim), awaiting]) {
+    for (const disposition of ["failed", "canceled", "delivered"]) {
+      const book = createOutboxReceipts(() => 30)
+      book.note(notice, target)
+      saveOutbox(stored, prior)
+      const next = commitStoredOutbox(stored, handoff, book)
+      assert.deepEqual(loadOutbox(stored), next)
+      const [entry] = outboxOf(next, "r", target)
+      assert.ok(entry.unknown)
+      assert.equal(entry.status, "failed")
+      assert.equal(entry.text, "Message 1")
+      assert.equal(nextReplay(next, "r", target), null)
+      const retry = { type: "retry", target, roomId: "r", cid: "c1", nextCid: "manual", nextDedupeKey: "next" }
+      assert.equal(outboxReducer(next, retry), next)
+      assert.equal(nextReplay(outboxReducer(next, { ...retry, reviewed: true }), "r", target).cid, "manual")
+      // A newer definitive answer wins, even if a lagging tab then
+      // replays the original unknown notification or a prior storage row.
+      book.noteFrames("r", target, [{ cid: "c1", disposition, at: 40 }, { cid: "c1", disposition: "unknown", at: 21 }])
+      book.note(notice, target)
+      for (const base of [next, prior]) {
+        const settled = outboxOf(book.reconcile(base), "r", target)
+        if (disposition === "failed") {
+          assert.equal(settled[0].status, "failed")
+          assert.equal(settled[0].unknown, undefined)
+        } else assert.deepEqual(settled, [])
+      }
+    }
+  }
 })

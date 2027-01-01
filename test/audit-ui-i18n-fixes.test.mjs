@@ -72,12 +72,13 @@ function evalModuleInLang(relPath, lang, extraRequire = {}) {
 describe("C-5: cross-room message & command isolation in lazy send", () => {
   const relay = read("ui/src/relay/useRelay.ts")
 
-  test("runCommand accepts explicit targetRoomId / pinnedCommandRoomRef instead of blindly using roomRef.current", () => {
+  test("runCommand carries its own target across asynchronous preflight", () => {
     const runStart = relay.indexOf("const runCommand = useCallback")
     const runEnd = relay.indexOf("if (switchesRoom) {\n      const res =", runStart)
     const runBody = relay.slice(runStart, runEnd)
     assert.match(runBody, /targetRoomId\?: string/)
-    assert.match(runBody, /const pinnedRoomId = targetRoomId \|\| pinnedCommandRoomRef\.current \|\| undefined/)
+    assert.match(runBody, /const pinnedRoomId = targetRoomId/)
+    assert.doesNotMatch(relay, /pinnedCommandRoomRef/, "no shared next-command target for a concurrent read to consume")
     assert.match(runBody, /const effectiveRoomId = pinnedRoomId \|\| roomRef\.current/)
     assert.match(runBody, /channel\.command\(effectiveRoomId, command, args, lostMessage\)/)
   })
@@ -92,7 +93,7 @@ describe("C-5: cross-room message & command isolation in lazy send", () => {
     assert.match(flush, /const isStillActive = \(\) => lazySendRef\.current\?\.token === token && roomRef\.current === send\.sessionId/)
     assert.match(flush, /prepareInitialPrompt\(\{\s*run: commandSendRef.current, roomId: send.sessionId, active: isStillActive/)
     assert.match(flush, /if \(!expected \|\| !isStillActive\(\)\) return/)
-    assert.match(flush, /pinnedCommandRoomRef\.current = send\.sessionId/)
+    assert.match(flush, /await commandSendRef\.current\(plan\.command, args, send\.sessionId\)/)
     assert.match(ready, /const active = \(\) => selection.active\(\) && roomRef.current === roomId && !lazySendRef.current/)
     assert.match(ready, /run: commandSendRef.current, roomId, active, model: target.model/)
     const initial = read("ui/src/relay/initialPrompt.ts")
@@ -110,7 +111,7 @@ describe("H-17a & M-22a: lazy session retry, delete cleanup, and @file retention
     const sendBody = relay.slice(sendStart, relay.indexOf("const replayOutbox = useCallback", sendStart))
     assert.match(sendBody, /if \(lazy\) \{/)
     assert.doesNotMatch(sendBody, /if \(lazy && fromDraft\)/)
-    assert.match(sendBody, /const queued = queueLazySendRef\.current\(lazy, wireText, \{ fromDraft, retryKey, retryImages: initial\?\.retryImages \}\)/)
+    assert.match(sendBody, /queueLazySendRef\.current\(lazy, wireText, \{\s*fromDraft, mode, retryKey, retryImages: initial\?\.retryImages, expected: initial\?\.expected/)
     assert.match(sendBody, /if \(queued && attachedFiles\.length\) clearPendingFiles\(\)/)
   })
 
@@ -118,16 +119,16 @@ describe("H-17a & M-22a: lazy session retry, delete cleanup, and @file retention
     const qStart = relay.indexOf("const queueLazySend = useCallback")
     const qEnd = relay.indexOf("const refreshSessions = useCallback", qStart)
     const qBody = relay.slice(qStart, qEnd)
-    assert.match(qBody, /const fromDraft = opts\?\.fromDraft !== false/)
+    assert.match(qBody, /const \{ fromDraft \} = opts/)
     assert.match(qBody, /return false/)
     assert.match(qBody, /if \(fromDraft\) \{ draftRef\.current = ""; setDraft\(""\); clearPendingImages\(\) \}/)
-    assert.match(qBody, /if \(opts\?\.retryKey\) dispatch\(\{ type: "drop", key: opts\.retryKey \}\)/)
+    assert.match(qBody, /if \(opts\.retryKey\) dispatch\(\{ type: "drop", key: opts\.retryKey \}\)/)
     assert.match(qBody, /return true/)
   })
 
   test("sessions_removed cancels active lazy send and clears lazy timers when active lazy session is deleted", () => {
-    const removedStart = relay.indexOf('if (type === "session_removed")')
-    const removedEnd = relay.indexOf('if (type === "error")', removedStart)
+    const removedStart = relay.indexOf("function applyRemoved(")
+    const removedEnd = relay.indexOf("async function reconcileSessions(", removedStart)
     const branch = relay.slice(removedStart, removedEnd)
     assert.match(branch, /cancelLazySendRef\.current\(false\)/)
     assert.match(branch, /clearLazyTimers\(\)/)
@@ -164,7 +165,7 @@ describe("H-14 & M-17: voice dictation language, lifecycle guards, and overlay/t
   test("ComposerContainer aborts dictation on room switch and send, and blocks shortcut on palette/search", () => {
     const composer = read("ui/src/pi/containers/ComposerContainer.tsx")
     assert.match(composer, /overlayBlocked: !!ui\.menu \|\| !!ui\.sheet \|\| !!ui\.dialog \|\| ui\.paletteOpen \|\| ui\.search !== null/)
-    assert.match(composer, /useEffect\(\(\) => \{\s*abortDictation\(\)\s*\}, \[roomId, abortDictation\]\)/)
+    assert.match(composer, /useVoiceDictation\(\{\s*roomId,\s*sessionId: relay\.settingsSession\?\.id/)
     assert.match(composer, /onSend=\{\(\) => \{\s*dictation\.abort\(\)/)
   })
 })
@@ -239,10 +240,15 @@ describe("H-15 & L-8: ProviderConfigModal auth.json routing and MCP timeout boun
     assert.equal(editModelsJson.baseUrl, "https://relay.example.com/v1")
   })
 
-  test("ConfigModals validates MCP timeout min 100 ms matching attach.cjs", () => {
-    const modals = read("ui/src/pi/settings/ConfigModals.tsx")
-    assert.match(modals, /n < 100 \|\| n > 600_000/)
-    assert.match(modals, /min=\{100\}/)
+  test("MCP editor validates Pi timeout as seconds without rewriting unchanged values", async () => {
+    const { mcpForm, mcpIntent } = await import("../ui/src/pi/settings/pages/mcpEdits.ts")
+    const row = { name: "sample", transport: "stdio", editable: true, exposure: "direct", enabled: false }
+    const draft = mcpForm(row)
+    for (const timeout of ["1", "60", "86400"]) {
+      assert.deepEqual(mcpIntent({ ...draft, timeout }, row), { kind: "settings", patch: { timeout: Number(timeout) } })
+    }
+    for (const timeout of ["0", "-1", "86401", "1e3", "2.3", " "]) assert.throws(() => mcpIntent({ ...draft, timeout }, row))
+    assert.deepEqual(mcpIntent({ ...draft, enabled: "on" }, row), { kind: "settings", patch: { enabled: true } })
   })
 })
 
@@ -272,8 +278,8 @@ describe("H-16: module pollers inFlight guard, logout cleanup, and clock-skew-sa
   })
 
   test("useSettingsPiRestart and useSettingsPiUpdate have inFlight guard, module-level relay, authed stop, and no browser-vs-host 120s check", () => {
-    const restartSrc = read("ui/src/pi/settings/pages/useSettingsPiRestart.tsx")
-    const updateSrc = read("ui/src/pi/settings/pages/useSettingsPiUpdate.tsx")
+    const restartSrc = read("ui/src/pi/settings/pages/useSettingsPiRestart.ts")
+    const updateSrc = read("ui/src/pi/settings/pages/useSettingsPiUpdate.ts")
     for (const [name, src] of [["useSettingsPiRestart", restartSrc], ["useSettingsPiUpdate", updateSrc]]) {
       assert.match(src, /let inFlight = false/, `${name}: missing inFlight guard`)
       assert.match(src, /if \(cancelled \|\| inFlight\) return/, `${name}: tick must bail when inFlight`)
@@ -343,10 +349,30 @@ describe("M-19: prevent-sleep readiness and optimistic state reset", () => {
     assert.equal(settingsWrite.settingsCommandsReady(fallbackOnline, "get_prevent_sleep"), true)
   })
 
-  test("deviceBehaviorHook uses settingsFallbackDeviceIdOf and clears optimistic state when query.data refreshes", () => {
-    const hook = read("ui/src/pi/settings/pages/deviceBehaviorHook.ts")
-    assert.match(hook, /settingsFallbackDeviceIdOf\(relay\) \?\? relay\.selectedDeviceId \?\? ""/)
-    assert.match(hook, /cur\.baseData !== query\.data \? null : cur/)
+  test("a sleep preference follows the sole eligible computer and is scoped to one login", async () => {
+    // The browser tests also deliver stale reads and writes to the real hook.
+    const observed = []
+    const relay = {
+      authed: true, selectedDeviceId: null, devices: [{ id: "dev-on", online: true }],
+      sidebarOwner: { relayId: "server", accountId: "user" },
+      settingsSession: { id: "login", current: () => true },
+      runDeviceCommand: async (id, command) => {
+        observed.push([id, command])
+        return { enabled: command === "set_prevent_sleep" }
+      },
+    }
+    assert.equal(settingsWrite.settingsFallbackDeviceIdOf(relay), "dev-on")
+    const key = settingsWrite.settingsEditorKey(relay)
+    for (const change of [
+      { devices: [{ id: "dev-next", online: true }] },
+      { sidebarOwner: { relayId: "other", accountId: "user" } },
+      { sidebarOwner: { relayId: "server", accountId: "other" } },
+      { settingsSession: { id: "new", current: () => true } },
+    ]) assert.notEqual(settingsWrite.settingsEditorKey({ ...relay, ...change }), key)
+    await settingsWrite.settingsRunCommand(relay, "set_prevent_sleep", { enabled: true })
+    const read = await settingsWrite.settingsRunCommand(relay, "get_prevent_sleep")
+    assert.equal(read.enabled, false)
+    assert.deepEqual(observed, [["dev-on", "set_prevent_sleep"], ["dev-on", "get_prevent_sleep"]])
   })
 })
 
@@ -430,17 +456,24 @@ describe("M-20, M-21, M-22: 6-language runtime behavior, bundle splitting, and i
     }
   })
 
-  test("M-20 & M-21: ATokenInput uses explicit hideLabel, SettingsContext checks storage before state update, bundle splits catalogs", () => {
+  test("M-20 & M-21: ATokenInput uses explicit hideLabel, useSettingsLocalState checks storage before state update, bundle splits catalogs", () => {
     const parts = read("ui/src/components/pi/shell/parts.tsx")
     assert.doesNotMatch(parts, /\.replace\(\/Show\/i/)
     assert.match(parts, /hideLabel\?: string/)
 
-    const settingsCtx = read("ui/src/pi/settings/SettingsContext.tsx")
+    const settingsCtx = read("ui/src/pi/settings/useSettingsLocalState.ts")
     const commitIdx = settingsCtx.indexOf("const commit = useCallback")
-    const commitBlock = settingsCtx.slice(commitIdx, commitIdx + 700)
+    const end = settingsCtx.indexOf("const applyPatch = useCallback", commitIdx)
+    assert.ok(commitIdx >= 0 && end > commitIdx)
+    const commitBlock = settingsCtx.slice(commitIdx, end)
+    const reviewed = commitBlock.indexOf("editSettingsLocal(target(), change, Date.now(), reviewed)")
     const save = commitBlock.indexOf("editSettingsLocal(target(), change)")
     const reject = commitBlock.indexOf("if (!result.ok)")
-    assert.ok(save >= 0 && save < reject && reject < commitBlock.indexOf("setPrefs(next)"))
+    const rejected = commitBlock.indexOf("return false", reject)
+    const accepted = commitBlock.indexOf("const next = result.prefs")
+    assert.ok(save >= 0 && save < reject && reject < rejected && rejected < accepted &&
+      accepted < commitBlock.indexOf("setPrefs(next)"))
+    assert.ok(reviewed >= 0 && reviewed < reject)
 
     assert.equal(fs.existsSync(path.join(UI_ROOT, "src/i18n/en.ts")), false, "en is source language and has no catalog file")
     const i18nIndex = read("ui/src/i18n/index.ts")
@@ -452,7 +485,7 @@ describe("M-20, M-21, M-22: 6-language runtime behavior, bundle splitting, and i
     assert.match(mainSrc, /await loadCatalog\(\)/)
     assert.ok(mainSrc.indexOf("await loadCatalog()") < mainSrc.indexOf('import("./PiApp")'))
 
-    const assetsDir = path.join(ROOT, "web/assets")
+    const assetsDir = path.join(process.env.PI_REMOTE_TEST_WEB || path.join(ROOT, "web"), "assets")
     const piAppFile = fs.readdirSync(assetsDir).find((f) => /^PiApp-.*\.js$/.test(f))
     const indexFile = fs.readdirSync(assetsDir).find((f) => /^index-.*\.js$/.test(f))
     assert.ok(piAppFile && indexFile, "built index and PiApp chunks must exist")
@@ -484,17 +517,16 @@ describe("Item 10: adminSig client-side replay protection", () => {
       store: viewerIdentityMod.memoryIdentityStore(),
     })
     await core.enable({
-      sendAdminCommand: async (frame) => ({ viewerId: frame.viewerId, keyFp: "fp", admin: true }),
-      requestViewerList: async () => [],
+      registerViewer: async (frame) => ({ viewerId: frame.viewerId, keyFp: await viewerIdentityMod.keyFingerprintOfSpki(viewerIdentityMod.base64ToBytes(frame.signPub)), accountId: "admin", admin: true }),
     })
-    const f1 = await core.signAdminFrame({ type: "pair_create" })
-    const f2 = await core.signAdminFrame({ type: "pair_create" })
+    const f1 = await core.signAdminFrame({ type: "mutation", op: "pairings.create" })
+    const f2 = await core.signAdminFrame({ type: "mutation", op: "pairings.create" })
     assert.equal(typeof f1.adminTs, "number")
     assert.match(f1.adminNonce, /^[0-9a-f]{32}$/)
     assert.notEqual(f1.adminNonce, f2.adminNonce)
     assert.notEqual(f1.adminSig, f2.adminSig)
 
-    const custom = await core.signAdminFrame({ type: "pair_create", adminTs: 1700000000000, adminNonce: "explicit-nonce-1234" })
+    const custom = await core.signAdminFrame({ type: "mutation", op: "pairings.create", adminTs: 1700000000000, adminNonce: "explicit-nonce-1234" })
     assert.equal(custom.adminTs, 1700000000000)
     assert.equal(custom.adminNonce, "explicit-nonce-1234")
   })

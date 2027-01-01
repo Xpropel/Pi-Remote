@@ -1,111 +1,244 @@
-/**
- * Auto-stick to bottom for the transcript stream (PLAN 4.3; design §5 streaming "stick to bottom, detach on scroll up and show jump-to-bottom", §4.7 reduced motion).
- *
- * Uses existing use-stick-to-bottom dependency (already in ui/package.json and components/ui/chat-container.tsx),
- * without its <StickToBottom> component: scroll containers already exist -- desktop kit ChatColumn [data-cw-scroller], phone PiPhonePage sole
- * [data-pi-scroller] (single scroll container with overscroll-behavior: contain). Wire library scrollRef / contentRef directly to them:
- *   - When content grows (streaming text, new message), stay pinned if at bottom; detach if user scrolls up (wheel, touch, keyboard, drag-select);
- *   - Re-attach when user scrolls back near bottom (within 70px); scrollToBottom() = "Scroll to bottom" button.
- * Reduced motion (usePiMotion().scrollBehavior === "auto"): disable spring animation too (initial / resize / scrollToBottom all use "instant").
- *
- * P6.3 (design §4.2 rule 2, checklist C9; single-item lane c allowance): on phone keyboard open, container shrinks while content is unchanged, which the library ignores (it watches content box only).
- * If within <= 80px of bottom before open, keep sticking (including follow-up shrinks from keyboard animation frames and 2-tier composer growth; stop on user scroll up);
- * otherwise leave scrollTop untouched so reading position does not jump. Keyboard state comes from PiRoot viewport frame (usePiFrame().keyboardOpen).
- */
-import { useCallback, useLayoutEffect, useRef } from "react"
-import { useStickToBottom } from "use-stick-to-bottom"
+import { useCallback, useLayoutEffect, useRef, useState } from "react"
 import { usePiFrame } from "@/pi/headless"
 import { usePiMotion } from "./useReducedMotion"
 
-/** Distance from bottom before keyboard opens that counts as "at bottom" (design §4.2 rule 2) */
 export const PI_KEYBOARD_STICK_PX = 80
+const NEAR_END = 70
 
 export interface PiStickToBottom {
-  /** Attach scroll container and its content box (ResizeObserver watches content height); pass null to detach */
   attach: (scroller: HTMLElement | null, content: HTMLElement | null) => void
-  /** At bottom (including within 70px "near bottom" threshold) */
   atBottom: boolean
-  /** Scroll to bottom and re-stick (normal motion = library spring scroll, reduced motion or instant = direct jump) */
   scrollToBottom: (instant?: boolean) => void
-  /** Detach auto-stick (used when initial scroll position is numeric rather than "bottom") */
   release: () => void
+  beforeAppend: () => void
+}
+
+interface Preferences {
+  keyboardOpen: boolean
+  autoScroll: boolean
 }
 
 /**
- * Keyboard stick state: el = scroll container (detach listeners on attach(null)); gap = distance from bottom at last scroll while keyboard closed (or attach / close) --
- * updated only on scroll, not container shrink (tapping input grows composer to two lines and shrinks stream first; that is not "leaving bottom");
- * stick = keep sticking while keyboard stays open; top = previous scrollTop (detects user scroll up)
+ * The browser can deliver scroll and resize events in either order. Track
+ * the last observed bottom as well as scrollTop. If both move together the
+ * content shrank, which must not be mistaken for a person scrolling up.
  */
-type KeyboardStick = { el: HTMLElement | null; open: boolean; gap: number; stick: boolean; top: number; off: (() => void) | null }
-
-const gapOf = (el: HTMLElement) => el.scrollHeight - el.scrollTop - el.clientHeight
-
-export function usePiStickToBottom(): PiStickToBottom {
-  const { scrollBehavior } = usePiMotion()
-  const instant = scrollBehavior === "auto"
-  // initial is always instant: no animation on first pin (open session directly at bottom); omitting resize uses library default spring (smooth follow)
-  const { scrollRef, contentRef, scrollToBottom, stopScroll, isAtBottom } = useStickToBottom({
-    initial: "instant",
-    resize: instant ? "instant" : undefined,
-  })
-  const keyboardOpen = usePiFrame().keyboardOpen
-  const kb = useRef<KeyboardStick>({ el: null, open: keyboardOpen, gap: 0, stick: false, top: 0, off: null })
-  const attach = useCallback(
-    (scroller: HTMLElement | null, content: HTMLElement | null) => {
-      scrollRef(scroller)
-      contentRef(content)
-      const k = kb.current
-      k.off?.()
-      k.off = null
-      k.el = scroller
-      k.stick = false
-      if (!scroller) return
-      k.gap = gapOf(scroller)
-      k.top = scroller.scrollTop
-      // Keyboard open and sticking when container shrinks further (late keyboard frames, composer growth): keep pinning
-      const ro = new ResizeObserver(() => {
-        if (!k.open || !k.stick) return
-        scroller.scrollTop = scroller.scrollHeight
-        k.top = scroller.scrollTop
-      })
-      ro.observe(scroller)
-      // Record distance from bottom while keyboard is closed; release if user scrolls up while open (stop pinning on further shrinks)
-      const onScroll = () => {
-        if (!k.open) k.gap = gapOf(scroller)
-        else if (k.stick && scroller.scrollTop < k.top - 1) k.stick = false
-        k.top = scroller.scrollTop
+function followTranscript(el: HTMLElement, content: HTMLElement, initial: Preferences, report: (atEnd: boolean) => void) {
+  const bottom = () => Math.max(0, el.scrollHeight - el.clientHeight)
+  const hasSelection = () => {
+    const selection = el.ownerDocument.getSelection()
+    return selection && !selection.isCollapsed && el.contains(selection.anchorNode)
+  }
+  let { keyboardOpen, autoScroll } = initial
+  let top = el.scrollTop
+  let limit = bottom()
+  let following = autoScroll && limit - top <= NEAR_END
+  let keyboardPin = keyboardOpen && limit - top <= PI_KEYBOARD_STICK_PX
+  let active = true
+  let paused = false
+  let last: boolean | null = null
+  const publish = () => {
+    const near = limit - top <= NEAR_END
+    if (near === last) return
+    last = near
+    report(near)
+  }
+  const clearPause = () => {
+    if (!paused) return
+    paused = false
+    el.ownerDocument.removeEventListener("selectionchange", resume)
+    el.ownerDocument.defaultView?.removeEventListener("blur", release)
+  }
+  const release = () => {
+    clearPause()
+    following = false
+    keyboardPin = false
+  }
+  let collapseFrame: number | undefined
+  const cancelCollapse = () => {
+    if (collapseFrame === undefined) return
+    cancelAnimationFrame(collapseFrame)
+    collapseFrame = undefined
+  }
+  // An expanded example grows down from the lines being read. Release the
+  // pin before the normal resize observer sees that increase.
+  const onCodeToggle = (event: MouseEvent) => {
+    const target = event.target
+    if (event.defaultPrevented || !(target instanceof HTMLButtonElement || target instanceof SVGElement)) return
+    const button = target instanceof HTMLButtonElement ? target : target.closest("button")
+    const card = button?.parentElement
+    if (button?.dataset.piPart !== "card-foot" || card?.dataset.piPart !== "code-block" || !content.contains(card)) return
+    cancelCollapse()
+    release()
+    if (button.getAttribute("aria-expanded") === "false") {
+      if (event.detail === 0 && el.ownerDocument.activeElement === button) {
+        // The toggle is moving offscreen. Let the arrow keys pan wide
+        // code, or keep keyboard navigation in the transcript for short lines.
+        card.querySelector("code")?.parentElement?.focus({ preventScroll: true })
+        if (el.ownerDocument.activeElement === button) el.focus({ preventScroll: true })
       }
-      scroller.addEventListener("scroll", onScroll, { passive: true })
-      k.off = () => {
-        ro.disconnect()
-        scroller.removeEventListener("scroll", onScroll)
-      }
-    },
-    [scrollRef, contentRef],
-  )
-  // Keyboard opened (PiPhonePage already yielded keyboard height in this commit, container shrunk, scrollTop untouched): decide whether to stick from pre-open gap
-  useLayoutEffect(() => {
-    const k = kb.current
-    const was = k.open
-    k.open = keyboardOpen
-    const el = k.el
-    if (!el) return
-    if (keyboardOpen && !was) {
-      k.stick = k.gap <= PI_KEYBOARD_STICK_PX
-      if (k.stick) {
-        el.scrollTop = el.scrollHeight
-        k.top = el.scrollTop
-      }
-    } else if (!keyboardOpen) {
-      k.stick = false
-      k.gap = gapOf(el)
+      return
     }
-  }, [keyboardOpen])
-  const toBottom = useCallback(
-    (jump?: boolean) => {
-      void scrollToBottom(instant || jump ? "instant" : "smooth")
+    // The browser may have clamped scrollTop or already moved the button
+    // into place by the next paint. Compensate only for the remaining shift.
+    const y = button.getBoundingClientRect().top
+    collapseFrame = requestAnimationFrame(() => {
+      collapseFrame = undefined
+      if (!active || !content.contains(button) || button.getAttribute("aria-expanded") !== "false") return
+      const difference = button.getBoundingClientRect().top - y
+      if (Math.abs(difference) > 1) el.scrollTop += difference
+      top = el.scrollTop
+      limit = bottom()
+      if (limit - top <= 1 && !hasSelection()) {
+        following = autoScroll
+        keyboardPin = keyboardOpen
+      }
+      publish()
+    })
+  }
+  const pin = () => {
+    if (Math.abs(top - limit) > 1) el.scrollTop = limit
+    top = el.scrollTop
+  }
+  // Briefly selecting the last line should not silently disable follow.
+  // Scrolling away, switching windows or falling behind the tail releases
+  // the pin, even if the browser later clears that selection.
+  const resume = () => {
+    if (!active || !paused || hasSelection()) return
+    const next = el.scrollTop
+    limit = bottom()
+    if (el.ownerDocument.hidden || next < top - 1 || limit - next > NEAR_END) release()
+    else clearPause()
+    top = next
+    if (following || keyboardPin) pin()
+    publish()
+  }
+  const onScroll = () => {
+    const next = el.scrollTop
+    const end = bottom()
+    const gap = end - next
+    if (next < top - 1 && gap > 1 && (top - next > Math.abs(end - limit) || hasSelection())) release()
+    else if (next > top + 1 && gap <= NEAR_END && !hasSelection()) {
+      following = autoScroll
+      keyboardPin = keyboardOpen
+    }
+    top = next
+    limit = end
+    // A scroll event queued by the last pin can run after another
+    // append but before its ResizeObserver. Don't publish a false detach.
+    if ((following || keyboardPin) && !paused && gap > 1 && !hasSelection()) pin()
+    publish()
+  }
+  const onWheel = (event: WheelEvent) => {
+    cancelCollapse()
+    if (event.deltaY >= 0 || (!following && !keyboardPin)) return
+    // Nested code, table or tool scrollers should get the first chance.
+    for (let node = event.target as HTMLElement | null; node && node !== el; node = node.parentElement) {
+      if (node.scrollTop > 0 && /^(auto|scroll)$/.test(getComputedStyle(node).overflowY)) return
+    }
+    if (limit > 0) release()
+  }
+  const resize = new ResizeObserver(() => {
+    if (!active) return
+    const selected = hasSelection()
+    limit = bottom()
+    const next = el.scrollTop
+    if ((following || keyboardPin) && selected) {
+      if (limit - next > NEAR_END || next < top - 1 || el.ownerDocument.hidden) release()
+      else if (!paused) {
+        paused = true
+        el.ownerDocument.addEventListener("selectionchange", resume)
+        el.ownerDocument.defaultView?.addEventListener("blur", release)
+      }
+    }
+    top = next
+    if (!paused && (following || keyboardPin)) pin()
+    publish()
+  })
+  resize.observe(el)
+  resize.observe(content)
+  el.addEventListener("scroll", onScroll, { passive: true })
+  el.addEventListener("wheel", onWheel, { passive: true })
+  el.addEventListener("click", onCodeToggle, true)
+  publish()
+  return {
+    release,
+    beforeAppend() {
+      if ((!following && !keyboardPin) || paused) return
+      const next = el.scrollTop
+      if (next >= top - 1) return
+      // An earlier section can shrink, clamping the browser's scrollTop,
+      // and grow again on the next stream commit before either observer
+      // runs. Only accept the clamp if we are still at the exact bottom.
+      const end = bottom()
+      if (end - next <= 1) {
+        limit = end
+        top = next
+      } else if (Math.abs(end - limit) <= 1) {
+        // A person moved up while the height was still unchanged. The
+        // following append must not consume that movement as a reflow.
+        release()
+      }
     },
-    [scrollToBottom, instant],
-  )
-  return { attach, atBottom: isAtBottom, scrollToBottom: toBottom, release: stopScroll }
+    update(next: Preferences) {
+      if (autoScroll !== next.autoScroll) {
+        clearPause()
+        autoScroll = next.autoScroll
+        following = autoScroll && limit - top <= NEAR_END
+      }
+      if (keyboardOpen === next.keyboardOpen) return
+      keyboardOpen = next.keyboardOpen
+      keyboardPin = keyboardOpen && limit - top <= PI_KEYBOARD_STICK_PX && !hasSelection()
+      if (keyboardPin) {
+        limit = bottom()
+        pin()
+        publish()
+      }
+    },
+    jump(instant: boolean) {
+      cancelCollapse()
+      clearPause()
+      following = autoScroll
+      keyboardPin = keyboardOpen
+      limit = bottom()
+      top = el.scrollTop
+      // A long animation through thousands of offscreen paragraphs would
+      // force the renderer to parse them all before reaching the answer.
+      if (!instant && limit - top < 2 * el.clientHeight) el.scrollTo({ top: limit, behavior: "smooth" })
+      else pin()
+      publish()
+    },
+    dispose() {
+      active = false
+      cancelCollapse()
+      clearPause()
+      resize.disconnect()
+      el.removeEventListener("scroll", onScroll)
+      el.removeEventListener("wheel", onWheel)
+      el.removeEventListener("click", onCodeToggle, true)
+    },
+  }
+}
+
+/** Each transcript has one scroller, one resize observer and one owner of its bottom pin. */
+export function usePiStickToBottom(autoScroll: boolean): PiStickToBottom {
+  const { scrollBehavior } = usePiMotion()
+  const { keyboardOpen } = usePiFrame()
+  const [atBottom, setAtBottom] = useState(true)
+  const settings = useRef({ keyboardOpen, autoScroll })
+  const handle = useRef<ReturnType<typeof followTranscript> | null>(null)
+  useLayoutEffect(() => {
+    settings.current = { keyboardOpen, autoScroll }
+    handle.current?.update(settings.current)
+  }, [keyboardOpen, autoScroll])
+  const attach = useCallback((scroller: HTMLElement | null, content: HTMLElement | null) => {
+    handle.current?.dispose()
+    handle.current = scroller && content ? followTranscript(scroller, content, settings.current, setAtBottom) : null
+  }, [])
+  const release = useCallback(() => handle.current?.release(), [])
+  const beforeAppend = useCallback(() => handle.current?.beforeAppend(), [])
+  const scrollToBottom = useCallback((instant?: boolean) => {
+    handle.current?.jump(Boolean(instant) || scrollBehavior === "auto")
+  }, [scrollBehavior])
+  return { attach, atBottom, scrollToBottom, release, beforeAppend }
 }

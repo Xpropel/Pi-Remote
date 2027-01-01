@@ -1,4 +1,6 @@
-import type { PromptSelection } from "./initialPrompt.ts"
+import { isCid } from "./protocol.ts"
+import type { PromptSelection, PromptIntent } from "./initialPrompt.ts"
+import { historyPrefix, historySuffix, previewHistoryMessage } from "./messagePreview.generated.ts"
 import type { RemoteQueueItem } from "./remoteQueue"
 import { toolRenderConfigFor } from "../chat/tools/toolConfigs.ts"
 import { t, tpl } from "../i18n/index.ts"
@@ -83,6 +85,8 @@ export type Block =
   | { kind: "thinking"; text: string }
   | {
       kind: "tool"
+      /** Remote preview. Never interpret clipped arguments as a complete command. */
+      truncated?: true
       id: string
       name: string
       argsText: string
@@ -191,13 +195,13 @@ export type Usage = {
   cost?: { total?: number }
 }
 
-/** Delivery progress of an optimistic bubble (v4 keyed by cid, DOC/71 §3): sending -> echoed (extension received) -> delivered (entered pi). Errors set `failed`.
- *  awaiting (B-3/B-2 round 2): device accepted the message, still queued ahead of pi
- *  (command reply disposition=queued, or viewer in a crypto-required room with no event channel) -- never pretend it is still "sending". */
+/** A request or echo confirms only workstation acceptance, never delivery
+ * to Pi. Only its matching terminal receipt can settle this message. */
 export type SendStatus = "sending" | "awaiting" | "echoed" | "delivered"
 
 export type UserItem = {
   kind: "user"
+  truncated?: true
   key: string
   text: string
   images: ImagePart[]
@@ -211,6 +215,7 @@ export type UserItem = {
   from?: "local" | "remote"
   cid?: string
   expectedSelection?: PromptSelection
+  intent?: PromptIntent
   status?: SendStatus
   /** View-layer mark (F4): this bubble is a remote-queue entry still waiting
    *  to be injected; queueId is that entry's id. The reducer never sets
@@ -223,6 +228,9 @@ export type Item =
   | UserItem
   | {
       kind: "assistant"
+      truncated?: true
+      /** A result arrived before its assistant message. Merge by id within this turn. */
+      standaloneTool?: true
       key: string
       blocks: Block[]
       model?: string
@@ -238,9 +246,9 @@ export type Item =
       durationMs?: number
       timestamp?: number
     }
-  | { kind: "summary"; key: string; title: string; text: string; timestamp?: number }
-  | { kind: "bash"; key: string; command: string; output: string; label: string; timestamp?: number }
-  | { kind: "custom"; key: string; label: string; text: string; timestamp?: number }
+  | { kind: "summary"; key: string; title: string; text: string; timestamp?: number; truncated?: true }
+  | { kind: "bash"; key: string; command: string; output: string; label: string; timestamp?: number; truncated?: true }
+  | { kind: "custom"; key: string; label: string; text: string; timestamp?: number; truncated?: true }
 
 export type ItemGroupRole = "user" | "assistant" | "system"
 
@@ -336,6 +344,8 @@ export function formatDivider(timestamp: number, now = Date.now()): string {
 
 export type AgentMessage = {
   role?: string
+  /** Individual message preview, independent of history pagination. */
+  truncated?: boolean
   content?: unknown
   model?: string
   usage?: Usage
@@ -357,6 +367,7 @@ export type AgentMessage = {
 }
 
 type ToolPatch = {
+  truncated?: true
   name?: string
   input?: Record<string, unknown>
   argsText?: string
@@ -385,26 +396,11 @@ export type Transcript = {
 /** Track estimated byte size alongside the state object without adding fields to the public Transcript shape (fixtures use old literals). */
 const stateBytes = new WeakMap<Transcript, number>()
 
-/*
- * Backfill ledger (R2-5 / round 2 review B-6): attached to state via WeakMap like byte accounting.
- * head = how many leading items came from prepended backfill pages; trimmed = cumulative prepended items dropped
- * from the head by trimTranscript. prepend increments head, trim decreases head and increases trimmed;
- * useRelay watches trimmed growth to invalidate the cursor past that segment and re-fetch cleanly without silent gaps.
- */
-type BackfillMark = { head: number; trimmed: number }
-const stateBackfill = new WeakMap<Transcript, BackfillMark>()
-
-function backfillOf(state: Transcript): BackfillMark {
-  return stateBackfill.get(state) ?? { head: 0, trimmed: 0 }
-}
-
-function setBackfill(state: Transcript, mark: BackfillMark): void {
-  stateBackfill.set(state, mark)
-}
-
-/** Read-only backfill ledger accessor (for useRelay trim seam and tests): head = current leading backfilled count, trimmed = cumulative trimmed count. */
-export function backfillInfoOf(state: Transcript): BackfillMark {
-  return { ...backfillOf(state) }
+/** Absolute offset of the live buffer, including items evicted at
+ * snapshot time. A reading page never changes that offset. */
+const stateDrops = new WeakMap<Transcript, number>()
+export function historyDroppedOf(state: Transcript): number {
+  return stateDrops.get(state) ?? 0
 }
 
 export const emptyTranscript = (): Transcript => {
@@ -416,7 +412,6 @@ export const emptyTranscript = (): Transcript => {
     pendingTools: {},
   }
   stateBytes.set(state, 0)
-  setBackfill(state, { head: 0, trimmed: 0 })
   return state
 }
 
@@ -429,24 +424,22 @@ export type AssistantEvent = {
   /** Some relay/event sources put the tool id in toolCallId (toolcall_delta often carries only contentIndex) */
   toolCallId?: string
   toolName?: string
-  toolCall?: { id?: string; name?: string; arguments?: unknown }
+  toolCall?: { id?: string; name?: string; arguments?: unknown; truncated?: boolean }
   error?: string
   reason?: string
 }
 
 export type TranscriptAction =
   | { type: "reset" }
-  | { type: "snapshot"; messages: AgentMessage[] }
+  | { type: "snapshot"; messages: AgentMessage[]; carryLocal?: true; settled?: ReadonlySet<string> }
   /** Incremental snapshot (reconnect / extension tail catch-up): append settled messages in order */
-  | { type: "append"; messages: AgentMessage[] }
-  /** History backfill (R2-5): prepend an older slice of settled messages; cursor/anchor defined in relay/history.ts */
-  | { type: "prepend"; messages: AgentMessage[] }
-  | { type: "message-preview"; message: AgentMessage }
+  | { type: "append"; messages: AgentMessage[]; settled?: ReadonlySet<string> }
+  | { type: "message-preview"; message: AgentMessage; resume?: true }
   | { type: "message-start"; message: AgentMessage }
   | { type: "message-update"; event: AssistantEvent }
   /** useRelay batches streaming events within 50ms so items is copied once instead of per delta */
   | { type: "message-update-batch"; events: AssistantEvent[] }
-  | { type: "message-end"; message: AgentMessage }
+  | { type: "message-end"; message: AgentMessage; cid?: string }
   | { type: "tool"; id: string; patch: ToolPatch }
   | { type: "bash-delta"; delta: string }
   /**
@@ -454,8 +447,8 @@ export type TranscriptAction =
    * equivalent to applying individual bash-delta actions in order.
    */
   | { type: "bash-delta-batch"; deltas: string[] }
-  /** Match by cid when relay supports msg.cid; else fall back to text matching. images only appear on local optimistic bubbles */
-  | { type: "echo"; outboxOrigin?: boolean; text: string; cid?: string; images?: ImagePart[]; expectedSelection?: PromptSelection }
+  /** An optimistic bubble is only created with a valid correlation id. */
+  | { type: "echo"; outboxOrigin?: boolean; text: string; cid: string; images?: ImagePart[]; expectedSelection?: PromptSelection; intent?: PromptIntent }
   | { type: "remote"; text: string; cid?: string }
   | { type: "remote-failed"; text: string; error: string; cid?: string }
   /** Extension confirmed this message actually entered pi */
@@ -478,21 +471,18 @@ export type TranscriptAction =
 const ECHO_WINDOW = 50
 
 /*
- * Long-session state caps. Renderer mounts 300 items at a time (TRANSCRIPT_PAGE in parts.tsx);
- * 10k items ~= 33 screens, with full older history still in pi's local session file.
- * Kept at 10k to stay compatible with the existing 10k-message snapshot contract test.
+ * The hot buffer stores recent updates. Older pages belong to the
+ * reader, so they cannot force live turns out or delay new arrivals.
  * Byte cap prevents huge tool output / images from exhausting browser memory (~2 bytes/char for UTF-16 base64).
  */
 export const TRANSCRIPT_MAX_ITEMS = 10_000
 export const TRANSCRIPT_MAX_BYTES = 8 * 1024 * 1024
-/*
- * Extra headroom for backfill (prepend) (UI perf M-4): each "Load earlier" click prepends a page,
- * and prepend skips the normal trim (which would immediately drop what was just loaded). Without a hard ceiling,
- * repeated clicks could grow memory unboundedly. Above TRANSCRIPT_BACKFILL_MAX_*, trimTranscript evicts from the head
- * while recording trimmed count so useRelay invalidates the cursor and evicted pages remain re-fetchable.
- */
-export const TRANSCRIPT_BACKFILL_MAX_ITEMS = TRANSCRIPT_MAX_ITEMS + 3_000
-export const TRANSCRIPT_BACKFILL_MAX_BYTES = TRANSCRIPT_MAX_BYTES + 4 * 1024 * 1024
+
+// message_end is authoritative. One long draft must never evict the rest
+// of the conversation before the computer can send that final message.
+export const LIVE_TEXT_MAX_CHARS = 512 * 1024
+const LIVE_HEAD = 192 * 1024
+const LIVE_TAIL = 64 * 1024
 /**
  * Per-item cap for live bash output (chars, keeping tail = newest output, UI perf M-3).
  * bash items are protected as "live" in trimTranscript, so an uncapped bash output would bypass the global byte cap forever.
@@ -501,7 +491,7 @@ export const BASH_OUTPUT_MAX_CHARS = 200_000
 
 /** Keep only the tail (newest lines) of bash output, bounded to BASH_OUTPUT_MAX_CHARS */
 export function bashOutputTail(output: string): string {
-  return output.length > BASH_OUTPUT_MAX_CHARS ? output.slice(output.length - BASH_OUTPUT_MAX_CHARS) : output
+  return historySuffix(output, BASH_OUTPUT_MAX_CHARS)
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -573,7 +563,7 @@ function toolTasksOf(candidates: Record<string, unknown>[]): ToolTaskEntry[] | u
 
 /** Short human-readable summary for generic details values; objects/arrays report size only without expanding. */
 function detailValueSummary(value: unknown): string {
-  if (typeof value === "string") return value.length > DETAIL_VALUE_LIMIT ? `${value.slice(0, DETAIL_VALUE_LIMIT)}…` : value
+  if (typeof value === "string") return value.length > DETAIL_VALUE_LIMIT ? `${historyPrefix(value, DETAIL_VALUE_LIMIT)}…` : value
   if (typeof value === "number" || typeof value === "boolean") return String(value)
   if (value === null) return "null"
   if (Array.isArray(value)) return tpl`${value.length} items total`
@@ -681,9 +671,8 @@ function toolDisplayFieldsOf(message: AgentMessage, outputText: string): ToolDis
       if (typeof patch !== "string" || !patch) continue
       if (patch.length > TOOL_PATCH_MAX_CHARS) {
         // Cut after the last complete newline so no partial line renders as code
-        const cut = patch.slice(0, TOOL_PATCH_MAX_CHARS)
-        const end = cut.lastIndexOf("\n")
-        fields.patch = end > 0 ? cut.slice(0, end + 1) : cut
+        const end = patch.lastIndexOf("\n", TOOL_PATCH_MAX_CHARS - 1)
+        fields.patch = historyPrefix(patch, end > 0 ? end + 1 : TOOL_PATCH_MAX_CHARS)
         fields.patchTruncated = true
       } else {
         fields.patch = patch
@@ -797,24 +786,35 @@ function stringBytes(value: unknown): number {
   return typeof value === "string" ? value.length * 2 : 0
 }
 
-/** Cache tool input size estimates per object to avoid re-walking unchanged args across streaming deltas */
-const inputByteEstimates = new WeakMap<object, number>()
+// Tool inputs and promoted lists are immutable. Only the root estimate is
+// cached so its value never depends on how deeply the input was nested.
+const structuredBytes = new WeakMap<object, number>()
 
-function estimateInputBytes(value: unknown, depth = 0): number {
-  if (typeof value === "string") return value.length * 2
-  if (typeof value === "number") return 8
-  if (typeof value === "boolean") return 4
-  if (!value || typeof value !== "object") return 0
-  const cached = inputByteEstimates.get(value)
+function estimateDataBytes(root: object): number {
+  const cached = structuredBytes.get(root)
   if (cached !== undefined) return cached
-  if (depth > 6) return BLOCK_OVERHEAD_BYTES
-  let bytes = BLOCK_OVERHEAD_BYTES
-  if (Array.isArray(value)) {
-    for (const item of value) bytes += estimateInputBytes(item, depth + 1)
-  } else {
-    for (const [key, item] of Object.entries(value)) bytes += key.length * 2 + estimateInputBytes(item, depth + 1)
+  let bytes = 0
+  const objects = new Set([root])
+  function count(value: unknown) {
+    if (typeof value === "string") bytes += value.length * 2
+    else if (typeof value === "number") bytes += 8
+    else if (typeof value === "boolean") bytes += 4
+    else if (value && typeof value === "object") objects.add(value)
   }
-  inputByteEstimates.set(value, bytes)
+  // Set iteration also visits newly discovered children, with no stack
+  // recursion or arbitrary depth limit for structured tool arguments.
+  for (const value of objects) {
+    bytes += BLOCK_OVERHEAD_BYTES
+    if (Array.isArray(value)) {
+      for (const item of value) count(item)
+    } else {
+      for (const [key, item] of Object.entries(value)) {
+        bytes += key.length * 2
+        count(item)
+      }
+    }
+  }
+  structuredBytes.set(root, bytes)
   return bytes
 }
 
@@ -823,7 +823,8 @@ export function estimateItemBytes(item: Item): number {
   let bytes = ITEM_OVERHEAD_BYTES
   if (item.kind === "user") {
     bytes += stringBytes(item.key) + stringBytes(item.text) + stringBytes(item.echo) + stringBytes(item.failed) + stringBytes(item.cid)
-    for (const image of item.images || []) bytes += BLOCK_OVERHEAD_BYTES + stringBytes(image.data) + stringBytes(image.mimeType)
+    if (item.expectedSelection) bytes += estimateDataBytes(item.expectedSelection)
+    for (const image of item.images || []) bytes += BLOCK_OVERHEAD_BYTES + stringBytes(image.data) + stringBytes(image.mimeType) + stringBytes(image.entryId)
     return bytes
   }
   if (item.kind === "assistant") {
@@ -840,9 +841,12 @@ export function estimateItemBytes(item: Item): number {
         stringBytes(block.argsText) +
         stringBytes(block.outputText) +
         stringBytes(block.errorText) +
+        stringBytes(block.stderr) +
         stringBytes(block.patch)
-      if (block.input) bytes += estimateInputBytes(block.input)
-      for (const image of block.images || []) bytes += BLOCK_OVERHEAD_BYTES + stringBytes(image.data) + stringBytes(image.mimeType)
+      if (block.input) bytes += estimateDataBytes(block.input)
+      if (block.tasks) bytes += estimateDataBytes(block.tasks)
+      if (block.detailEntries) bytes += estimateDataBytes(block.detailEntries)
+      for (const image of block.images || []) bytes += BLOCK_OVERHEAD_BYTES + stringBytes(image.data) + stringBytes(image.mimeType) + stringBytes(image.entryId)
     }
     return bytes
   }
@@ -868,16 +872,47 @@ function setEstimatedBytes(state: Transcript, bytes: number): void {
 function draftOf(state: Transcript): Draft {
   const d: Draft = { ...state, items: state.items.slice() }
   setEstimatedBytes(d, estimatedBytesOf(state))
-  setBackfill(d, { ...backfillOf(state) })
+  stateDrops.set(d, historyDroppedOf(state))
   return d
 }
 
+/** Preserve each slot, including empty ones, for later contentIndex updates.
+ * Trim across the whole draft so many medium blocks cannot evade the cap. */
+function boundDraft(item: Item): Item {
+  return item.kind === "assistant" && item.live ? boundLive(item) : item
+}
+
+function liveChars(blocks: Block[]): number {
+  let size = 0
+  for (const block of blocks) if (block.kind !== "tool") size += block.text.length
+  return size
+}
+
+function boundLive(item: Extract<Item, { kind: "assistant" }>, size = liveChars(item.blocks)) {
+  if (size <= LIVE_TEXT_MAX_CHARS) return item
+  const tail = size - LIVE_TAIL
+  let offset = 0
+  const blocks = item.blocks.map(block => {
+    if (block.kind === "tool") return block
+    const start = offset
+    offset += block.text.length
+    if (offset <= LIVE_HEAD || start >= tail) return block
+    const first = historyPrefix(block.text, LIVE_HEAD - start)
+    const last = historySuffix(block.text, offset - tail)
+    const marker = start <= LIVE_HEAD ? "\n…\n" : ""
+    return { ...block, text: first + marker + last }
+  })
+  return { ...item, blocks, truncated: true as const }
+}
+
 function addItem(d: Draft, item: Item): void {
+  item = boundDraft(item)
   d.items.push(item)
   setEstimatedBytes(d, estimatedBytesOf(d) + estimateItemBytes(item))
 }
 
 function setItem(d: Draft, at: number, item: Item): void {
+  item = boundDraft(item)
   const previous: Item | undefined = d.items[at]
   d.items[at] = item
   setEstimatedBytes(d, estimatedBytesOf(d) - (previous ? estimateItemBytes(previous) : 0) + estimateItemBytes(item))
@@ -900,59 +935,25 @@ function indexOfKey(items: Item[], key: string | null): number {
   return -1
 }
 
-/*
- * Trim from the head down to item/byte caps while preserving the tail (newest messages, live item, active bash output)
- * and dropping pendingTools for evicted tool cards so stale patches never resurrect.
- * Runs only at the end of an action; O(1) check during streaming deltas via incremental WeakMap totals.
- * Caps are configurable so prepend backfill can use a higher ceiling (UI perf M-4).
- */
-function trimTranscript(d: Draft, itemsMax: number = TRANSCRIPT_MAX_ITEMS, bytesMax: number = TRANSCRIPT_MAX_BYTES): void {
+/** Keep the newest rows, including both active writers. Pending patches
+ * belong to the live reply, never to an evicted row with the same tool ID. */
+function trimTranscript(d: Draft): void {
   const items = d.items
-  if (!items.length) return
-  // Both the live bubble and active bash output may sit before the tail (e.g. !cmd before a streaming reply): protect the earlier one
-  let protectedAt = Number.POSITIVE_INFINITY
+  let bytes = estimatedBytesOf(d)
+  if (items.length <= TRANSCRIPT_MAX_ITEMS && bytes <= TRANSCRIPT_MAX_BYTES) return
+  // Keep at least the last item even when it exceeds the page budget.
+  let stop = items.length - 1
   for (const at of [indexOfKey(items, d.liveKey), indexOfKey(items, d.bashKey)]) {
-    if (at >= 0 && at < protectedAt) protectedAt = at
+    if (at >= 0) stop = Math.min(stop, at)
   }
-  if (protectedAt === 0) return
-  const total = estimatedBytesOf(d)
-  let remove = Math.max(0, items.length - itemsMax)
-  if (total > bytesMax) {
-    let remaining = total
-    let k = 0
-    // Always keep at least the last item and never cross live/bash (no choice if a single image/output exceeds cap)
-    while (k < items.length - 1 && k < protectedAt && remaining > bytesMax) {
-      remaining -= estimateItemBytes(items[k])
-      k += 1
-    }
-    if (k > remove) remove = k
+  let removed = 0
+  while (removed < stop && (items.length - removed > TRANSCRIPT_MAX_ITEMS || bytes > TRANSCRIPT_MAX_BYTES)) {
+    bytes -= estimateItemBytes(items[removed++])
   }
-  if (remove > protectedAt) remove = protectedAt
-  if (remove <= 0) return
-  if (remove >= items.length) remove = items.length - 1
-
-  let removedBytes = 0
-  let pending: Record<string, ToolPatch> | null = null
-  for (let k = 0; k < remove; k += 1) {
-    const item = items[k]
-    removedBytes += estimateItemBytes(item)
-    if (item.kind !== "assistant") continue
-    for (const block of item.blocks) {
-      if (block.kind !== "tool" || !block.id || !(block.id in d.pendingTools)) continue
-      pending = pending || { ...d.pendingTools }
-      delete pending[block.id]
-    }
-  }
-  if (pending) d.pendingTools = pending
-  items.splice(0, remove)
-  setEstimatedBytes(d, total - removedBytes)
-  // Backfill ledger: record how many removed leading items belonged to backfill pages (round 2 review B-6)
-  // so useRelay invalidates the cursor past that segment and keeps it re-fetchable with no silent gap.
-  const mark = backfillOf(d)
-  if (mark.head > 0) {
-    const eaten = Math.min(remove, mark.head)
-    if (eaten > 0) setBackfill(d, { head: mark.head - eaten, trimmed: mark.trimmed + eaten })
-  }
+  if (!removed) return
+  items.splice(0, removed)
+  setEstimatedBytes(d, bytes)
+  stateDrops.set(d, historyDroppedOf(d) + removed)
 }
 
 /** Scan all items from the tail for a cid (long-queued messages may have been pushed behind dozens of tool cards) */
@@ -964,8 +965,41 @@ function indexOfCid(items: Item[], cid: string): number {
   return -1
 }
 
-function echoedStatus(item: UserItem): SendStatus {
-  return item.status === "delivered" ? "delivered" : "echoed"
+/** A late echo cannot clear an earlier delivery failure or cancellation. */
+function remoteEcho(item: UserItem): UserItem {
+  if (item.status === "delivered" || item.failed) return item
+  return { ...item, remote: true, from: item.from ?? "remote", status: "echoed" }
+}
+
+/** Rebuilding a mirror must not lose the original text, images or retry
+ * choices of a pending send. Never combine by text: another tab may have
+ * sent the same words. Scope and revision are checked by the caller. */
+function keepLocalSends(d: Draft, previous: Item[], settled?: ReadonlySet<string>) {
+  const local = previous.filter((item): item is UserItem => item.kind === "user" && item.from === "local" &&
+    isCid(item.cid) && item.echo !== undefined && item.status !== "delivered" && !settled?.has(item.cid))
+  if (!local.length) return
+  const positions = new Map<string, number>()
+  d.items.forEach((item, index) => {
+    if (item.kind === "user" && item.cid) positions.set(item.cid, index)
+  })
+  for (const item of local) {
+    const at = positions.get(item.cid!)
+    const found = at === undefined ? null : d.items[at]
+    if (at !== undefined && found?.kind === "user") {
+      if (found.status === "delivered") continue
+      setItem(d, at, { ...remoteEcho(item), timestamp: found.timestamp, key: found.key })
+    } else {
+      addItem(d, { ...item, key: issueKey(d, "e") })
+    }
+  }
+}
+
+function liveBlock(block: unknown): boolean {
+  if (!isRecord(block)) return false
+  if (block.type === "text") return typeof block.text === "string"
+  if (block.type === "thinking") return block.redacted === true || typeof block.thinking === "string"
+  return block.type === "toolCall" && typeof block.id === "string" && typeof block.name === "string" &&
+    (block.arguments === undefined || isRecord(block.arguments))
 }
 
 /** Assistant content -> renderable blocks; scans at most SNAPSHOT_CONTENT_BLOCKS_MAX blocks. */
@@ -981,13 +1015,15 @@ function blocksFromContent(content: unknown, pending: Record<string, ToolPatch>)
       blocks.push({ kind: "thinking", text: raw.redacted ? "" : typeof raw.thinking === "string" ? raw.thinking : "" })
     } else if (raw.type === "toolCall") {
       const id = typeof raw.id === "string" ? raw.id : ""
-      const saved = id ? pending[id] : undefined
-      const input = isRecord(raw.arguments) ? raw.arguments : saved?.input
+      const saved = id && Object.hasOwn(pending, id) ? pending[id] : undefined
+      const clipped = raw.truncated === true
+      const input = clipped ? undefined : isRecord(raw.arguments) ? raw.arguments : saved?.input
       blocks.push({
         kind: "tool",
+        ...((clipped || saved?.truncated) && { truncated: true }),
         id,
         name: (typeof raw.name === "string" && raw.name) || saved?.name || "",
-        argsText: saved?.argsText || "",
+        argsText: clipped ? "" : saved?.argsText || "",
         input,
         outputText: saved?.outputText || "",
         images: saved?.images,
@@ -1007,11 +1043,53 @@ function blocksFromContent(content: unknown, pending: Record<string, ToolPatch>)
   return blocks
 }
 
+function previewOnly(message: AgentMessage) {
+  if (message.truncated === true) return true
+  const blocks = message.content
+  if (!Array.isArray(blocks) || blocks.length <= SNAPSHOT_IMAGES_MAX) return false
+  if (blocks.length > SNAPSHOT_CONTENT_BLOCKS_MAX) return true
+  let images = 0
+  return blocks.some(block => isRecord(block) && block.type === "image" && ++images > SNAPSHOT_IMAGES_MAX)
+}
+
+// Tool IDs may repeat on the next request. An optimistic or failed send
+// can still sit below the running reply and must not split that turn.
+function committedPrompt(item: Item): boolean {
+  return item.kind === "user" && item.echo === undefined && !item.failed
+}
+
+/** Tool execution and the assistant's committed message can arrive in either order. */
+function takeStandaloneTools(d: Draft, content: unknown) {
+  if (!Array.isArray(content)) return
+  let ids: Set<string> | undefined
+  for (let i = 0; i < Math.min(content.length, SNAPSHOT_CONTENT_BLOCKS_MAX); i++) {
+    const block = content[i]
+    if (isRecord(block) && block.type === "toolCall" && typeof block.id === "string" && block.id) {
+      ids ??= new Set()
+      ids.add(block.id)
+    }
+  }
+  if (!ids) return
+  const found: [string, ToolPatch][] = []
+  const stop = Math.max(0, d.items.length - ECHO_WINDOW)
+  for (let i = d.items.length - 1; i >= stop && ids.size; i--) {
+    const item = d.items[i]
+    if (committedPrompt(item)) break
+    if (item.kind !== "assistant" || !item.standaloneTool) continue
+    const block = item.blocks[0]
+    if (block?.kind !== "tool" || !ids.delete(block.id)) continue
+    found.push([block.id, block])
+    removeItemAt(d, i)
+  }
+  if (found.length) d.pendingTools = { ...d.pendingTools, ...Object.fromEntries(found) }
+}
+
 function assistantItem(pending: Record<string, ToolPatch>, message: AgentMessage, key: string, live: boolean): Item {
   const timestamp = stampOf(message.timestamp)
   const durationMs = durationOf(message.durationMs)
   return {
     kind: "assistant",
+    ...(previewOnly(message) && { truncated: true }),
     key,
     blocks: blocksFromContent(message.content, pending),
     model: typeof message.model === "string" ? message.model : undefined,
@@ -1027,70 +1105,74 @@ function assistantItem(pending: Record<string, ToolPatch>, message: AgentMessage
   }
 }
 
-function appendSettled(d: Draft, message: AgentMessage): void {
-  if (!message || message.role === "system") return
-  if (message.role === "custom" && message.display === false) return
+function settleLive(d: Draft) {
+  const at = indexOfKey(d.items, d.liveKey)
+  const item = d.items[at]
+  if (item?.kind === "assistant" && item.live) setItem(d, at, { ...item, live: false })
+  d.liveKey = null
+  d.pendingTools = {}
+}
+
+function appendSettled(d: Draft, source: AgentMessage, event?: { cid?: string }): void {
+  if (!source || source.role === "system") return
+  if (source.role === "custom" && source.display === false) return
+  // Stored records (including decrypted migrations) can contain the full
+  // original. Project before adding their bytes to the reading window so
+  // one oversized response cannot evict itself or its neighbors. Pending
+  // drafts have their own slot-preserving limit for indexed live updates.
+  const message: AgentMessage = source.role === "assistant" && source.stopReason === "pending"
+    ? source : previewHistoryMessage(source)
   const items = d.items
+  const preview = message.role !== "assistant" && previewOnly(message) ? { truncated: true as const } : undefined
   if (message.role === "user") {
     const raw = textOf(message.content)
     const text = raw.trim()
     const images = imagesOf(message.content)
     const timestamp = stampOf(message.timestamp)
-    let remote = message.remote === true
-    const cid = remote && typeof message.cid === "string" ? message.cid : ""
-    if (cid) {
-      // Unreplaced remote echo stored in relay (v4 with cid): merge into matching optimistic bubble,
-      // or insert as echoed bubble until pi's user message replaces it
+    const remote = !event && source.remote === true
+    const cid = event ? isCid(event.cid) ? event.cid : undefined : remote && isCid(source.cid) ? source.cid : undefined
+    if (cid && remote) {
+      // A snapshot can still contain a pending remote echo.
       const at = indexOfCid(items, cid)
       const item = at >= 0 ? items[at] : undefined
       if (item && item.kind === "user") {
-        setItem(d, at, { ...item, remote: true, failed: undefined, deliveryUnknown: undefined, status: echoedStatus(item), timestamp: item.timestamp ?? timestamp })
+        setItem(d, at, { ...remoteEcho(item), timestamp: item.timestamp ?? timestamp })
         return
       }
-      addItem(d, { kind: "user", key: issueKey(d, "r"), text: raw, images, echo: text, remote: true, from: "remote", cid, status: "echoed", timestamp })
+      addItem(d, { kind: "user", key: issueKey(d, "r"), text: raw, images, echo: text, remote: true, from: "remote", cid, status: "echoed", timestamp, ...preview })
       return
     }
-    // pi's user message replaces a matching optimistic bubble FIFO (excluding failed ones, DOC/71 §3).
-    // Check `echo !== undefined` instead of truthiness: image-only bubbles have echo === "" and would otherwise never be replaced
-    for (let k = Math.max(0, items.length - ECHO_WINDOW); k < items.length; k += 1) {
-      const item = items[k]
-      if (item.kind === "user" && item.echo !== undefined && !item.failed && item.echo.trim() === text) {
-        if (item.remote) remote = true
-        removeItemAt(d, k)
-        break
-      }
+    // Only the live event has an authorized id for a committed Pi entry.
+    // A snapshot or an unverified event must never guess by prompt text.
+    if (cid) {
+      const at = indexOfCid(items, cid)
+      if (at >= 0) removeItemAt(d, at)
     }
-    const last = items[items.length - 1]
-    // Merge only legacy snapshot remote records (no echo); never merge optimistic bubbles (failed or other cid)
-    if (
-      last &&
-      last.kind === "user" &&
-      !last.echo &&
-      last.images.length === 0 &&
-      images.length === 0 &&
-      last.text.trim() === text &&
-      !!last.remote !== remote
-    ) {
-      setItem(d, items.length - 1, { kind: "user", key: last.key, text: raw || last.text, images, remote: true, timestamp: timestamp ?? last.timestamp })
-      return
-    }
-    addItem(d, { kind: "user", key: issueKey(d, "u"), text: raw, images, remote: remote || undefined, timestamp })
+    // A gap replay may start at the next prompt. Its answer must not
+    // overwrite a partial reply above this new turn.
+    settleLive(d)
+    addItem(d, { kind: "user", key: issueKey(d, "u"), text: raw, images, remote: remote || !!cid || undefined,
+      ...(cid ? { cid, status: "delivered" as const } : {}), timestamp, ...preview })
     return
   }
   if (message.role === "assistant") {
+    takeStandaloneTools(d, message.content)
     const at = indexOfKey(items, d.liveKey)
+    const pending = d.pendingTools
     d.liveKey = null
+    d.pendingTools = {}
     if (at >= 0) {
-      setItem(d, at, assistantItem(d.pendingTools, message, items[at].key, false))
+      setItem(d, at, assistantItem(pending, message, items[at].key, false))
       return
     }
-    addItem(d, assistantItem(d.pendingTools, message, issueKey(d, "a"), false))
+    addItem(d, assistantItem(pending, message, issueKey(d, "a"), false))
     return
   }
   if (message.role === "toolResult") {
     const outputText = textOf(message.content)
     const display = toolDisplayFieldsOf(message, outputText)
     patchTool(d, message.toolCallId || "", {
+      ...preview,
       name: message.toolName,
       outputText,
       images: imagesOf(message.content),
@@ -1118,15 +1200,16 @@ function appendSettled(d: Draft, message: AgentMessage): void {
     const at = d.bashKey ? indexOfKey(items, d.bashKey) : -1
     d.bashKey = null
     if (at >= 0 && items[at].kind === "bash") {
-      setItem(d, at, { kind: "bash", key: items[at].key, command, output, label, timestamp: items[at].timestamp ?? stampOf(message.timestamp) })
+      setItem(d, at, { kind: "bash", key: items[at].key, command, output, label, timestamp: items[at].timestamp ?? stampOf(message.timestamp), ...preview })
       return
     }
-    addItem(d, { kind: "bash", key: issueKey(d, "b"), command, output, label, timestamp: stampOf(message.timestamp) })
+    addItem(d, { kind: "bash", key: issueKey(d, "b"), command, output, label, timestamp: stampOf(message.timestamp), ...preview })
     return
   }
   if (message.role === "branchSummary" || message.role === "compactionSummary") {
     addItem(d, {
       kind: "summary",
+      ...preview,
       key: issueKey(d, "s"),
       title: message.role === "compactionSummary" ? t("Earlier conversation collapsed") : t("Branch summary"),
       text: message.summary || "",
@@ -1137,6 +1220,7 @@ function appendSettled(d: Draft, message: AgentMessage): void {
   if (message.role === "custom") {
     addItem(d, {
       kind: "custom",
+      ...preview,
       key: issueKey(d, "c"),
       label: message.customType === "remote-bash" ? t("Command output") : message.customType || "custom",
       text: textOf(message.content),
@@ -1146,46 +1230,47 @@ function appendSettled(d: Draft, message: AgentMessage): void {
   }
   const text = textOf(message.content) || message.summary || ""
   if (!text) return
-  addItem(d, { kind: "custom", key: issueKey(d, "n"), label: message.role || t("Message"), text, timestamp: stampOf(message.timestamp) })
+  addItem(d, { kind: "custom", key: issueKey(d, "n"), label: message.role || t("Message"), text, timestamp: stampOf(message.timestamp), ...preview })
+}
+
+function addToolCard(d: Draft, id: string, patch: ToolPatch): void {
+  addItem(d, {
+    kind: "assistant",
+    ...(id && { standaloneTool: true }),
+    key: issueKey(d, "t"),
+    blocks: [{
+      kind: "tool",
+      ...(patch.truncated && { truncated: true }),
+      id,
+      name: patch.name || "",
+      argsText: patch.argsText || "",
+      input: patch.input,
+      outputText: patch.outputText || "",
+      images: patch.images,
+      state: patch.state || (id ? "input-streaming" : "output-available"),
+      errorText: patch.errorText,
+      exitCode: patch.exitCode,
+      stderr: patch.stderr,
+      tasks: patch.tasks,
+      patch: patch.patch,
+      firstChangedLine: patch.firstChangedLine,
+      patchTruncated: patch.patchTruncated,
+      detailEntries: patch.detailEntries,
+      outcome: patch.outcome,
+    }],
+  })
 }
 
 function patchTool(d: Draft, id: string, patch: ToolPatch): void {
+  if (!id) return addToolCard(d, id, patch)
   const items = d.items
-  if (!id) {
-    addItem(d, {
-      kind: "assistant",
-      key: issueKey(d, "t"),
-      blocks: [
-        {
-          kind: "tool",
-          id: "",
-          name: patch.name || "",
-          argsText: patch.argsText || "",
-          input: patch.input,
-          outputText: patch.outputText || "",
-          images: patch.images,
-          state: patch.state || "output-available",
-          errorText: patch.errorText,
-          exitCode: patch.exitCode,
-          stderr: patch.stderr,
-          tasks: patch.tasks,
-          patch: patch.patch,
-          firstChangedLine: patch.firstChangedLine,
-          patchTruncated: patch.patchTruncated,
-          detailEntries: patch.detailEntries,
-          outcome: patch.outcome,
-        },
-      ],
-    })
-    return
-  }
-  // Cache patch: finalizing rebuilds blocks from message.content, so tool state must be restored from here.
-  // Keep existing name if patch.name is empty (model hasn't reported the tool name yet)
-  const known = d.pendingTools[id]
-  d.pendingTools = { ...d.pendingTools, [id]: { ...known, ...patch, name: patch.name || known?.name || "" } }
+  // Only a live assistant can rebuild its blocks before committing. A
+  // settled call owns its result directly. Standalone cards are recovered
+  // by takeStandaloneTools when their assistant message arrives.
   // Tool cards are almost always in the last 1-2 assistant messages: scan backward and stop on match
   for (let k = items.length - 1; k >= 0; k -= 1) {
     const item = items[k]
+    if (committedPrompt(item)) break
     if (item.kind !== "assistant") continue
     const b = item.blocks.findIndex((block) => block.kind === "tool" && block.id === id)
     if (b < 0) continue
@@ -1194,6 +1279,7 @@ function patchTool(d: Draft, id: string, patch: ToolPatch): void {
     const blocks = item.blocks.slice()
     blocks[b] = {
       ...block,
+      ...(patch.truncated && { truncated: true }),
       name: patch.name || block.name,
       argsText: patch.argsText ?? block.argsText,
       input: patch.input ?? block.input,
@@ -1210,35 +1296,14 @@ function patchTool(d: Draft, id: string, patch: ToolPatch): void {
       detailEntries: patch.detailEntries ?? block.detailEntries,
       outcome: patch.outcome ?? block.outcome,
     }
+    if (item.live || (item.standaloneTool && d.liveKey)) {
+      d.pendingTools = { ...d.pendingTools, [id]: blocks[b] }
+    }
     setItem(d, k, { ...item, blocks })
     return
   }
-  const saved = d.pendingTools[id]
-  addItem(d, {
-    kind: "assistant",
-    key: issueKey(d, "t"),
-    blocks: [
-      {
-        kind: "tool",
-        id,
-        name: saved.name || "",
-        argsText: saved.argsText || "",
-        input: saved.input,
-        outputText: saved.outputText || "",
-        images: saved.images,
-        state: saved.state || "input-streaming",
-        errorText: saved.errorText,
-        exitCode: saved.exitCode,
-        stderr: saved.stderr,
-        tasks: saved.tasks,
-        patch: saved.patch,
-        firstChangedLine: saved.firstChangedLine,
-        patchTruncated: saved.patchTruncated,
-        detailEntries: saved.detailEntries,
-        outcome: saved.outcome,
-      },
-    ],
-  })
+  if (d.liveKey) d.pendingTools = { ...d.pendingTools, [id]: patch }
+  addToolCard(d, id, patch)
 }
 
 /** Locate a tool block: contentIndex is the content slot (primary streaming key), id/toolCallId is the tool call id.
@@ -1267,19 +1332,18 @@ function toolBlockIndex(blocks: Block[], event: AssistantEvent): number {
   return -1
 }
 
-/** Apply one streaming event to the live item in draft; returns false if the frame should be safely ignored. */
-function applyLiveEvent(d: Draft, event: AssistantEvent): boolean {
-  if (!d.liveKey || !event.type) return false
-  const at = indexOfKey(d.items, d.liveKey)
-  const item = at >= 0 ? d.items[at] : undefined
-  if (!item || item.kind !== "assistant") return false
+/** Replace blocks only in the batch-owned array. Return the change in live
+ * text size, or undefined when an unrelated frame should be ignored. */
+function applyLiveEvent(blocks: Block[], pending: Transcript["pendingTools"], event: AssistantEvent): number | undefined {
+  if (!event.type) return
   const idx = typeof event.contentIndex === "number" ? event.contentIndex : 0
-  const blocks = item.blocks.slice()
+  if (!Number.isSafeInteger(idx) || idx < 0 || idx >= SNAPSHOT_CONTENT_BLOCKS_MAX) return
+  let replacement: Block | undefined
   const current = blocks[idx]
   if (event.type === "text_start" || event.type === "text_delta" || event.type === "text_end") {
     const prev = current?.kind === "text" ? current.text : ""
     const text = event.type === "text_end" && typeof event.content === "string" ? event.content : event.type === "text_delta" ? prev + (event.delta || "") : prev
-    blocks[idx] = { kind: "text", text }
+    replacement = { kind: "text", text }
   } else if (event.type === "thinking_start" || event.type === "thinking_delta" || event.type === "thinking_end") {
     const prev = current?.kind === "thinking" ? current.text : ""
     const text =
@@ -1288,12 +1352,13 @@ function applyLiveEvent(d: Draft, event: AssistantEvent): boolean {
         : event.type === "thinking_delta"
           ? prev + (event.delta || "")
           : ""
-    blocks[idx] = { kind: "thinking", text }
+    replacement = { kind: "thinking", text }
   } else if (event.type === "toolcall_start") {
     const id = event.id || ""
-    const saved = id ? d.pendingTools[id] : undefined
-    blocks[idx] = {
+    const saved = id && Object.hasOwn(pending, id) ? pending[id] : undefined
+    replacement = {
       kind: "tool",
+      ...(saved?.truncated && { truncated: true }),
       id,
       name: event.toolName || saved?.name || "",
       argsText: saved?.argsText || "",
@@ -1315,9 +1380,12 @@ function applyLiveEvent(d: Draft, event: AssistantEvent): boolean {
     const index = toolBlockIndex(blocks, event)
     const tool = index >= 0 ? blocks[index] : undefined
     // No match (start not arrived / contentIndex mismatch / block finalized): drop this frame
-    if (!tool || tool.kind !== "tool") return false
+    if (!tool || tool.kind !== "tool") return
+    if (tool.truncated) return
     const argsText = tool.argsText + (event.delta || "")
-    blocks[index] = { ...tool, argsText, state: tool.state === "output-available" || tool.state === "output-error" ? tool.state : "input-streaming" }
+    blocks[index] = argsText.length > LIVE_TEXT_MAX_CHARS
+      ? { ...tool, truncated: true, argsText: "", input: undefined }
+      : { ...tool, argsText, state: tool.state === "output-available" || tool.state === "output-error" ? tool.state : "input-streaming" }
   } else if (event.type === "toolcall_end" && event.toolCall) {
     const id = event.toolCall.id || ""
     const input = isRecord(event.toolCall.arguments) ? event.toolCall.arguments : undefined
@@ -1328,50 +1396,47 @@ function applyLiveEvent(d: Draft, event: AssistantEvent): boolean {
         ...target,
         id: id || target.id,
         name: event.toolCall.name || target.name,
-        input: input || target.input,
+        input: event.toolCall.truncated ? undefined : input || target.input,
+        ...(event.toolCall.truncated && { truncated: true, argsText: "" }),
         state: target.state === "output-available" || target.state === "output-error" ? target.state : "input-available",
       }
     }
   } else {
-    return false
+    return
   }
-  setItem(d, at, { ...item, blocks })
-  return true
+  // Only accepted frames may add empty slots when a viewer joins late.
+  while (blocks.length < idx) blocks.push({ kind: "text", text: "" })
+  if (!replacement) return 0 // tool argument updates never replace text
+  blocks[idx] = replacement
+  const before = current && current.kind !== "tool" ? current.text.length : 0
+  return (replacement.kind === "tool" ? 0 : replacement.text.length) - before
 }
 
-function updateLive(state: Transcript, event: AssistantEvent): Transcript {
-  if (!state.liveKey || !event.type) return state
-  const d = draftOf(state)
-  if (!applyLiveEvent(d, event)) return state
-  trimTranscript(d)
-  return d
-}
-
-/** Create one draft and copy items once per streaming batch (items remain immutable for memoization). */
+/** One copy and one byte estimate per batch. Preserve intermediate text
+ * limits: a later event can overwrite a slot clipped by an earlier one. */
 function updateLiveBatch(state: Transcript, events: AssistantEvent[]): Transcript {
   if (!state.liveKey || !events.length) return state
-  const d = draftOf(state)
+  const at = indexOfKey(state.items, state.liveKey)
+  const item = state.items[at]
+  if (item?.kind !== "assistant") return state
+  let next = { ...item, blocks: item.blocks.slice() }
   let changed = false
-  for (const event of events) if (applyLiveEvent(d, event)) changed = true
+  let size = liveChars(item.blocks)
+  for (const event of events) {
+    const delta = applyLiveEvent(next.blocks, state.pendingTools, event)
+    if (delta === undefined) continue
+    changed = true
+    size += delta
+    if (next.live && size > LIVE_TEXT_MAX_CHARS) {
+      next = boundLive(next, size)
+      size = liveChars(next.blocks)
+    }
+  }
   if (!changed) return state
+  const d = draftOf(state)
+  setItem(d, at, next)
   trimTranscript(d)
   return d
-}
-
-/** After finalization, prune pendingTools already materialized into blocks (scan tail only) */
-function prunePending(d: Draft): void {
-  const ids = Object.keys(d.pendingTools)
-  if (!ids.length) return
-  const used = new Set<string>()
-  for (let k = d.items.length - 1, stop = Math.max(0, d.items.length - ECHO_WINDOW); k >= stop; k -= 1) {
-    const item = d.items[k]
-    if (item.kind !== "assistant") continue
-    for (const block of item.blocks) if (block.kind === "tool") used.add(block.id)
-  }
-  if (!ids.some((id) => used.has(id))) return
-  const pending: Record<string, ToolPatch> = {}
-  for (const id of ids) if (!used.has(id)) pending[id] = d.pendingTools[id]
-  d.pendingTools = pending
 }
 
 /**
@@ -1404,8 +1469,8 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
       for (const message of action.messages) appendSettled(d, message)
       // Room switch / reconnect = fresh session: clear pendingTools so old entries never accumulate
       d.pendingTools = {}
-      // Trim first, then detect tail pending bubble; trimming always keeps the last item so live isn't dropped
-      trimTranscript(d)
+      // Bound a pending draft before enforcing the history limit. A single
+      // large in-progress reply must not discard the previous turns.
       // Subscribing/reconnecting mid-generation: pi's in-memory branch includes a stopReason:"pending" assistant message
       // (docs/message-types.md: partial streaming message not yet written to JSONL). Mark it live so subsequent
       // message_update deltas stream instead of dropping and message_end won't duplicate the bubble.
@@ -1414,6 +1479,8 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
         setItem(d, d.items.length - 1, { ...last, live: true })
         d.liveKey = last.key
       }
+      if (action.carryLocal) keepLocalSends(d, state.items, action.settled)
+      trimTranscript(d)
       return d
     }
     case "append": {
@@ -1421,33 +1488,17 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
       // An in-flight assistant reply that finalized while disconnected arrives as the first assistant item and replaces the live bubble
       const d = draftOf(state)
       for (const message of action.messages) appendSettled(d, message)
-      prunePending(d)
+      // The durable log intentionally omits live delivery bindings. A gap
+      // replay with committed user records replaces only explicitly
+      // confirmed placeholders, never cards inferred from equal text.
+      if (action.messages.some(message => message.role === "user" && message.remote !== true)) {
+        for (let i = d.items.length - 1; i >= 0; i--) {
+          const item = d.items[i]
+          if (item.kind === "user" && item.echo !== undefined && item.cid &&
+              (item.status === "delivered" || action.settled?.has(item.cid))) removeItemAt(d, i)
+        }
+      }
       trimTranscript(d)
-      return d
-    }
-    case "prepend": {
-      if (!action.messages.length || !state.items.length) return state
-      const d = draftOf(state)
-      const mainItems = d.items
-      const liveKey = d.liveKey
-      const bashKey = d.bashKey
-      // Build the prepended slice on an empty array via appendSettled, then prepend in one piece: shares d.seq to avoid key collisions;
-      // detach and restore live/bash pointers so historical messages never clobber in-flight state.
-      d.items = []
-      d.liveKey = null
-      d.bashKey = null
-      for (const message of action.messages) appendSettled(d, message)
-      const pageItems = d.items
-      d.items = [...pageItems, ...mainItems]
-      d.liveKey = liveKey
-      d.bashKey = bashKey
-      // Backfill ledger: record prepended items on head count for trim reconciliation (B-6)
-      const mark = backfillOf(d)
-      setBackfill(d, { head: mark.head + pageItems.length, trimmed: mark.trimmed })
-      // Byte count updated incrementally during addItem/setItem (no full rescan needed, UI perf M-4).
-      // Skip regular trim so explicitly loaded pages aren't dropped immediately, but enforce the higher backfill cap
-      // (UI perf M-4) so repeated "Load earlier" clicks evict from head and invalidate cursors cleanly.
-      trimTranscript(d, TRANSCRIPT_BACKFILL_MAX_ITEMS, TRANSCRIPT_BACKFILL_MAX_BYTES)
       return d
     }
     case "settle": {
@@ -1455,32 +1506,49 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
         // Stale pendingTools may remain even without an active bubble (interrupted tool call): clear them too
         if (!Object.keys(state.pendingTools).length) return state
         const next: Transcript = { ...state, pendingTools: {} }
-        setBackfill(next, { ...backfillOf(state) })
+        stateDrops.set(next, historyDroppedOf(state))
+        setEstimatedBytes(next, estimatedBytesOf(state))
         return next
       }
       const d = draftOf(state)
-      const at = indexOfKey(d.items, d.liveKey)
-      const item = at >= 0 ? d.items[at] : undefined
-      if (item && item.kind === "assistant" && item.live) setItem(d, at, { ...item, live: false })
-      d.liveKey = null
-      d.pendingTools = {}
+      settleLive(d)
       trimTranscript(d)
       return d
     }
     case "message-preview": {
-      if (!state.liveKey || action.message.role !== "assistant") return state
+      const { message, resume } = action
+      if (message.role !== "assistant") return state
+      const timestamp = stampOf(message.timestamp)
+      if (resume) {
+        // Keep content indices stable across thinking, text and tool
+        // deltas. Skipping an unknown slot would shift all later writes.
+        if (message.stopReason !== "pending" || !timestamp || !Array.isArray(message.content) ||
+            !message.content.length || message.content.length > SNAPSHOT_CONTENT_BLOCKS_MAX ||
+            !message.content.every(liveBlock)) return state
+        if (!state.liveKey) {
+          // A final frame can arrive before a delayed preview. Include
+          // tool-using replies and local stops in the completion fence.
+          for (let i = state.items.length - 1; i >= 0; i--) {
+            const item = state.items[i]
+            if (item.kind === "assistant" && item.timestamp !== undefined && item.timestamp >= timestamp) return state
+          }
+          return reduceTranscript(state, { type: "message-start", message })
+        }
+      }
+      if (!state.liveKey) return state
       const at = indexOfKey(state.items, state.liveKey)
       const item = state.items[at]
       if (item?.kind !== "assistant" || !item.live) return state
-      const timestamp = stampOf(action.message.timestamp)
-      if (timestamp !== undefined && item.timestamp !== undefined && item.timestamp !== timestamp) return state
+      if ((resume || (timestamp !== undefined && item.timestamp !== undefined)) && item.timestamp !== timestamp) return state
       const d = draftOf(state)
-      setItem(d, at, { ...item, blocks: blocksFromContent(action.message.content, d.pendingTools) })
+      setItem(d, at, { ...item, blocks: blocksFromContent(message.content, d.pendingTools) })
+      trimTranscript(d)
       return d
     }
     case "message-start": {
       if (action.message.role !== "assistant") return state
       const d = draftOf(state)
+      takeStandaloneTools(d, action.message.content)
       const last = d.items.at(-1)
       if (last?.kind === "assistant" && last.live && last.timestamp !== undefined && last.timestamp === action.message.timestamp && action.message.stopReason === "pending") {
         setItem(d, d.items.length - 1, assistantItem(d.pendingTools, action.message, last.key, true))
@@ -1493,13 +1561,12 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
       return d
     }
     case "message-update":
-      return updateLive(state, action.event)
+      return updateLiveBatch(state, [action.event])
     case "message-update-batch":
       return updateLiveBatch(state, action.events)
     case "message-end": {
       const d = draftOf(state)
-      appendSettled(d, action.message)
-      prunePending(d)
+      appendSettled(d, action.message, action)
       trimTranscript(d)
       return d
     }
@@ -1521,93 +1588,33 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
       const text = action.text.trim()
       if (!text && !action.images?.length) return state
       const images = action.images?.length ? action.images : []
-      if (action.cid) {
-        // Match by cid: two consecutive sends with identical text produce two bubbles
-        if (indexOfCid(state.items, action.cid) >= 0) return state
-        const d = draftOf(state)
-        addItem(d, { kind: "user", key: issueKey(d, "e"), text, images, echo: text, from: "local", cid: action.cid, status: "sending", ...(action.outboxOrigin ? { outboxOrigin: true } : {}), ...(action.expectedSelection ? { expectedSelection: action.expectedSelection } : {}) })
-        trimTranscript(d)
-        return d
-      }
-      for (let k = state.items.length - 1, stop = Math.max(0, state.items.length - ECHO_WINDOW); k >= stop; k -= 1) {
-        const item = state.items[k]
-        if (item.kind === "user" && item.echo?.trim() === text) return state
-      }
+      if (!isCid(action.cid) || indexOfCid(state.items, action.cid) >= 0) return state
       const d = draftOf(state)
-      addItem(d, { kind: "user", key: issueKey(d, "e"), text, images, echo: text, from: "local" })
+      addItem(d, { kind: "user", key: issueKey(d, "e"), text, images, echo: text, from: "local", cid: action.cid, status: "sending",
+        ...(action.intent && { intent: action.intent }), ...(action.outboxOrigin ? { outboxOrigin: true } : {}), ...(action.expectedSelection ? { expectedSelection: action.expectedSelection } : {}) })
       trimTranscript(d)
       return d
     }
-    case "remote": {
-      const text = action.text.trim()
-      if (action.cid) {
-        const at = indexOfCid(state.items, action.cid)
-        const item = at >= 0 ? state.items[at] : undefined
-        if (item && item.kind === "user") {
-          // When matched by cid, an empty-text frame is still valid: image-only bubbles carry images on the bubble,
-          // so simply mark it echoed here
-          const d = draftOf(state)
-          setItem(d, at, { ...item, remote: true, from: item.from ?? "remote", failed: undefined, deliveryUnknown: undefined, status: echoedStatus(item) })
-          trimTranscript(d)
-          return d
-        }
-        // No matching bubble and frame has no text: frame carries no image bytes, so drop it and wait for pi's
-        // settled message with images to avoid creating a blank ghost bubble
-        if (!text) return state
-        // Sent from another tab, or own optimistic bubble was wiped by a full snapshot
-        const d = draftOf(state)
-        addItem(d, { kind: "user", key: issueKey(d, "r"), text, images: [], echo: text, remote: true, from: "remote", cid: action.cid, status: "echoed" })
-        trimTranscript(d)
-        return d
-      }
-      if (!text) return state
-      for (let k = state.items.length - 1, stop = Math.max(0, state.items.length - ECHO_WINDOW); k >= stop; k -= 1) {
-        const item = state.items[k]
-        if (item.kind === "user" && item.echo && item.text.trim() === text) {
-          const d = draftOf(state)
-          setItem(d, k, { ...item, remote: true, from: item.from ?? "remote", failed: undefined, deliveryUnknown: undefined })
-          trimTranscript(d)
-          return d
-        }
-      }
-      const last = state.items[state.items.length - 1]
-      if (last && last.kind === "user" && last.remote && last.text.trim() === text) return state
-      const d = draftOf(state)
-      addItem(d, { kind: "user", key: issueKey(d, "r"), text, images: [], echo: text, remote: true, from: "remote" })
-      trimTranscript(d)
-      return d
-    }
+    case "remote":
     case "remote-failed": {
       const text = action.text.trim()
-      const error = action.error || t("Send failed")
-      if (action.cid) {
-        const at = indexOfCid(state.items, action.cid)
-        const item = at >= 0 ? state.items[at] : undefined
-        if (item && item.kind === "user") {
-          if (item.status === "delivered") return state
-          const d = draftOf(state)
-          setItem(d, at, { ...item, failed: error, deliveryUnknown: undefined, from: item.from ?? (item.remote ? "remote" : "local") })
-          trimTranscript(d)
-          return d
-        }
-        if (!text) return state
+      const cid = isCid(action.cid) ? action.cid : undefined
+      const at = cid ? indexOfCid(state.items, cid) : -1
+      const item = state.items[at]
+      const failed = action.type === "remote-failed" ? action.error || t("Send failed") : undefined
+      if (item?.kind === "user") {
+        if (item.status === "delivered" || (item.failed && !failed)) return state
         const d = draftOf(state)
-        addItem(d, { kind: "user", key: issueKey(d, "e"), text, images: [], echo: text, remote: true, from: "remote", failed: error, cid: action.cid })
+        setItem(d, at, failed ? { ...item, failed, deliveryUnknown: undefined } : remoteEcho(item))
         trimTranscript(d)
         return d
       }
+      // An image-only echo carries no bytes. Wait for the actual Pi item
+      // instead of creating an empty card on another device.
       if (!text) return state
-      for (let k = state.items.length - 1, stop = Math.max(0, state.items.length - ECHO_WINDOW); k >= stop; k -= 1) {
-        const item = state.items[k]
-        if (item.kind === "user" && (item.echo || item.remote) && item.text.trim() === text) {
-          const d = draftOf(state)
-          setItem(d, k, { ...item, failed: error, deliveryUnknown: undefined, from: item.from ?? (item.remote ? "remote" : "local") })
-          trimTranscript(d)
-          return d
-        }
-      }
       const d = draftOf(state)
-      addItem(d, { kind: "user", key: issueKey(d, "e"), text, images: [], echo: text, remote: true, from: "remote", failed: error })
+      addItem(d, { kind: "user", key: issueKey(d, "r"), text, images: [], remote: true, from: "remote",
+        ...(cid && { cid, echo: text, status: "echoed" as const }), ...(failed && { failed }) })
       trimTranscript(d)
       return d
     }
@@ -1628,7 +1635,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
       // command result this action was built from.
       const at = indexOfCid(state.items, action.cid)
       const item = at >= 0 ? state.items[at] : undefined
-      if (!item || item.kind !== "user" || item.status !== "sending") return state
+      if (!item || item.kind !== "user" || item.failed || item.status !== "sending") return state
       const d = draftOf(state)
       setItem(d, at, { ...item, status: "awaiting" })
       trimTranscript(d)
@@ -1644,7 +1651,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
         const item = state.items[k]
         if (item.kind !== "user" || !item.cid) continue
         const queued = byCid.get(item.cid)
-        if (!queued) continue
+        if (!queued || item.status === "delivered" || (item.failed && queued.status !== "failed")) continue
         const failed = queued.status === "failed" ? queued.error || t("Injection failed") : undefined
         const text = queued.truncated ? item.text : queued.text || item.text
         // A pending entry holding this cid is the same fact the send
@@ -1676,7 +1683,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
       const item = at >= 0 ? state.items[at] : undefined
       // Also accept awaiting: if reply said queued and later timed out (result_unknown),
       // settle as failed (keeping text) instead of leaving it stuck on "accepted by device".
-      if (!item || item.kind !== "user" || (item.status !== "sending" && item.status !== "awaiting")) return state
+      if (!item || item.kind !== "user" || item.status === "delivered" || (action.drop && item.status === "echoed")) return state
       const d = draftOf(state)
       if (action.drop) removeItemAt(d, at)
       else if (item.failed && !item.deliveryUnknown && action.unknown) return state

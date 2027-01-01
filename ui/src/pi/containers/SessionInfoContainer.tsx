@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useState } from "react"
 import { GhostIconButton } from "@/components/kit"
 import { Ellipsis, PanelRight } from "@/components/kit/icons"
 import { PiSessionInfoCard } from "@/components/pi/shell"
@@ -7,9 +7,10 @@ import { gitBranchOf, gitBranchText, sessionModelLine, type PiGitBranch } from "
 import { PI_SHORTCUT_KEYS, piPlatformOf } from "@/pi/model/shortcuts"
 import { otherAttentionCount, sidebarDataOf } from "@/pi/model/sidebarSource"
 import { useNow } from "@/pi/hooks/useNow"
-import { attentionRoomTitle } from "@/relay/attention"
+import { useSessionHead } from "../hooks/useSessionHead"
 import { roomActivityAt } from "@/relay/devices"
 import { roomStatusLine } from "@/relay/roomStatus"
+import { selectedRow, sessionIntent } from "../model/sessionActions.ts"
 import { A_SESSION_MENU, SessionRowMenu } from "./SessionMenuContainer"
 import { openPiDialog, PI_UI_IDS, type PiContainerProps } from "./types"
 import { t, tpl } from "../../i18n/index.ts"
@@ -23,8 +24,8 @@ export const A_SESSION_INFO = "a:session-info"
  */
 function useGitBranch(p: PiContainerProps, enabled: boolean): PiGitBranch | null {
   const { relay } = p
-  const room = relay.roomId
-  const ask = enabled && !!room && relay.authed && relay.online && !relay.lazySession
+  const room = relay.draftKey
+  const ask = enabled && !!room && !!relay.roomId && relay.authed && relay.online && !relay.lazySession
   const seq = relay.turnEnd?.seq ?? 0
   const run = relay.runCommand
   const [got, setGot] = useState<{ room: string; branch: PiGitBranch | null } | null>(null)
@@ -46,24 +47,10 @@ function useGitBranch(p: PiContainerProps, enabled: boolean): PiGitBranch | null
   return ask && got?.room === room ? got.branch : null
 }
 
-/** Active session title, device, and attention state (shared by top bar, session info, and phone chat top bar). */
-export function useSessionHead(p: PiContainerProps) {
-  const { devices, rooms, sessionsByDevice, roomId, dialogs, uiPrompt, turnEnd, roomTurnEnds, selectedDevice } = p.relay
-  const data = useMemo(
-    () => sidebarDataOf({ devices, rooms, sessionsByDevice, roomId, dialogs, uiPrompt, turnEnd, roomTurnEnds, selectedDevice }),
-    [devices, rooms, sessionsByDevice, roomId, dialogs, uiPrompt, turnEnd, roomTurnEnds, selectedDevice],
-  )
-  const room = rooms.find((r) => r.id === roomId) ?? null
-  const row = data.sessions.find((x) => x.id === roomId)
-  const deviceId = row?.deviceId ?? room?.deviceId ?? selectedDevice?.id ?? null
-  const device = data.devices.find((d) => d.id === deviceId) ?? null
-  const title = roomId ? (row?.title ?? attentionRoomTitle(room)) : ""
-  return { data, room, row, device, title, cwd: row?.cwd || room?.cwd || "" }
-}
-
 /** Session info card (rows inside desktop hover card / phone sheet). */
-function InfoCard({ p, head, branch, variant }: { p: PiContainerProps; head: ReturnType<typeof useSessionHead>; branch: PiGitBranch | null; variant: "desktop" | "phone" }) {
+function InfoCard({ p, head, variant }: { p: PiContainerProps; head: ReturnType<typeof useSessionHead>; variant: "desktop" | "phone" }) {
   const { relay } = p
+  const branch = useGitBranch(p, !!head.device?.online || !relay.deviceMode)
   // Design D §2.2: status line shares roomStatusLine with sidebar; omit lastTurnEnd for the active room (considered read).
   // 30s tick lives only while the card is mounted inside the popover, adding no global timer.
   const now = useNow(30_000)
@@ -94,6 +81,7 @@ function InfoCard({ p, head, branch, variant }: { p: PiContainerProps; head: Ret
       // In relay, room id equals session id.
       sessionId={relay.roomId}
       statusLine={statusLine}
+      encryption={head.encryption}
       onUsage={() => openPiDialog(p, { id: PI_UI_IDS.usage })}
     />
   )
@@ -112,15 +100,14 @@ export function SessionInfoContainer(props: PiContainerProps) {
   const { relay, ui, act, variant } = props
   const isStatic = usePiStatic()
   const head = useSessionHead(props)
-  // Only desktop hover card fetches branch immediately (phone queries when SessionInfoSheet opens); skip while device is offline (channel rejects).
-  const branch = useGitBranch(props, variant === "desktop" && (!!head.device?.online || !relay.deviceMode))
   if (variant === "phone") {
     return (
       <PiTopBar
         variant="phone-chat"
         title={head.title}
         platform={head.device?.platform}
-        backCount={otherAttentionCount(head.data.attention, relay.roomId, head.device?.id ?? null)}
+        encryption={head.encryption}
+        backCount={otherAttentionCount(sidebarDataOf(relay, relay.sessionDirectory).attention, relay.roomId, head.device?.id ?? null)}
         onBack={() => act.setPhonePage("list")}
         onTitleClick={relay.roomId ? () => act.openSheet({ id: A_SESSION_INFO }) : undefined}
         actions={
@@ -128,7 +115,10 @@ export function SessionInfoContainer(props: PiContainerProps) {
             label={t("Session menu")}
             icon={<Ellipsis />}
             data-pi-session-more=""
-            onClick={relay.roomId && head.row ? () => act.openSheet({ id: A_SESSION_MENU, arg: relay.roomId }) : undefined}
+            onClick={relay.roomId && head.row ? () => {
+              const row = selectedRow(relay, relay.roomId)
+              if (row) act.openSheet({ id: A_SESSION_MENU, arg: row.id, session: sessionIntent(relay, row) })
+            } : undefined}
           />
         }
       />
@@ -142,7 +132,8 @@ export function SessionInfoContainer(props: PiContainerProps) {
       variant="desktop"
       title={head.title}
       platform={head.device?.platform}
-      hoverCard={<InfoCard p={props} head={head} branch={branch} variant="desktop" />}
+      encryption={head.encryption}
+      hoverCard={<InfoCard p={props} head={head} variant="desktop" />}
       // Static mode: session-info screen pins hover card open; interactive uses Radix HoverCard on hover.
       {...(isStatic ? { hoverCardOpen: ui.menu?.id === A_SESSION_INFO } : {})}
       paneOpen={paneOpen}
@@ -172,11 +163,13 @@ export function SessionInfoContainer(props: PiContainerProps) {
  * Phone session info sheet opened by tapping title (PhoneApp sheet slot, design B06): same rows (44px) + outlined "Rename" / black "Usage details". Hidden when closed.
  */
 export function SessionInfoSheet(props: PiContainerProps) {
-  const { relay, ui, act } = props
+  if (props.ui.sheet?.id !== A_SESSION_INFO || !props.relay.roomId) return null
+  return <OpenSessionInfo {...props} />
+}
+
+function OpenSessionInfo(props: PiContainerProps) {
+  const { relay, act } = props
   const head = useSessionHead(props)
-  const open = ui.sheet?.id === A_SESSION_INFO && !!relay.roomId
-  const branch = useGitBranch(props, open && (!!head.device?.online || !relay.deviceMode))
-  if (!open) return null
   return (
     <PiSheet
       title={t("Session info")}
@@ -190,7 +183,7 @@ export function SessionInfoSheet(props: PiContainerProps) {
         </>
       }
     >
-      <InfoCard p={props} head={head} branch={branch} variant="phone" />
+      <InfoCard p={props} head={head} variant="phone" />
     </PiSheet>
   )
 }

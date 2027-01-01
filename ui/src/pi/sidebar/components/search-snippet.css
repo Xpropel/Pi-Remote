@@ -1,0 +1,33 @@
+.pi-search-snippet {
+  display: flex;
+  flex: 1 1 0;
+  align-items: baseline;
+  min-width: 0;
+  overflow: hidden;
+  white-space: pre;
+}
+
+.pi-search-snippet > *,
+.pi-search-snippet-fallback {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Elide the far end of the prefix. The inner bdi keeps its reading order. */
+.pi-search-snippet-before {
+  direction: rtl;
+  max-width: 28%;
+}
+
+.pi-search-snippet > mark {
+  flex: none;
+  max-width: 100%;
+  color: var(--pm-text-1, var(--sb-mark-fg, var(--cw-text, inherit)));
+  background: transparent;
+  font-weight: 600;
+}
+
+.pi-search-snippet-after {
+  flex: 1 1 0;
+}

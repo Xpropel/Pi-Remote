@@ -47,7 +47,7 @@ const { matchLanguageTag, detectSystemLanguage, resolveLanguage, readLanguage, i
 })()
 const { resolveSpeechLocale } = await jiti.import(path.join(root, 'src/platform/voice.ts'))
 const { resetSettingsPrefs } = await jiti.import(path.join(root, 'src/pi/settings/model.ts'))
-const { CATALOGS, translate, registerCatalog, loadCatalog } = await jiti.import(path.join(root, 'src/i18n/index.ts'))
+const { CATALOGS, translate, template, registerCatalog, loadCatalog } = await jiti.import(path.join(root, 'src/i18n/index.ts'))
 const { localizeServerMessage, localizeOptionLabel, SERVER_MESSAGE_EXACT_KEYS, SERVER_MESSAGE_TEMPLATE_KEYS } = await jiti.import(path.join(root, 'src/i18n/serverMessages.ts'))
 for (const [lang, dict] of Object.entries({ 'zh-CN': ZH_CN, ja: JA, ko: KO, es: ES, fr: FR })) registerCatalog(lang, dict)
 const { piI18n } = await jiti.import(path.join(root, 'i18n-plugin.ts'))
@@ -66,11 +66,11 @@ function evaluateDialogCard(lang = 'en') {
   return exports
 }
 
-test('saved supported preference overrides system language; otherwise detect system or fall back to en', () => {
+test('the interface uses a valid saved preference or English regardless of device language', () => {
   withNavigator({ languages: ['fr-FR'], language: 'fr-FR' }, () => {
     for (const language of SUPPORTED_LANGUAGES) assert.equal(resolveLanguage(language), language)
     for (const invalid of [undefined, null, '', 'auto', 'invalid', 'zh-TW', 'constructor', ['zh-CN']]) {
-      assert.equal(resolveLanguage(invalid), 'fr')
+      assert.equal(resolveLanguage(invalid), 'en')
     }
   })
   withNavigator(undefined, () => {
@@ -182,15 +182,16 @@ test('ui/index.html first-frame script and boot recovery match locale.ts across 
     [{ languages: ['de-DE'], language: 'ja-JP' }, 'ja'],
   ]
 
-  const verifyHtml = fs.readFileSync(path.join(root, '../deploy/verify.html'), 'utf8')
-  const verifyMatch = verifyHtml.match(/(function matchLanguageTag[\s\S]*?function resolveLang[\s\S]*?\n\})/)
-  assert.ok(verifyMatch, 'missing deploy/verify.html language resolver')
+  const verifyPage = fs.readFileSync(path.join(root, '../deploy/verify.js'), 'utf8')
+  const verifyMatch = verifyPage.match(/(function resolveLang[\s\S]*?\n\})/)
+  assert.ok(verifyMatch, 'missing deploy/verify.js language resolver')
   const verifyI18n = Object.fromEntries(SUPPORTED_LANGUAGES.map((lang) => [lang, {}]))
 
   const originalWindow = globalThis.window
   try {
     for (const [nav, systemExpected] of navigatorCases) {
       withNavigator(nav, () => {
+        assert.equal(detectSystemLanguage(), systemExpected)
         for (const raw of storageCases) {
           const parsedSaved = (() => {
             if (raw instanceof Error || raw === null) return null
@@ -202,7 +203,7 @@ test('ui/index.html first-frame script and boot recovery match locale.ts across 
             } catch {}
             return null
           })()
-          const expected = parsedSaved ?? systemExpected
+          const expected = parsedSaved ?? "en"
           const localStorage = { getItem(key) {
             if (raw instanceof Error) throw raw
             return key === 'pi_remote_pi_settings_v2' ? raw : null
@@ -227,11 +228,12 @@ test('ui/index.html first-frame script and boot recovery match locale.ts across 
 
   // Verify boot recovery copy selects the resolved language and resists prototype keys.
   const recoveryCases = [
-    [null, { languages: ['zh-TW'], language: 'zh-TW' }, '重新加载'],
-    [null, { languages: ['de-DE', 'fr-FR'], language: 'de-DE' }, 'Recharger'],
-    [null, { languages: ['ja-JP'], language: 'ja-JP' }, '再読み込み'],
-    [null, { languages: ['ko-KR'], language: 'ko-KR' }, '새로고침'],
-    [null, { languages: ['es-ES'], language: 'es-ES' }, 'Volver a cargar'],
+    [null, { languages: ['zh-TW'], language: 'zh-TW' }, 'Reload'],
+    [saved('zh-CN'), { language: 'en-US' }, '重新加载'],
+    [saved('fr'), { languages: ['de-DE', 'fr-FR'], language: 'de-DE' }, 'Recharger'],
+    [saved('ja'), { languages: ['ja-JP'], language: 'ja-JP' }, '再読み込み'],
+    [saved('ko'), { languages: ['ko-KR'], language: 'ko-KR' }, '새로고침'],
+    [saved('es'), { languages: ['es-ES'], language: 'es-ES' }, 'Volver a cargar'],
     [null, { languages: ['de-DE', 'pt-BR'], language: 'de-DE' }, 'Reload'],
     [saved('en'), { languages: ['zh-CN'], language: 'zh-CN' }, 'Reload'],
   ]
@@ -314,12 +316,12 @@ test('language changes update document language and reload on same-tab/cross-tab
       listeners.get('storage')({ key: 'pi_remote_pi_settings_v2' })
       assert.equal(reloads, 2)
       throws = false
-      // Clearing storage reloads when system language differs from activeLanguage ('en').
+      // Clearing storage keeps an English tab in English even on a Chinese system.
       raw = null
       withNavigatorLanguage('zh-CN', () => {
         listeners.get('storage')({ key: null })
       })
-      assert.equal(reloads, 3)
+      assert.equal(reloads, 2)
       dispose()
       assert.equal(listeners.size, 0)
     } finally { Object.assign(globalThis, previous) }
@@ -344,6 +346,7 @@ test('resolveSpeechLocale follows resolved app language and falls back to en-US'
     for (const [nav, expected] of navCases) {
       withNavigator(nav, () => {
         assert.equal(resolveSpeechLocale(), expected, JSON.stringify(nav))
+        assert.equal(resolveSpeechLocale('auto'), expected, JSON.stringify(nav))
         assert.equal(resolveSpeechLocale('   '), expected, `blank ${JSON.stringify(nav)}`)
       })
     }
@@ -357,6 +360,7 @@ test('resolveSpeechLocale follows resolved app language and falls back to en-US'
       // Active documentElement.lang wins when populated.
       globalThis.document = { documentElement: { lang: 'ko' } }
       assert.equal(resolveSpeechLocale(), 'ko-KR')
+      assert.equal(resolveSpeechLocale('auto'), 'zh-CN', 'device speech follows the device even when the interface changes')
       // Explicit argument overrides document, saved preference, and navigator.
       assert.equal(resolveSpeechLocale('fr'), 'fr-FR')
       assert.equal(resolveSpeechLocale('zh-TW'), 'zh-CN')
@@ -395,6 +399,14 @@ test('interpolation preserves user content, braces, code, and unknown messages',
   assert.equal(translate('not in catalog {0}', ['unchanged'], 'zh-CN'), 'not in catalog unchanged')
   assert.equal(translate('__proto__', [], 'zh-CN'), '__proto__')
   assert.equal(translate(' Connected ', [], 'zh-CN'), ` ${ZH_CN['Connected']} `)
+})
+
+test('repeated template calls render fresh values without retaining or reinterpreting earlier text', () => {
+  const render = (label, number) => template`Name ${label} / ${number}`
+  assert.equal(render('München', 1), 'Name München / 1')
+  assert.equal(render('会话 {1}', 2), 'Name 会话 {1} / 2')
+  assert.equal(render('$&', 0), 'Name $& / 0')
+  assert.equal(translate('Keep {0} literal', [], 'en'), 'Keep {0} literal')
 })
 
 test('approval bridge values remain pure English protocol values and localize via explicit t()/tpl()', () => {

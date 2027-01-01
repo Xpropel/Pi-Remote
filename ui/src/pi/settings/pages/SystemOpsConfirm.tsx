@@ -5,7 +5,7 @@
  * keeps the dialog open with the error above the footer. Body copy comes from
  * operationConfirmOf, written from the facts at hand (busy state, versions).
  */
-import { useState } from "react"
+import { useLayoutEffect, useRef, useState } from "react"
 import { cn } from "@/lib/utils"
 import { PiButton } from "@/components/pi/shared/PiButton"
 import { PiDialog } from "@/components/pi/shared/PiOverlay"
@@ -32,19 +32,24 @@ export interface SystemOpsConfirmProps {
 
 export function SystemOpsConfirm({ viewport, open, onOpenChange, kind, deviceName, busy, update, onConfirm }: SystemOpsConfirmProps) {
   const [pending, setPending] = useState(false)
+  const inFlight = useRef(false)
+  useLayoutEffect(() => () => { inFlight.current = false }, [])
   const [error, setError] = useState("")
   const phone = viewport === "phone"
   const variant = phone ? "phone" : "desktop"
   const copy = operationConfirmOf(kind, { deviceName, busy, update })
 
   const confirm = async () => {
-    if (pending) return
+    if (inFlight.current) return
+    inFlight.current = true
     setPending(true)
     setError("")
     try {
       await onConfirm()
-      onOpenChange(false)
+      if (inFlight.current) onOpenChange(false)
     } catch (e) {
+      if (!inFlight.current) return
+      inFlight.current = false
       setError(e instanceof Error && e.message ? e.message : t("The device didn't accept the action. Please try again."))
       setPending(false)
     }

@@ -3,6 +3,7 @@ import test, { describe } from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
 import { isOwnSendAppended, lastKeyOf, newItemsAfter } from "../ui/src/pi/model/transcriptWindow.ts"
+import { earlierPage, positionedPage } from "../ui/src/pi/model/readingPage.ts"
 import { modelMenuListOf, PI_MODEL_MENU_UNCONFIGURED_MAX } from "../ui/src/pi/model/models.ts"
 
 const read = (p) => fs.readFileSync(new URL(`../ui/src/${p}`, import.meta.url), "utf8")
@@ -29,11 +30,23 @@ describe("O-R1 stick-to-bottom: new message count and own sends", () => {
     assert.equal(isOwnSendAppended([{ key: "e2", kind: "user", from: "local" }], "e2"), false)
     assert.equal(isOwnSendAppended([], null), false)
   })
-  test("PiTranscript: mark stores key + index; calls scrollToBottom after own send", () => {
-    const src = read("components/pi/conversation/PiTranscript.tsx")
-    assert.match(src, /setMark\(\{ key: lastKey, at: items\.length - 1 \}\)/)
-    assert.match(src, /newItemsAfter\(items, mark\?\.key \?\? null, mark\?\.at\)/)
-    assert.match(src, /if \(isOwnSendAppended\(items, prev\)\) scrollToBottom\(\)/)
+  test("an older reading window holds remote arrivals and includes the outgoing message when returning to the latest page", () => {
+    const history = Array.from({ length: 650 }, (_, i) => ({ key: "m" + i, kind: "user", text: String(i), images: [] }))
+    const older = earlierPage(history, positionedPage(history, null))
+    const mark = { key: lastKeyOf(history), at: history.length - 1 }
+    const remote = [...history, { key: "answer", kind: "assistant", blocks: [] }]
+    assert.equal(newItemsAfter(remote, mark.key, mark.at), 1)
+    assert.equal(isOwnSendAppended(remote, mark.key), false)
+    assert.deepEqual(positionedPage(remote, older).visible, older.visible)
+    const sent = [...remote, { key: "echo", kind: "user", from: "local" }]
+    assert.equal(isOwnSendAppended(sent, lastKeyOf(remote)), true)
+    const latest = positionedPage(sent, null)
+    assert.equal(lastKeyOf(latest.visible), "echo")
+    assert.equal(latest.newer, 0)
+    assert.equal(newItemsAfter([{ key: "new" }], mark.key, mark.at, 889), 240)
+    const clipped = positionedPage([{ key: "new", kind: "user", text: "last", images: [] }], older)
+    assert.equal(clipped.remoteAhead, true)
+    assert.equal(clipped.visible, older.visible)
   })
 })
 
@@ -100,14 +113,10 @@ describe("O-R2 / O-R3 / O-R5 prose layer and changes pane", () => {
   })
 })
 
-describe("F-R6 body search routes per room (since P8 8.1b fans out across projects on the selected device; pure helper in test/pi-search-fanout.test.mjs)", () => {
-  test("sends search_session_bodies per online room (open room first in its group); falls back to device scope when no rooms are online", () => {
-    const src = read("relay/useRelay.ts")
-    const at = src.indexOf("const searchSessionBodies = useCallback(")
-    const fn = src.slice(at, src.indexOf("const sessionNameForPath", at))
-    assert.match(fn, /bodySearchTargetsOf\(deviceId, authedRef\.current \? roomsRef\.current : \[\], roomRef\.current, platform\)/)
-    assert.match(fn, /channel\.command\(target\.roomId, "search_session_bodies", \{ query \}/)
-    assert.ok(fn.indexOf('runDeviceCommand(deviceId, "search_session_bodies"') < fn.indexOf("channel.command(target.roomId"), "falls back to device scope first when there are no room targets")
-    assert.match(fn, /if \(!roomTargets\.length\) return runDeviceCommand\(deviceId, "search_session_bodies", \{ query \}\)/, "device scope is the fallback")
-  })
+test("searching a computer never fans out to rooms or guesses a project from the active one", () => {
+  const source = read("relay/useRelay.ts")
+  const section = source.slice(source.indexOf("const searchSessionBodies = useCallback("), source.indexOf("const sessionNameForPath"))
+  assert.match(section, /library\.searchContent\(request,/)
+  assert.doesNotMatch(section, /runDeviceCommand|channel\.command|roomsRef|roomRef/)
+  assert.match(read("relay/data/contentSearch.ts"), /query\("sessions\.searchContent"/)
 })

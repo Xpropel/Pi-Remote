@@ -22,7 +22,7 @@ import {
 } from "../ui/src/pi/model/transcriptView.ts"
 import { changesViewOf, foldRowsOf } from "../ui/src/pi/model/changesView.ts"
 import { changesOfSession } from "../ui/src/pi/model/changes.ts"
-import { fileErrorTextOf, fileImageSrcOf, fileKindOf, filePayloadOf } from "../ui/src/pi/model/filePayload.ts"
+import { fileErrorTextOf, fileImageSrcOf, fileKindOf, filePayloadBytes, filePayloadOf } from "../ui/src/pi/model/filePayload.ts"
 import { approvalEndedOf, approvalReceiptOf } from "../ui/src/pi/model/approvalReceipt.ts"
 import { dialogCardState } from "../ui/src/pi/model/dialogCard.ts"
 import {
@@ -50,6 +50,8 @@ const M = 60 * S
 
 describe("model/turnError.ts: human-readable turn error mapping (stream-errors, D18)", () => {
   test("overloaded_error maps to friendly message while raw text stays in detail", () => {
+    assert.equal(turnErrorKindOf("constructor"), null)
+    assert.equal(turnErrorKindOf("toString"), null)
     assert.deepEqual(turnErrorOf("error", "overloaded_error"), { text: "Error in this turn:Model provider is busy", error: true, detail: "overloaded_error" })
   })
   test("extracts error kind from raw payload with status code, hiding JSON", () => {
@@ -126,6 +128,29 @@ describe("model/transcriptView.ts: transcript -> PiTranscript", () => {
     assert.equal(items[1].blocks[0].observedMs, 6 * S)
     assert.equal(piItemsOf(CONVO_DONE)[1].blocks[0].observedMs, undefined)
   })
+  test("a live tail leaves earlier patch and thinking cards stable without reusing another reading", () => {
+    const patch = { kind: "tool", name: "edit", id: "e", patch: "@@ -1 +1 @@\n-before\n+after" }
+    const item = { kind: "assistant", key: "a1", blocks: [{ kind: "thinking", text: "working" }, patch] }
+    const key = thinkingKey(item.key, 0)
+    const observed = new Map([[key, 1500]])
+    const [first] = piItemsOf([item], observed)
+    const [again] = piItemsOf([item, { kind: "assistant", key: "a2", live: true, blocks: [] }],
+      new Map([[key, 1500], ["a2:0", 5]]))
+    assert.equal(again, first)
+    assert.equal(again.blocks[1].details.patch, patch.patch)
+    observed.set(key, 2300)
+    const [changed] = piItemsOf([item], observed)
+    assert.notEqual(changed, first)
+    assert.equal(changed.blocks[0].observedMs, 2300)
+    assert.equal(first.blocks[0].observedMs, 1500)
+    const [restored] = piItemsOf([item])
+    assert.equal(restored.blocks[0].observedMs, undefined)
+    assert.equal(piItemsOf([item])[0], restored)
+    const [other] = piItemsOf([{ ...item, blocks: [{ ...patch, patch: "other file" }] }])
+    assert.equal(other.blocks[0].details.patch, "other file")
+    assert.equal(item.blocks[1].details, undefined)
+    assert.equal(item.blocks[0].observedMs, undefined)
+  })
   test("runningOf starts at last user message; hides line while waiting for user approval", () => {
     assert.equal(turnStartOf(R1_STREAMING_ITEMS), MOCK_NOW - 42 * S)
     assert.deepEqual(runningOf(R1_STREAMING_ITEMS, true, false), { since: MOCK_NOW - 42 * S, line: true })
@@ -172,6 +197,20 @@ describe("model/transcriptView.ts: transcript -> PiTranscript", () => {
     const quick = observeThinking(observeThinking(base, items1, 20_000), thinking(true, [{ kind: "text", text: "answer" }]), 20_000)
     assert.equal(quick.done.get("a1:0"), 1)
   })
+  test("evicting old history forgets only its thinking observations", () => {
+    const clock = {
+      started: true, open: new Map([["current:0", 1000]]), done: new Map([["past:0", 70], ["kept:0", 80]]),
+      skip: new Set(["past:1"]),
+    }
+    const rows = ["kept", "current"].map(key => ({
+      kind: "assistant", key, live: key === "current", blocks: [{ kind: "thinking", text: key }],
+    }))
+    const next = observeThinking(clock, rows, 2000, true)
+    assert.deepEqual([...next.done], [["kept:0", 80]])
+    assert.equal(next.skip.size, 0)
+    assert.equal(next.open.get("current:0"), 1000)
+    assert.equal(clock.done.size, 2)
+  })
   test("historyTopLineOf handles more / loading / error / done for matching room only", () => {
     const h = (status, truncated = true) => ({ room: "r-s6", status, error: "", truncated })
     assert.deepEqual(historyTopLineOf(h("error"), "r-s6"), { text: "Failed to load earlier messages", action: "load-earlier", actionText: "Retry" })
@@ -179,6 +218,8 @@ describe("model/transcriptView.ts: transcript -> PiTranscript", () => {
     assert.equal(historyTopLineOf(h("loading"), "r-s6").spinner, true)
     assert.deepEqual(historyTopLineOf(h("done"), "r-s6"), { text: "Reached the beginning of the session" })
     assert.equal(historyTopLineOf(h("done", false), "r-s6"), null)
+    assert.equal(historyTopLineOf({ ...h("error"), limit: "stale" }, "r-s6").actionText, "Refresh")
+    assert.equal(historyTopLineOf({ ...h("error"), limit: "window" }, "r-s6").action, undefined)
     assert.equal(historyTopLineOf(h("error"), "r-s1"), null)
   })
   test("archiveTopLinesOf shows local archive note + omitted count, or unloaded placeholder", () => {
@@ -286,6 +327,14 @@ describe("model/filePayload.ts: get_file response (G10, matching extension readF
     assert.equal(fileKindOf(img), "image")
     assert.equal(fileImageSrcOf(img), "data:image/png;base64,AAA")
     assert.equal(fileKindOf({ ...img, mimeType: "application/zip" }), "binary")
+  })
+  test("uses the host size for previews and excludes base64 padding when the original size is unknown", () => {
+    const body = data => filePayloadOf({ encoding: "base64", data })
+    for (const [data, bytes] of [["AA==", 1], ["AAE=", 2], ["A A E\n", 2], ["AAEC", 3], ["", 0]]) {
+      assert.equal(filePayloadBytes(body(data)), bytes)
+    }
+    assert.equal(filePayloadBytes(filePayloadOf({ encoding: "utf8", data: "中📄" })), 7)
+    assert.equal(filePayloadBytes({ ...body("AA=="), size: 512, truncated: true }), 512)
   })
   test("fileErrorTextOf uses fixed copy for known codes, raw text for unsupported, and generic fallback", () => {
     assert.equal(fileErrorTextOf(Object.assign(new Error("File not found"), { code: "not_found" })), "File not found: check that the path is inside the current session directory")

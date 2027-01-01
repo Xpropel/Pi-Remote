@@ -4,15 +4,18 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { createRequire } from "node:module"
+import { once } from "node:events"
 import { fileURLToPath } from "node:url"
 import WebSocket from "ws"
 
 import {
+  filePathTarget,
   formatFileTarget,
   looksLikeFilePath,
   normalizeFileTarget,
   parseFileLinkTarget,
   parseFileTarget,
+  fileRefChoices,
   resolveFileRefFromItems,
   resolveRelativeFilePath,
   splitBareFileRefs,
@@ -56,6 +59,20 @@ describe("ui/src/shell/filePreview.ts: file reference parsing and bare path dete
     assert.equal(formatFileTarget("extension/src/bridge.ts", 12, 28), "extension/src/bridge.ts#L12-L28")
     assert.equal(formatFileTarget("extension/src/bridge.ts", 12), "extension/src/bridge.ts#L12")
     assert.equal(formatFileTarget("extension/src/bridge.ts"), "extension/src/bridge.ts")
+  })
+
+  test("prose excludes controls and shell punctuation without narrowing structured tool paths", () => {
+    const controls = [...Array.from({ length: 32 }, (_, n) => String.fromCharCode(n)), "\x7f"]
+    for (const char of [...controls, ..."|&;<>$`*?{}[]()=!"]) {
+      assert.equal(looksLikeFilePath("src/a" + char + "b.ts", { allowSpaces: true }), false, JSON.stringify(char))
+    }
+    for (const char of ["\r", "\n", "\0"]) {
+      assert.equal(filePathTarget("src/a" + char + "b.ts"), null)
+      assert.equal(parseFileLinkTarget("file:///src/a" + encodeURIComponent(char) + "b.ts"), null)
+    }
+    assert.equal(filePathTarget("src/表 [1](a).ts:10"), "src/表 [1](a).ts")
+    assert.equal(looksLikeFilePath("src/表 🧭.ts", { allowSpaces: true }), true)
+    assert.deepEqual(parseFileTarget("src/你好.ts:2-4"), { path: "src/你好.ts", line: 2, endLine: 4 })
   })
 
   test("looksLikeFilePath covers common extensions and extensionless names while rejecting URLs/versions/domains", () => {
@@ -190,6 +207,27 @@ describe("ui/src/shell/filePreview.ts: file reference parsing and bare path dete
     }
   })
 
+  test("short citations are bound to the reply, block, and turn that supplied them", () => {
+    const read = path => ({ kind: "tool", input: { path } })
+    const items = [
+      { kind: "user", key: "q1" },
+      { kind: "assistant", key: "a1", blocks: [read("alpha/index.ts"), { kind: "text" }, read("later/index.ts")] },
+      { kind: "user", key: "q2" },
+      { kind: "assistant", key: "tools", blocks: [read("beta/index.ts")] },
+      { kind: "assistant", key: "a2", blocks: [{ kind: "text" }] },
+    ]
+    const first = { itemKey: "a1", blockIndex: 1 }
+    const second = { itemKey: "a2", blockIndex: 0 }
+    assert.deepEqual(fileRefChoices("index.ts:2-4", items, first), ["alpha/index.ts#L2-L4"])
+    assert.deepEqual(fileRefChoices("index.ts:2", items, second), ["beta/index.ts#L2"])
+    assert.deepEqual(fileRefChoices("index.ts", items, { itemKey: "evicted", blockIndex: 0 }), ["index.ts"])
+    items[3].blocks.push(read("gamma/index.ts"), read("beta/index.ts"))
+    assert.deepEqual(fileRefChoices("index.ts:2", items, second).sort(), ["beta/index.ts#L2", "gamma/index.ts#L2"])
+    assert.deepEqual(fileRefChoices("./index.ts:2", items, second), ["./index.ts#L2"])
+    assert.deepEqual(fileRefChoices("alpha/index.ts:2", items, second), ["alpha/index.ts#L2"])
+    assert.equal(resolveFileRefFromItems("index.ts", items, second), "index.ts")
+  })
+
   test("resolveRelativeFilePath and resolveFileRefFromItems resolve relative paths and short filenames", () => {
     assert.equal(resolveRelativeFilePath("docs/guide/intro.md", "../api.md#L12-L20"), "docs/api.md#L12-L20")
     assert.equal(resolveRelativeFilePath("AGENTS.md", "./README.md"), "README.md")
@@ -267,6 +305,114 @@ describe("extension + attach.cjs: cwd suffix lookup and device-level get_file fo
     assert.throws(() => ext.readFileInRoot(root, "hidden.ts"), (e) => e.code === "not_found")
     assert.throws(() => ext.readFileInRoot(root, "escape.txt"), (e) => e.code === "not_found" || e.code === "cwd_not_allowed")
     assert.throws(() => ext.readFileInRoot(root, "../secret.txt"), (e) => e.code === "cwd_not_allowed")
+  })
+
+  test("extension and attach protect the current installation and actual private files, with ordinary templates and project names still readable", t => {
+    const root = fs.realpathSync.native(tmpDir("pi-private-files-"))
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+    const save = (name, content = "fixture") => {
+      const file = path.join(root, name)
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(file, content)
+      return file
+    }
+    const options = {
+      env: {}, deployRoot: root, agentDir: path.join(root, "custom-profile"),
+      keyFilePath: save("custom.identity"), envFile: save("private.profile"),
+    }
+    const blocked = [
+      ".custom.identity.tmp-private", ".private.profile.tmp-private", ".pi-remote-device.key.json.tmp-001",
+      "custom.identity", "private.profile", ".env", ".env.local", ".env.production", ".npmrc",
+      ".ssh/id_ed25519", ".aws/credentials", ".git/config", "relay/config.json", "data/rooms/notes.txt",
+      "custom-profile/auth.json", "custom-profile/settings.json", "custom-profile/models.json", "custom-profile/mcp.json",
+      "custom-profile/auth.json.bak", "custom-profile/mcp-auth.json", "custom-profile/mcp.log.1",
+      "custom-profile/.mcp.json.tmp-private", ".pi/settings.json", ".pi/mcp.json", ".pi/agent/models.json",
+      "pi-remote-credentials-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.tmp",
+    ]
+    const ordinary = ["config.json", "auth.json", "models.json", "docs/settings.json", "docs/relay/config.json",
+      "logs/report.jsonl", ".env.example", ".env.sample", ".env.template", "version.txt"]
+    for (const item of [...blocked, ...ordinary]) save(item)
+    save("history/mixed.jsonl", JSON.stringify({ type: "session", id: "mixed", cwd: root }) + "\n")
+    blocked.push("history/mixed.jsonl")
+    if (process.platform !== "win32") {
+      fs.symlinkSync(options.keyFilePath, path.join(root, "alias.txt"))
+      fs.symlinkSync(path.join(root, "custom-profile"), path.join(root, "another"))
+      fs.linkSync(options.keyFilePath, path.join(root, "linked.txt"))
+      fs.symlinkSync(save("other.txt"), path.join(root, "auth-link"))
+      options.attachFile = path.join(root, "auth-link")
+      blocked.push("alias.txt", "another/auth.json", "linked.txt", "other.txt")
+    }
+    for (const reader of [readFileCjs, ext.readFileInRoot]) {
+      const read = name => reader(root, name, process.platform, options)
+      for (const name of blocked) {
+        assert.throws(() => read(name), e => e.code === "fs_denied" && !e.message.includes(root), name)
+      }
+      for (const name of ordinary) assert.equal(read(name).data, "fixture", name)
+      save("a/same.txt")
+      save("b/same.txt")
+      assert.throws(() => read("same.txt"), { code: "not_found" })
+      assert.equal(read("a/same.txt").data, "fixture")
+      if (process.platform === "linux") assert.throws(() => read("Version.txt"), { code: "not_found" })
+    }
+  })
+
+  test("file preview refuses pipes before opening and rejects replacements during a read", { skip: process.platform === "win32" }, t => {
+    const root = fs.realpathSync.native(tmpDir("pi-file-race-"))
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+    const target = path.join(root, "note.txt")
+    const pipe = path.join(root, "pipe")
+    assert.equal(require("node:child_process").spawnSync("mkfifo", [pipe]).status, 0)
+    for (const reader of [readFileCjs, ext.readFileInRoot]) assert.throws(() => reader(root, pipe), { code: "unsupported" })
+    fs.writeFileSync(target, "old")
+    const original = fs.readSync
+    let swapped = false
+    fs.readSync = function (...args) {
+      const n = original.apply(this, args)
+      if (!swapped) {
+        swapped = true
+        fs.renameSync(target, target + ".old")
+        fs.writeFileSync(target, "new")
+      }
+      return n
+    }
+    try {
+      assert.throws(() => readFileCjs(root, "note.txt"), { code: "revision_conflict" })
+      assert.equal(swapped, true)
+    } finally { fs.readSync = original }
+    assert.equal(readFileCjs(root, "note.txt").data, "new")
+  })
+
+  test("prefetch respects protected paths, socket changes and same-size edits with restored mtime", async t => {
+    const root = fs.realpathSync.native(tmpDir("pi-private-prefetch-"))
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+    const note = path.join(root, "note.txt")
+    fs.writeFileSync(note, "first")
+    fs.writeFileSync(path.join(root, ".env"), "private contents")
+    fs.utimesSync(note, 50, 50)
+    const sent = []
+    const bridge = {
+      cwd: root, roomId: "session", authed: true, ws: {}, platform: process.platform,
+      roomKeyCache: new Map(), contentReady: () => false, send: frame => sent.push(frame),
+    }
+    const prefetch = async content => {
+      ext.bridgePrefetchMessageFiles(bridge, { role: "assistant", content })
+      await new Promise(resolve => setTimeout(resolve, 90))
+    }
+    const stale = prefetch("\x60note.txt\x60")
+    bridge.ws = {}
+    await stale
+    assert.equal(sent.length, 0)
+    await prefetch("\x60.env\x60 and \x60note.txt\x60")
+    assert.deepEqual(sent.map(frame => frame.file?.data), ["first"])
+    fs.writeFileSync(note, "other")
+    fs.utimesSync(note, 50, 50)
+    await prefetch("\x60note.txt\x60")
+    assert.deepEqual(sent.map(frame => frame.file?.data), ["first", "other"])
+    ext.bridgeInvalidateFileCacheForTool(bridge, { toolName: "write", args: { path: ".env" } })
+    assert.deepEqual(sent.at(-1).paths, [])
+    bridge.relayAuth = "key"
+    await prefetch("\x60note.txt\x60")
+    assert.equal(sent.length, 3, "a missing ACK must not enable plaintext prefetch")
   })
 
   test("deploy/lib/read-file.cjs and attach.cjs onGetFile: allowlisted cwd, archived sessionId dir, and strict rejection", async (t) => {
@@ -394,7 +540,7 @@ describe("relay/viewer.js: cwd/sessionId-aware get_file routing", () => {
     async function connect(role) {
       const client = wsClient(role === "local" ? relay.localPort : relay.viewerPort)
       await client.opened
-      client.send({ type: "auth", role, token: role === "local" ? relay.cfg.localToken : relay.cfg.viewerToken })
+      client.send({ type: "auth", proto: 5, role, token: role === "local" ? relay.cfg.localToken : relay.cfg.viewerToken })
       assert.equal((await client.wait((f) => f.type === "auth_result")).ok, true)
       return client
     }
@@ -405,7 +551,7 @@ describe("relay/viewer.js: cwd/sessionId-aware get_file routing", () => {
       return host
     }
     const attach = await connect("local")
-    attach.send({ type: "device_register", device: { id: deviceId, name: "host", platform: "linux", projects: [cwd] } })
+    attach.send({ type: "device_register", device: { sessionAccess: "all", requiresSealedContent: false, id: deviceId, name: "host", platform: "linux", projects: [cwd] } })
     await attach.wait((f) => f.type === "room_list")
     const a = await join("room-a")
     const viewer = await connect("viewer")
@@ -481,15 +627,15 @@ describe("relay/viewer.js: cwd/sessionId-aware get_file routing", () => {
     })
     await Promise.all([attachConn.opened, roomConn.opened, viewerConn.opened])
 
-    attachConn.send({ type: "auth", role: "local", token: LOCAL_TOK })
+    attachConn.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOK })
     await attachConn.wait((f) => f.type === "auth_result")
     attachConn.send({
       type: "device_register",
-      device: { id: DEV, name: "Workstation", platform: "darwin", projects: ["/work/a", "/work/b"], windowExpiresAt: Date.now() + 3600_000 },
+      device: { sessionAccess: "all", requiresSealedContent: false, id: DEV, name: "Workstation", platform: "darwin", projects: ["/work/a", "/work/b"], windowExpiresAt: Date.now() + 3600_000 },
     })
     await attachConn.wait((f) => f.type === "room_list")
 
-    roomConn.send({ type: "auth", role: "local", token: LOCAL_TOK })
+    roomConn.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOK })
     await roomConn.wait((f) => f.type === "auth_result")
     roomConn.send({
       type: "room_register",
@@ -497,9 +643,12 @@ describe("relay/viewer.js: cwd/sessionId-aware get_file routing", () => {
     })
     await roomConn.wait((f) => f.type === "room_registered")
 
-    viewerConn.send({ type: "auth", role: "viewer", token: VIEWER_TOK })
+    viewerConn.send({ type: "auth", proto: 5, role: "viewer", token: VIEWER_TOK })
     await viewerConn.wait((f) => f.type === "auth_result")
 
+    const row = { id: "sess-b", cwd: "/work/b", path: "/home/u/.pi/sessions/sess-b.jsonl",
+      name: "Archived", updatedAt: Date.now(), fileRevision: "confirmed" }
+    assert.equal(relay.index.applyManifest("admin", DEV, { full: true, sessions: [row], updatedAt: row.updatedAt }).ok, true)
     // 1. Request file in /work/b (no online room) -> routes to attachConn, never room-a
     viewerConn.send({
       type: "command",
@@ -570,14 +719,118 @@ describe("UI wiring contracts: PiProse / PiFilePane / PaneContainer / Transcript
     assert.match(container, /forceRefresh: true/)
 
     const transcript = readSource("ui/src/pi/containers/TranscriptContainer.tsx")
-    assert.match(transcript, /resolveFileRefFromItems\(path, itemsRef\.current\)/)
+    assert.match(transcript, /fileRefChoices\(path, pinned\.current \?\? itemsRef\.current, origin\)/)
 
-    const relay = readSource("ui/src/relay/useRelay.ts")
+    const relay = readSource("ui/src/relay/useRelayFilePreview.ts")
     assert.match(relay, /runDeviceCommand\(deviceId, "get_file", args\)/)
   })
 })
 
 describe("relay 5-minute ephemeral file cache and auto-prefetch (relay/fileCache.js + extension/src/file-prefetch.ts)", () => {
+  test("a delayed missing response cannot erase newer content, prefetches or a moved alias", () => {
+    const cache = new EphemeralFileCache({ sweepIntervalMs: 0 })
+    const scope = { deviceId: "desk", cwd: "/work" }
+    const name = "state.md"
+    const file = (data, resolvedPath) => ({ encoding: "utf8", data, resolvedPath })
+    const first = cache.beginRead(scope, name)
+    assert.ok(cache.beginRead(scope, name)(file("new")))
+    assert.equal(first(null), false)
+    assert.equal(cache.get(scope, name).data, "new")
+    const removed = cache.beginRead(scope, name)
+    assert.ok(cache.put(scope, { path: name, file: file("moved", "reports/state.md") }))
+    assert.equal(removed(null), false)
+    assert.equal(cache.get(scope, name).data, "moved")
+    const stale = cache.beginRead(scope, name)
+    assert.ok(cache.beginRead(scope, "reports/state.md")(null))
+    assert.equal(stale(file("old", "reports/state.md")), false)
+    assert.equal(cache.get(scope, name), null)
+    cache.dispose()
+  })
+
+  test("fresh inserts avoid repeated expiry scans without relying on an increasing clock", () => {
+    let now = 10000
+    const cache = new EphemeralFileCache({ now: () => now, ttlMs: 100, maxItems: 512, sweepIntervalMs: 0 })
+    const scope = { deviceId: "desk", cwd: "/work" }
+    const add = name => cache.put(scope, { path: name, file: { encoding: "utf8", data: "file" } })
+    let visits = 0
+    const entries = cache.entries.values.bind(cache.entries)
+    cache.entries.values = function* () {
+      for (const entry of entries()) {
+        visits++
+        yield entry
+      }
+    }
+    for (let i = 0; i < 250; i++) assert.ok(add("report-" + i + ".csv"))
+    assert.equal(visits, 0)
+    now -= 30
+    assert.ok(add("late.csv"))
+    now += 100
+    assert.equal(cache.sweep(), 1)
+    assert.equal(cache.get(scope, "late.csv"), null)
+    assert.equal(cache.get(scope, "report-0.csv").data, "file")
+    now += 30
+    assert.equal(cache.sweep(), 250)
+    assert.equal(cache.stats().totalBytes, 0)
+    cache.dispose()
+  })
+
+  test("a short citation never reveals an older root copy after a move or a newer folder match", () => {
+    const cache = new EphemeralFileCache({ sweepIntervalMs: 0 })
+    const scope = { deviceId: "desk", cwd: "/work" }
+    const fresh = (path, data, resolvedPath) => cache.put(scope, { path, file: { encoding: "utf8", data, resolvedPath } })
+    assert.ok(fresh("report.md", "root"))
+    const late = cache.beginRead(scope, "report.md")
+    assert.ok(fresh("report.md", "moved", "notes/report.md"))
+    assert.equal(cache.stats().count, 1)
+    assert.equal(cache.stats().totalBytes, 5)
+    assert.equal(cache.get(scope, "report.md").resolvedPath, "notes/report.md")
+    assert.equal(cache.invalidate(scope, ["notes/report.md"]), 1)
+    assert.equal(cache.get(scope, "report.md"), null)
+    assert.equal(late({ encoding: "utf8", data: "stale" }), false)
+    assert.ok(fresh("report.md", "first", "a/report.md"))
+    assert.ok(fresh("report.md", "second", "b/report.md"))
+    assert.equal(cache.get(scope, "a/report.md").data, "first")
+    assert.equal(cache.invalidate(scope, ["a/report.md"]), 1)
+    assert.equal(cache.get(scope, "report.md").data, "second")
+    assert.equal(cache.invalidate(scope, ["b/report.md"]), 1)
+    assert.equal(cache.get(scope, "report.md"), null)
+    assert.equal(cache.stats().totalBytes, 0)
+    cache.dispose()
+  })
+
+  test("a fresh response larger than the memory budget retires the prior preview and blocks delayed reads", () => {
+    const cache = new EphemeralFileCache({ maxBytes: 16, sweepIntervalMs: 0 })
+    const scope = { deviceId: "desk", cwd: "/work" }
+    const file = data => ({ encoding: "utf8", data, resolvedPath: "docs/readme.md" })
+    cache.put(scope, { path: "other.txt", file: { encoding: "utf8", data: "leave" } })
+    cache.put(scope, { path: "readme.md", file: file("old") })
+    const early = cache.beginRead(scope, "docs/readme.md")
+    const late = cache.beginRead(scope, "readme.md")
+    const current = cache.beginRead(scope, "docs/readme.md")
+    assert.equal(current(file("📝".repeat(6))), false)
+    assert.equal(cache.get(scope, "readme.md"), null)
+    assert.equal(cache.get(scope, "docs/readme.md"), null)
+    assert.equal(cache.get(scope, "other.txt").data, "leave")
+    assert.equal(early(file("older")), false)
+    assert.equal(late(file("stale")), false)
+    const slow = cache.beginRead(scope, "readme.md")
+    assert.ok(cache.beginRead(scope, "readme.md")(file("new")))
+    assert.equal(slow(file("📝".repeat(6))), false)
+    assert.equal(cache.get(scope, "docs/readme.md").data, "new")
+    cache.dispose()
+  })
+
+  test("cached binary previews report decoded size and charge the encoded payload to memory", () => {
+    const cache = new EphemeralFileCache({ sweepIntervalMs: 0 })
+    const scope = { roomId: "sample" }
+    for (const [data, size] of [["QQ==", 1], ["AAE=", 2], ["A A E\n", 2], ["AAEC", 3], ["", 0]]) {
+      assert.ok(cache.put(scope, { path: "sample.png", file: { encoding: "base64", data } }))
+      assert.equal(cache.get(scope, "sample.png").size, size)
+      assert.equal(cache.stats().totalBytes, data.length)
+    }
+    cache.dispose()
+  })
+
   test("cache backfill respects refresh order, prefetch, alias invalidation and independent paths", () => {
     const cache = new EphemeralFileCache({ sweepIntervalMs: 0, maxItems: 4 })
     const scope = { deviceId: "dev", cwd: "C:/work", platform: "win32" }
@@ -682,7 +935,7 @@ describe("relay 5-minute ephemeral file cache and auto-prefetch (relay/fileCache
     cache.dispose()
   })
 
-  test("relay e2e: file_cache_put serves hits within TTL without bothering host; refetches on expiry; forceRefresh & invalidate work", async (t) => {
+  test("relay e2e: cache hits, refresh failures, host edits and reopening a removed file", async (t) => {
     const dataDir = tmpDir("pi-relay-cache-")
     t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
     const LOCAL_TOK = "test-local-token-file-cache"
@@ -694,11 +947,13 @@ describe("relay 5-minute ephemeral file cache and auto-prefetch (relay/fileCache
       localToken: LOCAL_TOK,
       viewerToken: VIEWER_TOK,
       dataDir,
-      fileCacheTtlMs: 90,
+      fileCacheTtlMs: DEFAULT_FILE_CACHE_TTL_MS,
       quiet: true,
       exitOnListenError: false,
     })
     t.after(() => relay.close())
+    let now = 1000
+    t.mock.method(relay.fileCache, "now", () => now)
 
     function makeClient(port) {
       const ws = new WebSocket(`ws://127.0.0.1:${port}`)
@@ -717,6 +972,13 @@ describe("relay 5-minute ephemeral file cache and auto-prefetch (relay/fileCache
       return {
         opened: new Promise((res, rej) => { ws.once("open", res); ws.once("error", rej) }),
         send: (f) => ws.send(JSON.stringify(f)),
+        async flush() {
+          // A pong follows the earlier data frames on this connection.
+          // Cache writes are synchronous and have no application receipt.
+          const reply = once(ws, "pong", { signal: AbortSignal.timeout(4000) })
+          ws.ping()
+          await reply
+        },
         wait: (pred, timeoutMs = 4000) => {
           const idx = queue.findIndex(pred)
           if (idx >= 0) return Promise.resolve(queue.splice(idx, 1)[0])
@@ -738,7 +1000,7 @@ describe("relay 5-minute ephemeral file cache and auto-prefetch (relay/fileCache
     t.after(() => { localConn.close(); viewerConn.close() })
     await Promise.all([localConn.opened, viewerConn.opened])
 
-    localConn.send({ type: "auth", role: "local", token: LOCAL_TOK })
+    localConn.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOK })
     await localConn.wait((f) => f.type === "auth_result")
     localConn.send({
       type: "room_register",
@@ -746,7 +1008,7 @@ describe("relay 5-minute ephemeral file cache and auto-prefetch (relay/fileCache
     })
     await localConn.wait((f) => f.type === "room_registered")
 
-    viewerConn.send({ type: "auth", role: "viewer", token: VIEWER_TOK })
+    viewerConn.send({ type: "auth", proto: 5, role: "viewer", token: VIEWER_TOK })
     await viewerConn.wait((f) => f.type === "auth_result")
 
     // 1. Auto-prefetch file referenced by model (file_cache_put)
@@ -757,17 +1019,19 @@ describe("relay 5-minute ephemeral file cache and auto-prefetch (relay/fileCache
       path: "AGENTS.md",
       file: { name: "AGENTS.md", mimeType: "text/markdown", size: 8, encoding: "utf8", data: "# cached", truncated: false },
     })
-    await new Promise((r) => setTimeout(r, 20))
+    await localConn.flush()
 
-    // 2. Hit within TTL -> served from relay cache without querying host
+    assert.equal(relay.fileCache.stats().count, 1)
+    now += DEFAULT_FILE_CACHE_TTL_MS - 1
+    // The last millisecond is still served without querying the host.
     viewerConn.send({ type: "command", id: "c-hit-1", room: "room-cache", command: "get_file", args: { path: "AGENTS.md" } })
     const ackHit = await viewerConn.wait((f) => f.type === "ack" && f.id === "c-hit-1")
     assert.equal(ackHit.ok, true)
     assert.equal(ackHit.data.data, "# cached")
     assert.equal(localConn.popMatching((f) => f.type === "command" && f.command === "get_file"), null, "cache hit must not forward get_file to host")
 
-    // 3. Past TTL -> pulls live from host and backfills cache
-    await new Promise((r) => setTimeout(r, 110))
+    // At expiry, refetch from the host and refill the cache.
+    now++
     viewerConn.send({ type: "command", id: "c-miss-2", room: "room-cache", command: "get_file", args: { path: "AGENTS.md" } })
     const pullFwd = await localConn.wait((f) => f.type === "command" && f.command === "get_file")
     localConn.send({
@@ -799,9 +1063,40 @@ describe("relay 5-minute ephemeral file cache and auto-prefetch (relay/fileCache
     const ackForce = await viewerConn.wait((f) => f.type === "ack" && f.id === "c-force-4")
     assert.equal(ackForce.data.data, "# forced!")
 
+    // A refresh that confirms removal has to retire the last good copy.
+    // A transient failure alone makes no such statement about the file.
+    const refresh = async (id, code) => {
+      viewerConn.send({ type: "command", id, room: "room-cache", command: "get_file", args: { path: "AGENTS.md", forceRefresh: true } })
+      const request = await localConn.wait(f => f.type === "command" && f.command === "get_file")
+      localConn.send({ type: "command_result", room: "room-cache", id: request.id, ok: false, code })
+      const failure = await viewerConn.wait(f => f.type === "ack" && f.id === id)
+      assert.equal(failure.ok, false)
+      assert.equal(failure.code, code)
+    }
+    await refresh("temporary", "internal")
+    assert.equal(relay.fileCache.stats().count, 1)
+    await refresh("gone", "not_found")
+    assert.equal(relay.fileCache.stats().count, 0)
+    viewerConn.send({ type: "command", id: "reopened", room: "room-cache", command: "get_file", args: { path: "AGENTS.md" } })
+    const reopened = await localConn.wait(f => f.type === "command" && f.command === "get_file")
+    localConn.send({ type: "command_result", room: "room-cache", id: reopened.id, ok: true,
+      data: { name: "AGENTS.md", encoding: "utf8", data: "new file" } })
+    const newFile = await viewerConn.wait(f => f.type === "ack" && f.id === "reopened")
+    assert.equal(newFile.data.data, "new file")
+    assert.equal(relay.fileCache.stats().count, 1)
+
+    for (const code of ["unsupported", "payload_too_large"]) {
+      await refresh("changed-" + code, code)
+      assert.equal(relay.fileCache.stats().count, 0)
+      localConn.send({ type: "file_cache_put", room: "room-cache", path: "AGENTS.md",
+        file: { name: "AGENTS.md", encoding: "utf8", data: "updated" } })
+      await localConn.flush()
+      assert.equal(relay.fileCache.stats().count, 1)
+    }
+
     // 5. file_cache_invalidate immediately clears cache
     localConn.send({ type: "file_cache_invalidate", room: "room-cache", cwd: "/work/demo", paths: ["AGENTS.md"] })
-    await new Promise((r) => setTimeout(r, 20))
+    await localConn.flush()
     assert.equal(relay.fileCache.stats().count, 0)
   })
 

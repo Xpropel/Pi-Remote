@@ -10,9 +10,12 @@ const path = require("node:path");
 // not reach the socket. The file carries no session IDs or prompt text.
 const WIDTH = 32;
 const SPENT = Buffer.alloc(WIDTH, 45);
+/** @param {string} table */
 const fileOf = table => path.join(path.dirname(table), "schedules.handoff");
 
+/** @param {string | null | undefined} table @param {number} max */
 function unspentTickets(table, max) {
+  /** @type {Set<string>} */
   const tickets = new Set();
   if (!table) return tickets;
   try {
@@ -29,6 +32,7 @@ function unspentTickets(table, max) {
   return tickets;
 }
 
+/** @param {string} table @param {number} count */
 function prepareHandoff(table, count) {
   const tickets = Array.from({ length: count }, () => crypto.randomBytes(WIDTH / 2).toString("hex"));
   const file = fileOf(table);
@@ -37,6 +41,7 @@ function prepareHandoff(table, count) {
   try {
     fd = fs.openSync(temp, "wx", 0o600);
     fs.writeFileSync(fd, tickets.join(""));
+    if (fs.fstatSync(fd).size !== count * WIDTH) throw new Error("Incomplete handoff");
     fs.fsyncSync(fd);
     fs.renameSync(temp, file);
   } catch (error) {
@@ -48,12 +53,14 @@ function prepareHandoff(table, count) {
   }
   return {
     tickets,
+    /** @param {number} index */
     spend(index) {
       // Durable before handing control to a possibly synchronous host.
       // A torn overwrite can only invalidate a ticket, never create one.
       if (fs.writeSync(fd, SPENT, 0, WIDTH, index * WIDTH) !== WIDTH) throw new Error("short write");
       fs.fsyncSync(fd);
     },
+    /** @param {boolean} keep */
     close(keep) {
       try { fs.closeSync(fd); } catch {}
       if (!keep) try { fs.unlinkSync(file); } catch {}

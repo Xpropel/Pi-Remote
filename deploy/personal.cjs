@@ -10,18 +10,32 @@ const HELP = `npm run personal
   Prepare this computer for private use. Existing keys stay in place.
 npm run personal -- --plan
   Preview setup without installing packages or writing configuration.
+npm run personal -- --replace-extension [--plan]
+  Review the plan first if Pi already has a customized extension. This option
+  saves the existing files outside Pi's extensions folder before replacing
+  them. Stop Pi first. The command prints the path to the restore instructions.
 npm run personal -- --workspace="PATH" [--workspace="PATH"] [--projects-only]
-  Replace the launch list with existing folders. Browse them and their
-  subfolders, or use --projects-only to disable browsing. Combine with
-  --plan to preview. The active Pi session and history remain shared.
+  Replace the project list with existing folders. Existing sharing
+  restrictions stay in place. Combine with --plan to preview.
 npm run personal -- --projects-only
-  Keep the listed projects and disable folder browsing while stopped.
+  Limit shared sessions, usage and remote starts to the exact listed
+  folders and disable browsing. An empty list shares no sessions.
+npm run personal -- --session-access=all
+  Share sessions and usage from all projects again. This alone does
+  not enable folder browsing. Change these settings while stopped.
 npm run personal -- --check
   Check the local installation without changing files.
 npm run personal -- --diagnose
   Check installation, profile, local service and recovery steps without changing files.
 npm run --silent personal -- --diagnose --json
   Print a shareable JSON report to stdout. No file paths, credentials or logs.
+npm run personal -- --backup=NEW_FOLDER [--data=DATA_FOLDER]
+  Stop the personal relay first. Copy its account and room data and verify the copy.
+npm run personal -- --verify-backup=FOLDER [--expect=SHA256] [--check-history]
+  Check a saved copy without changing it or starting a service.
+  Add --check-history to compare stored transcript sequences and checkpoint counts.
+npm run personal -- --restore-backup=FOLDER --out=NEW_DATA_FOLDER [--expect=SHA256]
+  Verify before restoring into a new folder. Existing installations stay in place.
 npm run personal -- --status
   Check the two running listeners and web app without starting a service.
 npm run personal -- --lan[=<private IPv4 address>]
@@ -35,7 +49,7 @@ npm run personal -- --relocate
 npm run personal -- --rebuild
   Rebuild web assets from this checkout.
 npm run personal -- --rollback-web
-  Restore the previous web app without changing Pi or credentials.`;
+  Restore the previous compatible web app without changing Pi or credentials.`;
 
 function readyNode(value) {
   const [major, minor] = value.split(".").map(Number);
@@ -92,7 +106,7 @@ function runNpm(cwd, args, { platform = process.platform, env = process.env, spa
     cwd, stdio: "inherit", windowsHide: true, ...extra, env: { ...env, ...extraEnv, PI_GALLERY: "0" },
   });
   if (result.error || result.status !== 0) {
-    const error = new Error("npm " + args[0] + " failed. Check the npm output above, then run npm run personal again.");
+    const error = new Error("npm " + args[0] + " failed. Check the npm output above, then retry the setup command.");
     // A compiler can fail after its initial import. Do not retry startup
     // errors, interrupted commands or dependency installation failures.
     if (args[0] === "run" && args[1] === "build" && !result.error && !result.signal &&
@@ -109,6 +123,10 @@ function webReady(...args) {
   return require("./lib/personal-web.cjs").webReady(...args);
 }
 
+function dataCommand(args) {
+  return args.some(value => /^--(?:backup|verify-backup|restore-backup|check-history)(?:=|$)/.test(value));
+}
+
 function configure({ root = ROOT, env = process.env, args = [], write = console.log, run = runNpm, inspectPi, getInterfaces } = {}) {
   if (args.includes("--help")) return write(HELP);
   if (args.includes("--diagnose")) {
@@ -123,12 +141,20 @@ function configure({ root = ROOT, env = process.env, args = [], write = console.
       return report;
     });
   }
+  if (dataCommand(args)) {
+    if (!readyNode(process.versions.node)) throw new Error("Install Node.js 22.18 or newer, then retry.");
+    return require("./lib/personal-data.cjs").run({ root: path.resolve(root), env, args, write });
+  }
   const { networkOption } = require("./lib/personal-network.cjs");
   const { restorePrevious } = require("./lib/personal-web.cjs");
   const { withProcessLock } = require("../relay/dirLock.js");
+  const replaceExtension = args.includes("--replace-extension");
+  if (replaceExtension && (args.length > 2 || (args.length === 2 && !args.includes("--plan")))) {
+    throw new Error("Use --replace-extension alone or with --plan.");
+  }
   const folders = require("./lib/personal-folders.cjs").folderOptions(args, path.resolve(root));
   const network = networkOption(args[0]);
-  if (!folders && (args.length > 1 || args.some(arg => !network && !["--check", "--status", "--plan", "--rebuild", "--rollback-web", "--relocate"].includes(arg)))) {
+  if (!replaceExtension && !folders && (args.length > 1 || args.some(arg => !network && !["--check", "--status", "--plan", "--rebuild", "--rollback-web", "--relocate"].includes(arg)))) {
     throw new Error("Unknown or incompatible options. Try npm run personal -- --help.");
   }
   if (!readyNode(process.versions.node)) throw new Error("Install Node.js 22.18 or newer, then retry.");
@@ -138,7 +164,7 @@ function configure({ root = ROOT, env = process.env, args = [], write = console.
   const preview = args.includes("--plan");
   const rebuild = args.includes("--rebuild");
   const execute = () => args.includes("--rollback-web") ? restorePrevious(root, write)
-    : install({ root, env, write, run, inspectPi, check, status, preview, rebuild, network, folders, getInterfaces, relocate: args.includes("--relocate") });
+    : install({ root, env, write, run, inspectPi, check, status, preview, rebuild, network, folders, getInterfaces, replaceExtension, relocate: args.includes("--relocate") });
   if (check || preview) return execute();
   try { return withProcessLock(path.join(root, ".personal-setup.lock"), execute); }
   catch (error) {
@@ -147,20 +173,20 @@ function configure({ root = ROOT, env = process.env, args = [], write = console.
   }
 }
 
-function install({ root, env, write, run, inspectPi, check, status, preview, rebuild, network, folders, getInterfaces, relocate }) {
+function install({ root, env, write, run, inspectPi, check, status, preview, rebuild, network, folders, getInterfaces, replaceExtension, relocate }) {
   if (fs.existsSync(path.join(root, ".pi-remote-device.pending"))) {
     require("./lib/component-update.cjs").recoverAtStartup(root, env, [], check || preview);
   }
-  const { changeFolders, reportFolders } = require("./lib/personal-folders.cjs");
+  const { changeFolders, reportFolders, effectiveFolders } = require("./lib/personal-folders.cjs");
   const { recoverSetup } = require("./lib/local-config.cjs");
-  const { setupLocal } = require("./setup.cjs");
+  const { setupLocal, localTemplate } = require("./setup.cjs");
   const { initEnvFile, autoProfilePath, resolvePiBinary } = require("./lib/attach-env.cjs");
-  const { recoverSync, extensionMatches, syncProfile } = require("./lib/sync-profile.cjs");
+  const { recoverSync, extensionMatches, extensionStatus, syncProfile, installError } = require("./lib/sync-profile.cjs");
   const { inspectWeb } = require("./lib/personal-web.cjs");
   const { inspectRuntime, verifyEntryPoints, lockedWebSocket, runtimeReady, prepareRuntime } = require("./lib/personal-runtime.cjs");
   const { reportNetwork, setNetwork, showStatus } = require("./lib/personal-network.cjs");
   const { planMove, recoverMove } = require("./lib/personal-move.cjs");
-  const { regular, readObject, readPair, validateProfile, validateEnvironment, autoAttachEnabled } = require("./lib/personal-config.cjs");
+  const { regular, readObject, readPair, readPairSnapshot, validateProfile, validateEnvironment, autoAttachEnabled, effectiveNetwork, pairingIssue } = require("./lib/personal-config.cjs");
   const source = path.join(root, "extension", "pi-remote-sync.ts");
   const profileFile = autoProfilePath(env);
   const dest = path.join(path.dirname(profileFile), "extensions", "pi-remote-sync.ts");
@@ -176,12 +202,20 @@ function install({ root, env, write, run, inspectPi, check, status, preview, reb
       !regular(path.join(root, "deploy", "attach.cjs"), "attach launcher")) {
     throw new Error("Incomplete checkout. Restore the extension and attach launcher from the same release.");
   }
-  const existingExtension = extensionMatches(source, dest);
-  let pair = readPair(root, { requireIdentity: check });
+  const snapshot = readPairSnapshot(root, { requireIdentity: check });
+  let pair = snapshot?.pair ?? null;
+  folders = effectiveFolders(folders, pair?.vars, env);
   if (!move) validateEnvironment(root, profileFile, env, pair);
-  if (pair) require("../relay/access").validateAccess(pair.config);
-  if (folders && pair && profile && !preview) return changeFolders({ root, env, profileFile, folders, write });
-  const piBin = resolvePiBinary(path.join(root, ".env"), env, move?.vars || pair?.vars);
+  if (pair) require("../relay/access").validateAccess(effectiveNetwork(pair.config, env, getInterfaces));
+  if (folders && snapshot && profile && !preview) return changeFolders({ root, env, profileFile, folders, write, snapshot });
+  const initial = !pair && !check ? localTemplate(root, folders) : null;
+  const installedExtension = extensionStatus(source, dest);
+  if (installedExtension.problem && !replaceExtension) {
+    const issue = require("./lib/extension-runtime.cjs").conflict(installedExtension.problem, "npm run personal -- --replace-extension");
+    if (!preview) throw issue;
+    return write("Setup would stop. " + issue.message + " Add --plan to preview the replacement.");
+  }
+  const piBin = resolvePiBinary(path.join(root, ".env"), env, move?.vars || pair?.vars || initial?.vars);
   const piEnv = { ...env, PI_REMOTE_PI_BIN: piBin };
   const { version: piVersion, warning } = inspectPi ? { version: inspectPi(piEnv) } : inspectRuntime(piEnv);
   if (warning) write("[WARN] " + warning + " Use a compatible Node.js version when starting Pi.");
@@ -191,12 +225,22 @@ function install({ root, env, write, run, inspectPi, check, status, preview, reb
     write(runtimeReady(root, wsVersion) ? "Keep the installed relay dependencies." : "Install or repair the locked relay dependencies.");
     const web = inspectWeb(root);
     write(web.state.pending ? "Finish the interrupted web update." : web.ready ? "Keep the existing web app." :
+      web.bundled ? "Use the verified bundled web app without installing UI dependencies." :
+      web.reusePrevious ? "Restore the verified web build matching this checkout without reinstalling UI dependencies." :
       web.changed || (!web.intact && !web.saved) ? "Build and verify the web app." : "Repair damaged web files from the verified copy.");
     write(!pair ? "Create local credentials and a device ID." : "Keep the existing credentials and initialize any missing device ID.");
-    if (folders?.PI_REMOTE_PROJECTS) write("Replace the configured project list. Active Pi sessions and history stay shared.");
-    reportFolders(root, { ...(pair?.vars || { PI_REMOTE_PROJECTS: root }), ...folders }, env, write);
-    if (pair) reportNetwork(pair.config, write, getInterfaces);
-    write(existingExtension ? "Keep the installed Pi extension." : "Install the Pi extension.");
+    if (folders?.PI_REMOTE_PROJECTS) write("Replace the configured project list.");
+    reportFolders(root, { ...(pair?.vars || initial?.vars), ...folders }, env, write);
+    if (pair) {
+      const effective = effectiveNetwork(pair.config, env, getInterfaces);
+      reportNetwork(effective, write, getInterfaces);
+      const issue = pairingIssue(root, effective, pair.vars, env);
+      if (issue) write(issue);
+    }
+    if (installedExtension.problem) write("Back up the customized extension outside Pi's extensions folder, then replace it. The backup includes RESTORE.txt.");
+    else if (installedExtension.current && !installedExtension.linked && !installedExtension.known) {
+      write("Adopt the matching Pi extension and record the installed files for updates.");
+    } else write(installedExtension.current ? "Keep the installed Pi extension." : "Install the Pi extension.");
     write(profile ? "Preserve existing Pi profile settings." : "Register this checkout with Pi.");
     return;
   }
@@ -210,12 +254,13 @@ function install({ root, env, write, run, inspectPi, check, status, preview, reb
       write("Reconnected Pi to the moved installation. Existing credentials and data were kept.");
     }
     if (!pair) {
-      const made = setupLocal({ root, localOnly: true, folders, writeOut() {} });
+      const made = setupLocal({ root, localOnly: true, folders, expectedTemplate: initial.text, writeOut() {} });
       if (made.code !== 0) throw new Error("Could not initialize this computer.");
     }
     initEnvFile(path.join(root, ".env"), { env: {} });
     if (folders && pair) changeFolders({ root, env, profileFile, folders, write });
-    syncProfile({ root, env, profileFile, write });
+    try { syncProfile({ root, env, profileFile, write, replaceExtension }); }
+    catch (error) { throw new Error(installError(error)); }
     pair = readPair(root, { requireIdentity: true });
   }
   const missing = !pair ? "configuration" : !runtimeReady(root, wsVersion) ? "relay dependency (ws)" :
@@ -225,13 +270,16 @@ function install({ root, env, write, run, inspectPi, check, status, preview, reb
   const installed = readObject(profileFile, "Pi auto-attach profile");
   validateProfile(installed, root, true);
   validateEnvironment(root, profileFile, env, pair);
-  const { config, vars } = pair;
+  const { vars } = pair;
+  const config = effectiveNetwork(pair.config, env, getInterfaces);
+  const issue = pairingIssue(root, config, vars, env);
+  if (check && issue) throw new Error(issue);
   write("Personal installation files verified. Pi " + piVersion + ", ws " + wsVersion + ".");
-  if (!autoAttachEnabled(installed, vars, env)) {
+  if (!issue && !autoAttachEnabled(installed, vars, env)) {
     write("Manual mode. Auto-attach is disabled. Start node deploy/attach.cjs in this directory before starting Pi.");
   }
   reportFolders(root, vars, env, write);
-  write("Run pi in your project. On first use, select a model and confirm Pi can reply.");
+  write(issue || "Run pi in your project. On first use, select a model and confirm Pi can reply.");
   write("Open http://127.0.0.1:" + config.viewerPort + "/ on this computer.");
   reportNetwork(config, write, getInterfaces);
   write("The sign-in field uses viewerToken from relay/config.json. Keep all tokens private.");
@@ -240,7 +288,7 @@ function install({ root, env, write, run, inspectPi, check, status, preview, reb
 if (require.main === module) {
   const args = process.argv.slice(2);
   Promise.resolve().then(() => configure({ args })).then(report => {
-    if (report?.format === "pi-remote-personal.v1" && !report.ok) process.exitCode = 1;
+    if ((report?.format === "pi-remote-personal.v1" || report?.operation === "verify-backup") && !report.ok) process.exitCode = 1;
   }).catch(error => {
     if (args.includes("--diagnose")) {
       // This branch must work even if a required source file is missing
@@ -256,6 +304,14 @@ if (require.main === module) {
             code: options ? "options" : source ? "incomplete" : "unavailable", message },
         ] }));
       } else console.error(message);
+      process.exitCode = 1;
+      return;
+    }
+    if (dataCommand(args)) {
+      const known = error.name === "PersonalDataError";
+      const message = known ? error.message : "The data tool could not start. Check Node.js and the installation files.";
+      if (args.includes("--json")) console.log(JSON.stringify({ ok: false, code: known ? error.code : "unavailable", message }));
+      else console.error(message);
       process.exitCode = 1;
       return;
     }

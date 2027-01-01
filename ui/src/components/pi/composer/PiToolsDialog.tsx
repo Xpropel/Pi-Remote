@@ -19,6 +19,7 @@ export interface PiToolsDialogProps extends PiFamilyDialogProps {
   /** Selection differs from currently active tools. */
   dirty?: boolean
   working?: boolean
+  readOnly?: boolean
   error?: string | null
   onToggle?: (name: string) => void
   onSave?: () => void
@@ -43,6 +44,7 @@ export function PiToolsDialog({
   onRetry,
   dirty,
   working,
+  readOnly,
   error,
   onToggle,
   onSave,
@@ -61,7 +63,7 @@ export function PiToolsDialog({
       onOpenChange={onOpenChange}
       returnFocus={returnFocus}
       footer={
-        <PiButton variant={v} className={cn(phone && "flex-1")} disabled={!dirty || working || phase !== "ready"} onClick={isStatic ? undefined : onSave}>
+        <PiButton variant={v} className={cn(phone && "flex-1")} disabled={readOnly || !dirty || working || phase !== "ready"} onClick={isStatic ? undefined : onSave}>
           {working ? t("Saving…") : t("Save")}
         </PiButton>
       }
@@ -80,7 +82,7 @@ export function PiToolsDialog({
                   <Checkbox
                     variant="menu"
                     checked={on}
-                    disabled={working}
+                    disabled={readOnly || working}
                     // Tool names are English identifiers: prefix with an action label (a11y §4.7).
                     aria-label={tpl`Enable ${row.name}`}
                     onCheckedChange={isStatic ? undefined : () => onToggle?.(row.name)}

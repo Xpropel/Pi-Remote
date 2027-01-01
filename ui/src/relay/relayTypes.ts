@@ -4,8 +4,7 @@
  * runtime dependencies so Node unit tests can import directly.
  */
 import type { TOOL_END_META_MAX } from "../chat/capsules/terminalModel.ts"
-import type { LazySend } from "./lazySession.ts"
-import type { AgentMessage, SendImage } from "./transcript.ts"
+import type { AgentMessage } from "./transcript.ts"
 import { t } from "../i18n/index.ts"
 
 /** Stable notice category: clear notices by category rather than relying solely on message regexes (copy changes and errors may coincidentally match). */
@@ -24,9 +23,6 @@ export type Queue = { steering: AgentMessage[]; followUp: AgentMessage[] }
 /** Assistant turn completion signal: monotonic seq consumed once by UI; error distinguishes success/error badge. */
 export type TurnEnd = { seq: number; at: number; roomId: string; error: boolean }
 
-/** LazySend in lazySession.ts declares only the single-image field; extra images pass through as additional properties. */
-export type LazySendWithImages = LazySend & { images?: SendImage[] }
-
 /**
  * Per-room content-crypto status surfaced to the UI (crypto Phase 3,
  * design 4.1): ready = the room key is unwrapped and envelopes decrypt;
@@ -36,7 +32,7 @@ export type LazySendWithImages = LazySend & { images?: SendImage[] }
  * this viewer access to the enc room; failed = the keyInfo arrived but
  * the RCK would not unwrap under the held ACK.
  */
-export type RoomCryptoStatus = "ready" | "waiting-ack" | "mismatch" | "crypto-required" | "failed"
+export type RoomCryptoStatus = "ready" | "waiting-room-key" | "waiting-ack" | "mismatch" | "crypto-required" | "failed"
 
 export type RoomCryptoEntry = {
   /** The relay stated (room_list / snapshot header) that this room is body-encrypted. */
@@ -46,8 +42,6 @@ export type RoomCryptoEntry = {
   status: RoomCryptoStatus | null
   /** Resolvers parked until keyInfo lands (live events ahead of the first snapshot). */
   keyWaiters: Array<() => void>
-  /** A content_key_request was already sent for this room since it was last opened. */
-  ackRequested: boolean
   /** Frames held back while the room key is missing but an ACK grant is still pending. */
   deferred: { snapshot: Record<string, unknown> | null; events: Array<Record<string, unknown>> } | null
   /** A deferred-drain task is already queued/running for this room. */
@@ -55,7 +49,11 @@ export type RoomCryptoEntry = {
 }
 
 export type SessionRecordInput = {
+  firstMessageEnc?: string | null
+  accessRevision?: string
   id: string
+  fileRevision?: string | null
+  clearedAt?: number
   deviceId?: string
   path?: string
   cwd?: string
@@ -82,32 +80,19 @@ export interface UsageState {
 }
 
 export interface HistoryState {
+  generation: number
   room: string
   status: "more" | "loading" | "error" | "done"
   error: string
   truncated: boolean
   historyIncomplete?: boolean
-  limit?: "recent" | "empty"
-  loads: number
-  lastAdded: number
+  limit?: "recent" | "empty" | "window" | "stale"
 }
 
 export interface PendingBackfill {
   text: string
   notice: string
   targetRoomId?: string
-}
-
-export interface ViewerListWaiter {
-  resolve: (value: unknown) => void
-  reject: (error: Error) => void
-  timer: number
-}
-
-export interface RelayQueryWaiter {
-  resolve: (msg: Record<string, unknown>) => void
-  reject: (error: Error) => void
-  timer: number
 }
 
 export type LastCompaction = {
@@ -134,7 +119,6 @@ export const TRANSCRIPT_DELTA_FLUSH_MS = 50
 /** Background tabs throttle timers: flush immediately past this queue size to prevent unbounded memory growth */
 export const TRANSCRIPT_DELTA_MAX_PENDING = 512
 
-export const KNOWN_ROOM_IDS_MAX = 4096
 export const SUPPRESSED_STARTED_ROOMS_MAX = 512
 export const LOCAL_ECHO_CIDS_MAX = 200
 

@@ -111,6 +111,21 @@ describe("auto-retry notices", () => {
     assert.equal(bridge.autoRetryReasonOf(undefined), "Model service error")
   })
 
+  test("an explicit proxy denial cannot imply lost model access or a pending retry", () => {
+    for (const raw of [
+      "fetch failed (Proxy response (403) !== 200 when HTTP Tunneling)",
+      "CONNECT tunnel failed, response 403",
+    ]) {
+      assert.equal(bridge.isRetryableTurnError(raw), false);
+      assert.equal(bridge.autoRetryReasonOf(raw), "The proxy denied the model connection (403)");
+    }
+    assert.equal(bridge.autoRetryReasonOf("403 access denied"), "You don't have permission to use this model (403)");
+    assert.equal(bridge.autoRetryReasonOf("constructor"), "Model service error");
+    assert.equal(bridge.autoRetryReasonOf("toString"), "Model service error");
+    assert.equal(bridge.isRetryableTurnError("fetch failed: Proxy response (502) !== 200"), true);
+    assert.equal(bridge.isRetryableTurnError("429: insufficient_quota"), false);
+  });
+
   test("start notice includes reason and attempt count; bare retry stays on progress channel", () => {
     const start = bridge.autoRetryStartNotice({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 2000, errorMessage: OVERLOADED })
     assert.deepEqual(start, { text: "Model provider is busy (529), retrying (1/3)", tone: "warn", scope: bridge.AUTO_RETRY_NOTICE_SCOPE })

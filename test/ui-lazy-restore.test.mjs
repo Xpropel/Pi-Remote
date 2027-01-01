@@ -13,7 +13,7 @@ import {
 } from "../ui/src/relay/lazySession.ts"
 
 const fullSelection = {
-  id: "sess-seq-200",
+  id: "sess-seq-200", accountId: "test", accessRevision: "a".repeat(32), clearedAt: 14,
   deviceId: "dev-b",
   title: "Run seq 1 200 with bash and sum the total",
   firstMessage: "Run seq 1 200 with bash",
@@ -27,80 +27,42 @@ const fullSelection = {
   openable: false,
 }
 
-test("parseLazySelection: serialize round-trip preserves display fields and synthetic room label matches selection", () => {
-  const parsed = parseLazySelection(serializeLazySelection(fullSelection))
-  assert.deepEqual(parsed, fullSelection)
-  // Feed restored selection into lazyRoomFromRow: title fallback chain (title -> firstMessage -> cwd) matches in-memory selection.
-  assert.equal(lazyRoomFromRow(parsed).label, lazyRoomFromRow(fullSelection).label)
-  assert.equal(lazyRoomFromRow(parsed).deviceId, "dev-b")
-  assert.equal(LAZY_SESSION_STORAGE_KEY, "pi_lazy_session")
-})
-
-test("parseLazySelection: corrupt payloads always restore as null (never guess or throw)", () => {
-  assert.equal(parseLazySelection(null), null)
-  assert.equal(parseLazySelection(""), null)
-  assert.equal(parseLazySelection("{broken"), null)
-  assert.equal(parseLazySelection("[]"), null)
-  assert.equal(parseLazySelection("42"), null)
-  assert.equal(parseLazySelection(JSON.stringify({ deviceId: "dev-b" })), null, "missing id")
-  assert.equal(parseLazySelection(JSON.stringify({ id: "sess-1" })), null, "missing deviceId")
-  assert.equal(parseLazySelection(JSON.stringify({ id: "", deviceId: "dev-b" })), null, "empty id")
-  assert.equal(parseLazySelection(JSON.stringify({ id: "sess-1", deviceId: "" })), null, "empty deviceId")
-})
-
-test("parseLazySelection: mistyped fields fall back to neutral values instead of leaking dirty data into UI", () => {
-  const parsed = parseLazySelection(
-    JSON.stringify({
-      id: "sess-1",
-      deviceId: "dev-a",
-      title: 42,
-      firstMessage: "First message",
-      cwd: "/work/demo",
-      online: "yes",
-      busy: 1,
-      viewers: "3",
-      messageCount: Number.NaN,
-      updatedAt: "yesterday",
-      openable: "true",
-      enc: "yes",
-      encReason: "not-a-reason",
-      parentLabel: 7,
-    }),
-  )
-  assert.deepEqual(parsed, {
-    id: "sess-1",
-    deviceId: "dev-a",
-    title: "",
-    firstMessage: "First message",
-    cwd: "/work/demo",
-    online: false,
-    busy: false,
-    viewers: 0,
-    messageCount: 0,
-    updatedAt: 0,
-    openable: false,
-  })
-  // When title is invalid, falls back to firstMessage just like sidebar rows.
-  assert.equal(lazyRoomFromRow(parsed).label, "First message")
-})
-
-test("parseLazySelection: valid optional fields (enc / encReason / parentLabel) are preserved", () => {
-  const parsed = parseLazySelection(
-    JSON.stringify({ id: "sess-2", deviceId: "dev-a", title: "t", cwd: "/w", enc: true, encReason: "sealed", parentLabel: "Source session" }),
-  )
-  assert.equal(parsed.enc, true)
-  assert.equal(parsed.encReason, "sealed")
-  assert.equal(parsed.parentLabel, "Source session")
-})
-
 const relay = readFileSync(new URL("../ui/src/relay/useRelay.ts", import.meta.url), "utf8")
+const raw = serializeLazySelection(fullSelection, "login", "relay")
+const address = parseLazySelection(raw)
+test("reload keeps only a login-bound location, never a preview or path", () => {
+  assert.equal(LAZY_SESSION_STORAGE_KEY, "pi_lazy_session")
+  assert.deepEqual(JSON.parse(raw), {
+    id: "sess-seq-200", accountId: "test", deviceId: "dev-b", loginId: "login",
+    accessRevision: "a".repeat(32), clearedAt: 14, relayId: "relay",
+  })
+  assert.deepEqual(address, JSON.parse(raw))
+  const live = lazyRoomFromRow(fullSelection)
+  assert.equal(live.label, fullSelection.title)
+  assert.equal(live.deviceId, fullSelection.deviceId)
+  assert.equal(live.accessRevision, fullSelection.accessRevision)
+  assert.equal(live.clearedAt, fullSelection.clearedAt)
+})
 
-test("useRelay wiring: setLazySelection is the single writer (persists on select, removes on clear)", () => {
-  assert.match(
-    relay,
-    /if \(selection\) safeStore\.session\.set\(LAZY_SESSION_STORAGE_KEY, serializeLazySelection\(selection\)\)\s*\n\s*else safeStore\.session\.remove\(LAZY_SESSION_STORAGE_KEY\)/,
-    "setLazySelection must keep the sessionStorage copy in sync",
-  )
+test("unbound old records, bad identities, paths, invalid revisions or generations never restore", () => {
+  for (const value of [null, "", "{", "[]", "null", JSON.stringify(fullSelection)]) assert.equal(parseLazySelection(value), null)
+  for (const field of Object.keys(address)) {
+    assert.equal(parseLazySelection(JSON.stringify({ ...address, [field]: undefined })), null)
+    assert.equal(parseLazySelection(JSON.stringify({ ...address, [field]: "" })), null)
+  }
+  for (const patch of [
+    { id: "home/path" }, { id: ".." }, { id: "." }, { id: "with space" }, { id: "a".repeat(129) },
+    { accessRevision: "A".repeat(32) }, { accessRevision: "a".repeat(31) }, { accessRevision: "a".repeat(33) },
+    { clearedAt: -1 }, { clearedAt: 1.2 }, { clearedAt: Number.MAX_SAFE_INTEGER + 1 },
+  ]) assert.equal(parseLazySelection(JSON.stringify({ ...address, ...patch })), null)
+  assert.deepEqual(parseLazySelection(JSON.stringify({ ...address, title: "Old title", firstMessage: "secret" })), address)
+})
+
+test("first generation uses clearedAt zero, and fresh metadata stays out of storage after a title change", () => {
+  const first = serializeLazySelection({ ...fullSelection, clearedAt: undefined }, "login", "relay")
+  assert.equal(parseLazySelection(first).clearedAt, 0)
+  const edited = { ...fullSelection, title: "Fresh", parentLabel: "New", enc: true, lastModel: { modelId: "model" } }
+  assert.equal(serializeLazySelection(edited, "login", "relay"), raw)
 })
 
 test("useRelay wiring: clearRoom removes both pi_room and the unloaded selection storage key", () => {
@@ -108,40 +70,6 @@ test("useRelay wiring: clearRoom removes both pi_room and the unloaded selection
   const body = relay.slice(at, at + 2400)
   assert.match(body, /safeStore\.session\.remove\("pi_room"\)/)
   assert.match(body, /safeStore\.session\.remove\(LAZY_SESSION_STORAGE_KEY\)/)
-})
-
-test("useRelay wiring: reload restore falls back roomId to stored unloaded session id, suppressed when pi_room is present", () => {
-  assert.match(
-    relay,
-    /useState\(\(\) => safeStore\.session\.get\("pi_room"\) \|\| readStoredLazySelection\(\)\?\.id \|\| ""\)/,
-    "roomId initial value: pi_room -> stored unloaded session -> empty",
-  )
-  assert.match(
-    relay,
-    /useState<LazySelection \| null>\(\(\) =>\s*\n?\s*safeStore\.session\.get\("pi_room"\) \? null : readStoredLazySelection\(\),\s*\n?\s*\)/,
-    "lazySession initial state restores from storage unless pi_room is present",
-  )
-  assert.match(
-    relay,
-    /useRef<LazySelection \| null>\(safeStore\.session\.get\("pi_room"\) \? null : readStoredLazySelection\(\)\)/,
-    "lazySessionRef restores from the same source as state (the lazy branch of auth_result reads the ref)",
-  )
-})
-
-test("useRelay wiring: restored draft owner and initial draft point to the unloaded session", () => {
-  const drafts = readFileSync(new URL("../ui/src/relay/useRelayDrafts.ts", import.meta.url), "utf8")
-  assert.match(relay, /useRelayDrafts\(roomId, selectionNonce, lazySession \? sessionDraftKey\(lazySession\.id, roomTarget\(lazySession, relayId\)\)/)
-  assert.match(drafts, /draftOwnerRef = useRef\(initialLazyId \|\| ""\)/)
-  assert.match(drafts, /initialLazyId \? readEditorDraft\(initialLazyId\) : ""/)
-  assert.match(drafts, /draftHydratedRef = useRef\(!!initialLazyId\)/)
-})
-
-test("useRelay wiring: restored device becomes initial selected device (applyRoster can still correct it)", () => {
-  assert.match(
-    relay,
-    /safeStore\.session\.get\("pi_room"\) \? null : readStoredLazySelection\(\)\?\.deviceId \?\? null/,
-    "initial selectedDeviceId takes deviceId from the stored selection",
-  )
 })
 
 test("useRelay wiring: auth_result lazy branch does not subscribe to another room and marks device online when online", () => {

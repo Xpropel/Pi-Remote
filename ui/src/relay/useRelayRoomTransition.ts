@@ -26,14 +26,20 @@ export function useRelayRoomTransition({
   roomRef, roomsRef, devicesRef, onOffline, onSwitching, onlineRef, expectedSessionFile: expectedSessionFileRef, expectedRoomId: expectedRoomIdRef,
   pendingSwitchRef, switchTicketRef, pendingBackfillRef, switchDeviceRef, pendingWatchRef, armingRef, resolvedArmingAt: resolvedArmingAtRef,
 }: RoomTransition) {
-  const resetRoomSwitch = useCallback(() => {
-    switchTicketRef.current++
+  const targetTimer = useRef<number | null>(null)
+  const finishRoomSwitch = useCallback(() => {
+    if (targetTimer.current !== null) window.clearTimeout(targetTimer.current)
+    targetTimer.current = null
     switchDeviceRef.current = null
     pendingSwitchRef.current = false
     expectedRoomIdRef.current = null
+  }, [expectedRoomIdRef, pendingSwitchRef, switchDeviceRef])
+  const resetRoomSwitch = useCallback(() => {
+    switchTicketRef.current++
+    finishRoomSwitch()
     expectedSessionFileRef.current = null
     pendingBackfillRef.current = null
-  }, [expectedRoomIdRef, expectedSessionFileRef, pendingBackfillRef, pendingSwitchRef, switchDeviceRef, switchTicketRef])
+  }, [expectedSessionFileRef, finishRoomSwitch, pendingBackfillRef, switchTicketRef])
   /** Offline debounce timer: during session replacement old room goes offline before new room comes up,
    *  so an immediate red bar would flicker. Wait 2.5s and cancel if recovered; composer disables immediately anyway. */
   const offlineTimer = useRef<number | null>(null)
@@ -59,11 +65,37 @@ export function useRelayRoomTransition({
     }
   }, [])
 
-  useEffect(() => cancelOffline, [cancelOffline])
+  const abandonRoomSwitch = useCallback(() => {
+    resetRoomSwitch()
+    // The offline debounce may have fired while the command was pending.
+    // No further roster update is guaranteed after a failed switch.
+    const id = roomRef.current
+    if (!id || roomsRef.current.some(room => room.id === id && room.online)) return
+    cancelOffline()
+    onlineRef.current = false
+    onOffline()
+  }, [cancelOffline, onOffline, onlineRef, resetRoomSwitch, roomRef, roomsRef])
+
+  // The command channel owns the entire request deadline. Start a separate
+  // registration grace period only once a reply names the target room.
+  const waitForRoomTarget = useCallback((id: string, onTimeout: () => void) => {
+    const ticket = switchTicketRef.current
+    expectedRoomIdRef.current = id
+    targetTimer.current = window.setTimeout(() => {
+      if (ticket !== switchTicketRef.current || expectedRoomIdRef.current !== id) return
+      abandonRoomSwitch()
+      onTimeout()
+    }, 20_000)
+  }, [abandonRoomSwitch, expectedRoomIdRef, switchTicketRef])
+
+  useEffect(() => () => {
+    cancelOffline()
+    resetRoomSwitch()
+  }, [cancelOffline, resetRoomSwitch])
 
   const takePendingRooms = useCallback((list: RoomInfo[]) => settlePendingStarts(
     list, devicesRef.current, armingRef.current, pendingWatchRef.current, resolvedArmingAtRef.current,
   ), [devicesRef, pendingWatchRef, armingRef, resolvedArmingAtRef])
 
-  return { resetRoomSwitch, scheduleOffline, cancelOffline, takePendingRooms }
+  return { resetRoomSwitch, finishRoomSwitch, abandonRoomSwitch, waitForRoomTarget, scheduleOffline, cancelOffline, takePendingRooms }
 }

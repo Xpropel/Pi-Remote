@@ -1,8 +1,6 @@
-import { useMemo } from "react"
 import { PiNoDevices } from "@/components/pi/shell"
 import { PiButton, PiCenteredState, PiMark } from "@/components/pi/shared"
 import { bootInputOf, bootViewOf, connectingText, relayHostOf } from "@/pi/model/boot"
-import { sidebarSessionsOf } from "@/pi/model/sidebarSource"
 import { openPiDialog, PI_UI_IDS, type PiContainerProps } from "./types"
 import { t, tpl } from "../../i18n/index.ts"
 
@@ -17,10 +15,7 @@ import { t, tpl } from "../../i18n/index.ts"
 export function BootContainer(props: PiContainerProps) {
   const { relay, variant } = props
   const phone = variant === "phone"
-  const sessionCount = useMemo(
-    () => sidebarSessionsOf(relay.devices, relay.rooms, relay.sessionsByDevice).length,
-    [relay.devices, relay.rooms, relay.sessionsByDevice],
-  )
+  const sessionCount = relay.sessionDirectory.sessions.length
   const view = bootViewOf(bootInputOf(relay, sessionCount))
   const pair = () => openPiDialog(props, { id: PI_UI_IDS.pairing })
   switch (view.kind) {

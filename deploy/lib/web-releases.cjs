@@ -4,6 +4,8 @@
 // before the entry file so active tabs can load the previous release too.
 const fs = require("node:fs");
 const path = require("node:path");
+const { proto } = require("../../protocol/v5.json");
+const { hasViewerProtocol } = require("./web-deploy-host.cjs");
 const { createHash, randomUUID } = require("node:crypto");
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const digest = /^[0-9a-f]{64}$/;
@@ -100,11 +102,14 @@ function corresponds(dir, files) {
   return true;
 }
 
-function webReady(dir) {
+function webReady(dir, selected = null, requireProtocol = false) {
   try {
+    if (selected && !selected.has("index.html")) return false;
     const html = fs.readFileSync(target(dir, "index.html"), "utf8");
+    if (requireProtocol && !hasViewerProtocol(html, proto)) return false;
     const assets = [...html.matchAll(/(?:src|href)=["']\/(assets\/[a-zA-Z0-9_.-]+)["']/g)].map(m => m[1]);
-    return assets.some(name => name.endsWith(".js")) && assets.every(name => stat(target(dir, name))?.size > 0);
+    return assets.some(name => name.endsWith(".js")) &&
+      assets.every(name => (!selected || selected.has(name)) && stat(target(dir, name))?.size > 0);
   } catch { return false; }
 }
 
@@ -210,6 +215,12 @@ function rollbackWeb(root, source, write) {
   const state = stateOf(root);
   if (state.pending) throw new Error("An update was interrupted. Run npm run personal before requesting a rollback.");
   if (!state.previous) throw new Error("There is no previous web release to restore.");
+  // A valid inventory identifies files, not the protocol that they speak.
+  // Check this before recording a pending activation or changing any asset.
+  if (state.previous.proto !== proto ||
+      !webReady(path.join(release(root, state.previous.id), "web"), null, true)) {
+    throw new Error(`The previous web app is not verified for protocol ${proto}. The current web app was kept. Restore a matching installation to change protocol versions.`);
+  }
   activate(root, state, { current: state.previous, previous: state.current, hold: source }, write);
   write("Previous web app restored. Refresh any open pages. Use npm run personal -- --rebuild to install the current source.");
 }

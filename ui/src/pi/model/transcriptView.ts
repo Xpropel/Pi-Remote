@@ -13,7 +13,7 @@ import { turnErrorOf } from "./turnError.ts"
 import { agentIsActive, type AgentEntry } from "../../chat/capsules/workingModel.ts"
 import { abortedToolResult } from "../../chat/capsules/terminalModel.ts"
 import { assistantMarkdown } from "../../conversation/messageActionsModel.ts"
-import type { PiItem, PiSubagent, PiUserItem } from "../../components/pi/shared/types.ts"
+import type { PiAssistantItem, PiBlock, PiItem, PiSubagent, PiUserItem } from "../../components/pi/shared/types.ts"
 import type { OutboxEntry } from "./outbox.ts"
 import { translate as __piT, tpl } from "../../i18n/index.ts"
 
@@ -30,6 +30,15 @@ export function thinkingKey(itemKey: string, index: number): string {
   return `${itemKey}:${index}`
 }
 
+// An immutable relay item can outlive thousands of tail updates. Reuse
+// its UI row without retaining the room or any previous timing maps.
+const projected = new WeakMap<Item, PiAssistantItem>()
+
+function observedDuration(observed: ReadonlyMap<string, number> | null | undefined, key: string, index: number) {
+  const ms = observed?.get(thinkingKey(key, index))
+  return typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? ms : undefined
+}
+
 /**
  * relay items -> PiTranscript items: copy tool patch into details.patch; attach observed thinking duration.
  * Unchanged items keep their original reference for cheap equality checks.
@@ -39,22 +48,29 @@ export function piItemsOf(items: readonly Item[], observedMs?: ReadonlyMap<strin
     // Compaction summary receipt uses design D19 "Context compacted" (relay transcript keeps legacy "Earlier conversation collapsed"; branch summaries unchanged)
     if (item.kind === "summary") return item.title === __piT("Earlier conversation collapsed") ? { ...item, title: __piT("Context compacted") } : item
     if (item.kind !== "assistant") return item
-    let changed = false
-    const blocks = item.blocks.map((block, index) => {
+    const previous = projected.get(item)
+    if (previous && previous.blocks.every((block, index) =>
+      block.kind !== "thinking" || block.observedMs === observedDuration(observedMs, item.key, index)
+    )) return previous
+
+    let blocks: PiBlock[] | undefined
+    for (let i = 0; i < item.blocks.length; i++) {
+      const block = item.blocks[i]
       if (block.kind === "tool" && typeof block.patch === "string" && block.patch) {
-        changed = true
-        return { ...block, details: { patch: block.patch } }
-      }
-      if (block.kind === "thinking") {
-        const ms = observedMs?.get(thinkingKey(item.key, index))
-        if (typeof ms === "number" && Number.isFinite(ms) && ms > 0) {
-          changed = true
-          return { ...block, observedMs: ms }
+        blocks ??= item.blocks.slice()
+        blocks[i] = { ...block, details: { patch: block.patch } }
+      } else if (block.kind === "thinking") {
+        const ms = observedDuration(observedMs, item.key, i)
+        if (ms !== undefined) {
+          blocks ??= item.blocks.slice()
+          blocks[i] = { ...block, observedMs: ms }
         }
       }
-      return block
-    })
-    return changed ? { ...item, blocks } : item
+    }
+    if (!blocks) return item
+    const view = { ...item, blocks }
+    projected.set(item, view)
+    return view
   })
 }
 
@@ -251,11 +267,30 @@ function liveThinkingKeys(items: readonly Item[]): Set<string> {
   return live
 }
 
+/** Once the bounded history drops old messages, release their timers too. */
+function retainThinking(clock: PiThinkingClock, items: readonly Item[]): PiThinkingClock {
+  if (!clock.open.size && !clock.done.size && !clock.skip.size) return clock
+  const kept = new Set<string>()
+  for (const item of items) {
+    if (item.kind !== "assistant") continue
+    item.blocks.forEach((block, index) => {
+      if (block.kind === "thinking") kept.add(thinkingKey(item.key, index))
+    })
+  }
+  return {
+    started: clock.started,
+    open: new Map([...clock.open].filter(([key]) => kept.has(key))),
+    done: new Map([...clock.done].filter(([key]) => kept.has(key))),
+    skip: new Set([...clock.skip].filter(key => kept.has(key))),
+  }
+}
+
 /**
  * Call on every transcript change (after initial snapshot lands): an active tail thinking block appearing marks start, leaving marks end,
  * and duration = delta between calls. Returns the same reference when unchanged.
  */
-export function observeThinking(clock: PiThinkingClock, items: readonly Item[], now: number): PiThinkingClock {
+export function observeThinking(clock: PiThinkingClock, items: readonly Item[], now: number, historyTrimmed = false): PiThinkingClock {
+  if (historyTrimmed) clock = retainThinking(clock, items)
   const live = liveThinkingKeys(items)
   if (!clock.started) return { open: new Map(), done: new Map(), skip: live, started: true }
   let open: Map<string, number> | null = null
@@ -283,9 +318,9 @@ export function observeThinking(clock: PiThinkingClock, items: readonly Item[], 
 /* ---------------- Top-of-stream row (D02 backfill, local record for unloaded sessions) ---------------- */
 
 /** Shape of relay.history (history state in useRelay) */
-export type HistoryLike = { room: string; status: "more" | "loading" | "error" | "done"; error?: string; truncated: boolean; limit?: "recent" | "empty" }
+export type HistoryLike = { room: string; status: "more" | "loading" | "error" | "done"; error?: string; truncated: boolean; limit?: "recent" | "empty" | "window" | "stale" }
 
-export type PiTopLine = { text: string; action?: "load-earlier" | "enable-identity"; actionText?: string; tone?: "muted" | "error"; spinner?: boolean }
+export type PiTopLine = { text: string; action?: "load-earlier" | "enable-identity" | "retry-preview"; actionText?: string; tone?: "muted" | "error"; spinner?: boolean }
 
 /**
  * History backfill top row (D02, driven by relay.history, unchanged backfill rules [test history-backfill]):
@@ -293,7 +328,15 @@ export type PiTopLine = { text: string; action?: "load-earlier" | "enable-identi
  */
 export function historyTopLineOf(history: HistoryLike | null | undefined, roomId: string | null | undefined): PiTopLine | null {
   if (!history || !roomId || history.room !== roomId) return null
-  if (history.limit === "empty") return { text: incompleteHistoryText({ transportLimited: true }, 0), tone: "error" }
+  if (history.limit === "empty") return {
+    text: __piT("Recent messages are unavailable. Refresh the session or open it in Pi."),
+    action: "load-earlier", actionText: __piT("Refresh"), tone: "error",
+  }
+  if (history.limit === "stale") return {
+    text: __piT("Earlier messages no longer match this session. Refresh the session to continue."),
+    action: "load-earlier", actionText: __piT("Refresh"), tone: "error",
+  }
+  if (history.limit === "window") return { text: __piT("This view has reached its size limit. Open the session in Pi to read earlier messages.") }
   switch (history.status) {
     case "more":
       return { text: history.limit === "recent" ? incompleteHistoryText({ transportLimited: true }, 1) : __piT("Earlier messages haven't loaded yet"), action: "load-earlier", actionText: __piT("Load") }
@@ -321,6 +364,32 @@ export function cryptoRequiredTopLineOf(): PiTopLine {
   return { text: __piT("This room is encrypted; the current viewer can't read the encrypted content"), tone: "error", action: "enable-identity", actionText: __piT("Enable viewer identity") }
 }
 
+/** Preview reads only. A retry must never send a prompt or start Pi. */
+export function previewTopLineOf(status: { state: "loading" | "unavailable"; code?: string }, cached: boolean): PiTopLine {
+  if (status.state === "loading") return { text: __piT("Loading session preview…"), spinner: true }
+  if (status.code === "crypto_required") return cryptoRequiredTopLineOf()
+  let text: string
+  switch (status.code) {
+    case "device_offline":
+    case "no_device":
+      text = __piT("The device is offline. Reconnect it to load the preview.")
+      break
+    case "not_found":
+      text = __piT("The device could not find this session file.")
+      break
+    case "payload_too_large":
+      text = __piT("This preview is too large for the connection. Open the session on the device.")
+      break
+    case "unsupported":
+      text = __piT("Update the device software to load session previews.")
+      break
+    default:
+      text = __piT("Could not read the session preview.")
+  }
+  if (cached) text += " " + __piT("The saved preview may be out of date.")
+  return { text, tone: "muted", action: "retry-preview", actionText: __piT("Retry preview") }
+}
+
 export type PiArchiveLike = { truncated: boolean; omitted: number }
 
 /** Top note for unloaded sessions (session-archived): with local record vs. none (first message only) */
@@ -342,162 +411,9 @@ export function turnTextOf(items: readonly Item[], itemKey: string): string {
   for (let i = range[0]; i < range[1]; i++) {
     const it = items[i]
     if (it.kind !== "assistant") continue
+    if (it.truncated) return ""
     const text = assistantMarkdown(it.blocks)
     if (text.trim()) parts.push(text.trim())
   }
   return parts.join("\n\n")
-}
-
-export type PiForkTurnTarget = {
-  /** Committed turn index from the end (0 = latest committed turn). */
-  fromEnd: number
-  /** True if this turn is the latest committed turn in items. */
-  isLatest: boolean
-  /** Trimmed user prompt text for sanity-matching tree turns if counts diverge. */
-  userText: string
-}
-
-export type PiTreeEntryLike = {
-  id?: unknown
-  parentId?: unknown
-  type?: unknown
-  role?: unknown
-  preview?: unknown
-}
-
-export type PiTreeNodeLike = {
-  entry?: PiTreeEntryLike | null
-  onPath?: unknown
-  children?: unknown
-}
-
-export type PiTreeLike = {
-  tree?: unknown
-  leafId?: unknown
-  path?: unknown
-}
-
-/** Identify which committed turn owns `itemKey`, indexed from the tail so truncated histories still align with `get_tree`. */
-export function forkTurnOf(items: readonly Item[], itemKey: string): PiForkTurnTarget | null {
-  const committed = items.filter(
-    (it) => !(it.kind === "user" && (it.queued || it.status === "sending" || it.status === "awaiting" || it.failed)),
-  )
-  const at = committed.findIndex((it) => it.key === itemKey)
-  if (at < 0) return null
-  const ranges = turnRanges(committed)
-  const turnIndex = ranges.findIndex(([from, to]) => at >= from && at < to)
-  if (turnIndex < 0) return null
-  const first = committed[ranges[turnIndex][0]]
-  const userText = first?.kind === "user" ? first.text.trim() : ""
-  return {
-    fromEnd: ranges.length - 1 - turnIndex,
-    isLatest: turnIndex === ranges.length - 1,
-    userText,
-  }
-}
-
-function activeTreeEntries(treeData: PiTreeLike | null | undefined): PiTreeEntryLike[] {
-  if (!treeData || !Array.isArray(treeData.tree)) return []
-  const byId = new Map<string, PiTreeEntryLike>()
-  const onPathList: PiTreeEntryLike[] = []
-  const stack: PiTreeNodeLike[] = []
-  for (let i = treeData.tree.length - 1; i >= 0; i--) {
-    const n = treeData.tree[i]
-    if (n && typeof n === "object") stack.push(n as PiTreeNodeLike)
-  }
-  while (stack.length) {
-    const node = stack.pop()!
-    const entry = node.entry
-    if (entry && typeof entry === "object" && typeof entry.id === "string" && entry.id) {
-      byId.set(entry.id, entry)
-      if (node.onPath) onPathList.push(entry)
-    }
-    if (Array.isArray(node.children)) {
-      for (let i = node.children.length - 1; i >= 0; i--) {
-        const c = node.children[i]
-        if (c && typeof c === "object") stack.push(c as PiTreeNodeLike)
-      }
-    }
-  }
-  if (Array.isArray(treeData.path) && treeData.path.length > 0) {
-    const out: PiTreeEntryLike[] = []
-    for (const id of treeData.path) {
-      if (typeof id === "string") {
-        const e = byId.get(id)
-        if (e) out.push(e)
-      }
-    }
-    if (out.length > 0) return out
-  }
-  if (onPathList.length > 0) return onPathList
-  const leafId = typeof treeData.leafId === "string" ? treeData.leafId : ""
-  const reversed: PiTreeEntryLike[] = []
-  let cur = leafId ? byId.get(leafId) : undefined
-  const seen = new Set<string>()
-  while (cur && typeof cur.id === "string" && !seen.has(cur.id)) {
-    seen.add(cur.id)
-    reversed.push(cur)
-    cur = typeof cur.parentId === "string" ? byId.get(cur.parentId) : undefined
-  }
-  reversed.reverse()
-  return reversed
-}
-
-function isRenderableTurnEntry(entry: PiTreeEntryLike): boolean {
-  if (entry.type === "compaction" || entry.type === "branch_summary" || entry.type === "custom_message") return true
-  if (entry.type === "message") {
-    return entry.role === "assistant" || entry.role === "bashExecution" || entry.role === "user"
-  }
-  return false
-}
-
-const FORK_MESSAGE_ROLES = new Set(["assistant", "toolResult", "bashExecution", "user"])
-
-/** Resolve the session entry ID to branch from for a turn targeted by `forkTurnOf`. */
-export function forkEntryIdForTurn(treeData: PiTreeLike | null | undefined, target: PiForkTurnTarget): string | null {
-  const entries = activeTreeEntries(treeData)
-  if (entries.length === 0) return null
-  const turns: PiTreeEntryLike[][] = []
-  let cur: PiTreeEntryLike[] = []
-  let seenUser = false
-  for (const e of entries) {
-    const isUser = e.type === "message" && e.role === "user"
-    if (isUser) {
-      if (seenUser || cur.some(isRenderableTurnEntry)) turns.push(cur)
-      cur = [e]
-      seenUser = true
-    } else {
-      cur.push(e)
-    }
-  }
-  if (seenUser || cur.some(isRenderableTurnEntry)) turns.push(cur)
-  if (turns.length === 0) return null
-
-  const byOffset = turns.length - 1 - target.fromEnd
-  let chosen = byOffset >= 0 && byOffset < turns.length ? turns[byOffset] : null
-  const u = target.userText.trim()
-  const previewOf = (t: PiTreeEntryLike[]) => (typeof t[0]?.preview === "string" ? t[0].preview.trim() : "")
-  const matches = (t: PiTreeEntryLike[] | null) => {
-    if (!t) return false
-    const p = previewOf(t)
-    if (!p) return u.length === 0
-    return u.length > 0 && (u.startsWith(p) || p.startsWith(u))
-  }
-  if (!matches(chosen)) {
-    // History may have changed while get_tree was in flight. Only a unique
-    // match can replace the requested offset without picking an unrelated turn.
-    const candidates = turns.filter(matches)
-    chosen = candidates.length === 1 ? candidates[0] : null
-  }
-  if (!chosen) return null
-  for (let i = chosen.length - 1; i >= 0; i--) {
-    const e = chosen[i]
-    if (e.type === "message" && typeof e.role === "string" && FORK_MESSAGE_ROLES.has(e.role) && typeof e.id === "string" && e.id) {
-      return e.id
-    }
-  }
-  for (let i = chosen.length - 1; i >= 0; i--) {
-    if (typeof chosen[i].id === "string" && chosen[i].id) return chosen[i].id as string
-  }
-  return null
 }

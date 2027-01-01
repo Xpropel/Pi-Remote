@@ -9,13 +9,18 @@
  * Root sets data-pi-settings / data-pi-settings-style / data-pi-theme, reusing tokens.css --st-* (light/dark).
  * Desktop SettingsPage and shared model / context / ui atoms stay untouched.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType } from "react"
 import { ArrowLeft, Search, X } from "lucide-react"
 import { hapticSelection } from "@/platform/haptics"
+import { usePiFrame } from "@/pi/headless"
 import { openPiDialog, PI_UI_IDS, piDialogOf, type PiContainerProps } from "@/pi/containers/types"
+import { ProfileAccess } from "../ProfileAccess.tsx"
+import { MobilePageBody } from "./atoms.tsx"
+import { MobileIdentitySection } from "./pages/IdentitySection.tsx"
 import { useSettingsDialogFocus } from "../dialogFocus.ts"
-import { SettingsProvider, useSettingsLocalState } from "../SettingsContext.tsx"
-import { getRememberedMobileSettingsPage, rememberMobileSettingsPage as setRememberedMobileSettingsPage } from "../rememberPage.ts"
+import { SettingsProvider } from "../SettingsContext.tsx"
+import { useSettingsLocalState } from "../useSettingsLocalState.ts"
+import { getRememberedMobileSettingsPage, rememberMobileSettingsPage } from "../rememberPage.ts"
 import {
   settingsThemeOf,
   type SettingsActions,
@@ -94,6 +99,7 @@ function useResolvedTheme(): SettingsTheme {
 }
 
 export interface MobileSettingsPageProps {
+  identityOnly?: boolean
   p: PiContainerProps
   /** Explicit light/dark; defaults to <html data-pi-theme>, then system preference. */
   theme?: SettingsTheme
@@ -107,23 +113,9 @@ export interface MobileSettingsPageProps {
   onExit?: () => void
 }
 
-/**
- * Last active mobile settings page, kept at module level for the same
- * reason as the desktop SettingsPage (F1): a remount restores it instead
- * of resetting to the index. An explicit `page` / `initialPage` still wins.
- */
-let lastMobileSettingsPage: MobileSettingsPageId | null = null
-
-/** Preselect the page the mobile settings shell opens on next (the
- *  deep-link counterpart of the desktop rememberSettingsPage). */
-export function rememberMobileSettingsPage(page: MobileSettingsPageId): void {
-  lastMobileSettingsPage = mobilePageIdOf(page)
-  setRememberedMobileSettingsPage(lastMobileSettingsPage)
-}
-
-export function MobileSettingsPage({ p, theme, page, initialPage, onPageChange, onExit }: MobileSettingsPageProps) {
+export function MobileSettingsPage({ p, theme, page, initialPage, onPageChange, onExit, identityOnly }: MobileSettingsPageProps) {
   const [innerPage, setInnerPage] = useState<MobileSettingsPageId>(() =>
-    mobilePageIdOf(page ?? initialPage ?? getRememberedMobileSettingsPage() ?? lastMobileSettingsPage ?? "index"),
+    mobilePageIdOf(page ?? initialPage ?? getRememberedMobileSettingsPage() ?? "index"),
   )
   const [previewTheme, setPreviewTheme] = useState<SettingsThemePref | null>(null)
   const [indexQuery, setIndexQuery] = useState("")
@@ -143,6 +135,16 @@ export function MobileSettingsPage({ p, theme, page, initialPage, onPageChange, 
   const documentOrSystemTheme = useResolvedTheme()
   const mainRef = useRef<HTMLElement | null>(null)
   const rootRef = useRef<HTMLDivElement | null>(null)
+  const { keyboardOpen, vvHeight } = usePiFrame()
+  useLayoutEffect(() => {
+    // The keyboard can shrink the dialog body after the field got focus.
+    // Reveal the same input without moving its selection or retaking focus.
+    if (!keyboardOpen) return
+    const field = document.activeElement
+    if (field instanceof HTMLElement && rootRef.current?.contains(field) && field.closest(".settings-modal-body,.sm-main")) {
+      field.scrollIntoView({ block: "nearest", inline: "nearest" })
+    }
+  }, [keyboardOpen, vvHeight])
   const activePage = mobilePageIdOf(page ?? innerPage)
   const activeTheme =
     theme ??
@@ -157,8 +159,7 @@ export function MobileSettingsPage({ p, theme, page, initialPage, onPageChange, 
   const navigate = useCallback(
     (next: MobileSettingsPageId) => {
       // Remember the page so a remount restores it (F1).
-      lastMobileSettingsPage = next
-      setRememberedMobileSettingsPage(next)
+      rememberMobileSettingsPage(next)
       if (page === undefined) setInnerPage(next)
       onPageChange?.(next)
     },
@@ -172,12 +173,12 @@ export function MobileSettingsPage({ p, theme, page, initialPage, onPageChange, 
   }, [onExit, p.act])
 
   const back = useCallback(() => {
-    if (activePage === "index") {
+    if (identityOnly || activePage === "index") {
       exit()
       return
     }
     navigate("index")
-  }, [activePage, exit, navigate])
+  }, [activePage, exit, navigate, identityOnly])
 
   const act = useMemo<SettingsActions>(
     () => ({
@@ -245,7 +246,12 @@ export function MobileSettingsPage({ p, theme, page, initialPage, onPageChange, 
           <h1 className="sm-topbar-title">{MOBILE_SETTINGS_PAGE_LABELS[activePage]}</h1>
         </header>
         <main ref={mainRef} className="sm-main" data-sm-scroll="">
-          {renderPage()}
+          {identityOnly ? (
+            <MobilePageBody page="devices"><MobileIdentitySection /></MobilePageBody>
+          ) : <>
+            <ProfileAccess page={activePage} phone />
+            {renderPage()}
+          </>}
         </main>
         {activePage === "index" ? (
           <div className="sm-index-search-wrap" role="search">

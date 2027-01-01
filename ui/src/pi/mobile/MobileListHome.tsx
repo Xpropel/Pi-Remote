@@ -1,13 +1,30 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { SessionRows, type RowPosition } from "../sidebar/components/SessionRows.tsx"
+import { OlderSessions } from "../sidebar/components/OlderSessions"
+import { useMobileDeviceMenu } from "./useMobileDeviceMenu"
+import { useCallback, useMemo, useState } from "react"
 import { hapticImpact, hapticSelection } from "@/platform/haptics"
 import { PI_SIDEBAR_COPY, type PiSidebarActions, type PiSidebarData, type PiSidebarGroup, type PiSidebarSession } from "../sidebar/types.ts"
 import { MOBILE_GROUP_TONE_LABEL, mobileGroupToneOf } from "./groupTone.ts"
 import { IconArchive, IconChevronRight, IconCompose, IconFolder, IconGrid, IconHome, IconInbox, IconMonitor, IconPin, IconSearch, IconSettings } from "./icons"
 import { LongPressCard } from "./LongPressCard"
+import { useMobileListPosition } from "./listPosition"
+import { usePiMotion } from "../hooks/useReducedMotion"
 import { MobileTopBar } from "./MobileTopBar"
 import { SwipeRow } from "./SwipeRow"
 import type { PiMobileNavProps } from "./types.ts"
 import { t, tpl } from "../../i18n/index.ts"
+
+function useSwipeRenderer(
+  onOpen: PiMobileNavProps["onOpenSession"],
+  onLongPress: (session: PiSidebarSession, rect?: DOMRect) => void,
+  activeMenuKey: string | null,
+  minimal = false,
+) {
+  return useCallback((session: PiSidebarSession, position?: RowPosition) => (
+    <SwipeRow key={session.key} session={session} position={position} minimal={minimal}
+      menuOpen={activeMenuKey === session.key} onOpen={onOpen} onLongPress={onLongPress} />
+  ), [activeMenuKey, minimal, onLongPress, onOpen])
+}
 
 function IconPlus() {
   return (
@@ -15,56 +32,6 @@ function IconPlus() {
       <path d="M12 5v14M5 12h14" />
     </svg>
   )
-}
-
-/** Mobile device switcher state and outside/Escape dismissal (returns focus to trigger). */
-export function useMobileDeviceMenu(
-  data: Pick<PiSidebarData, "devices" | "selectedDeviceId" | "deviceMenuOpen" | "online">,
-  actions: Pick<PiSidebarActions, "toggleDeviceMenu">,
-  enabled = true,
-) {
-  const [internalOpen, setInternalOpen] = useState(false)
-  const wrapRef = useRef<HTMLDivElement>(null)
-  const triggerRef = useRef<HTMLButtonElement>(null)
-  const activeDevice = data.devices.find((device) => device.id === data.selectedDeviceId) ?? data.devices.find((device) => device.current) ?? data.devices[0]
-  const online = Boolean(data.online) && Boolean(activeDevice?.online ?? true)
-  const open = data.deviceMenuOpen ?? internalOpen
-  const toggle = (next: boolean) => {
-    if (data.deviceMenuOpen === undefined) setInternalOpen(next)
-    actions.toggleDeviceMenu?.(next)
-  }
-  const toggleRef = useRef(toggle)
-  const openRef = useRef(open)
-  useLayoutEffect(() => {
-    toggleRef.current = toggle
-    openRef.current = open
-  })
-  const closeIfOpen = useCallback(() => {
-    if (openRef.current) toggleRef.current(false)
-  }, [])
-  useEffect(() => {
-    if (!enabled || !open) return
-    const onPointerDown = (event: Event) => {
-      if (event.target instanceof Node && wrapRef.current?.contains(event.target)) return
-      toggleRef.current(false)
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return
-      event.preventDefault()
-      event.stopPropagation()
-      toggleRef.current(false)
-      triggerRef.current?.focus()
-    }
-    document.addEventListener("pointerdown", onPointerDown, true)
-    document.addEventListener("mousedown", onPointerDown, true)
-    document.addEventListener("keydown", onKeyDown, true)
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown, true)
-      document.removeEventListener("mousedown", onPointerDown, true)
-      document.removeEventListener("keydown", onKeyDown, true)
-    }
-  }, [enabled, open])
-  return { wrapRef, triggerRef, activeDevice, online, open, toggle, closeIfOpen }
 }
 
 /** Mobile device dropdown menu (shared by list home and drawer): device radio list + separator + "Device hub... / Add device..." primary actions. */
@@ -161,13 +128,14 @@ export function MobileListHome({
   const openPreview = useCallback((session: PiSidebarSession, rect?: DOMRect) => {
     setPreview({ session, rect: rect ?? null })
   }, [])
-  const [showFolders, setShowFolders] = useState(false)
-  const scrollRef = useRef<HTMLDivElement>(null)
-  const dev = useMobileDeviceMenu(data, actions)
+  const { showFolders, setShowFolders, scrollRef } = useMobileListPosition(archiveView)
+  const { scrollBehavior } = usePiMotion()
+  const { wrapRef, triggerRef, activeDevice, online, open: menuOpen, toggle, dismiss, onTriggerKeyDown } = useMobileDeviceMenu(data, actions)
   const groups = useMemo(() => data.groups.filter((group) => group.kind !== "archive"), [data.groups])
-  const visibleCount = useMemo(() => groups.reduce((count, group) => count + group.count, 0), [groups])
+  const renderRecent = useSwipeRenderer(onOpenSession, openPreview, preview?.session.key ?? null, true)
   // Flat recent conversations list (ChatGPT mobile style): deduplicated, pinned first, newest eventAt first.
   const recentSessions = useMemo(() => {
+    if (archiveView || showFolders) return []
     const seen = new Set<string>()
     const pinnedRows: PiSidebarSession[] = []
     const regularRows: PiSidebarSession[] = []
@@ -181,9 +149,9 @@ export function MobileListHome({
     }
     const byRecent = (a: PiSidebarSession, b: PiSidebarSession) => (b.eventAt ?? 0) - (a.eventAt ?? 0)
     return [...pinnedRows.sort(byRecent), ...regularRows.sort(byRecent)]
-  }, [groups])
+  }, [groups, archiveView, showFolders])
   const inboxCount = data.inboxCount ?? 0
-  const activeDeviceName = dev.activeDevice?.name ?? t("Local")
+  const activeDeviceName = activeDevice?.name ?? t("Local")
   return (
     <div
       className="pm-list-page"
@@ -195,7 +163,8 @@ export function MobileListHome({
         <MobileTopBar variant="page" title={t("Archived")} onBack={() => actions.openArchiveView?.()} />
       ) : null}
       <div className="pm-list-body">
-        <div ref={scrollRef} className="pm-home-scroll pm-home-scroll-ambient">
+        {/* Masking the scroller fades the menu and traps it below the dock. */}
+        <div ref={scrollRef} className={menuOpen ? "pm-home-scroll" : "pm-home-scroll pm-home-scroll-ambient"}>
           {!archiveView ? (
             <nav className="pm-home-nav" aria-label={t("Home")}>
               <button
@@ -205,35 +174,38 @@ export function MobileListHome({
                 onClick={() => {
                   hapticSelection()
                   setShowFolders(false)
-                  scrollRef.current?.scrollTo({ top: 0, behavior: "smooth" })
+                  scrollRef.current?.scrollTo({ top: 0, behavior: scrollBehavior })
                 }}
               >
                 <IconHome size={25} className="pm-home-nav-icon" />
                 <span className="pm-home-nav-label">{t("Home")}</span>
               </button>
-              <div ref={dev.wrapRef} className="pm-device-strip-wrap" data-pi-mobile-surface="P11-MOB-05">
+              <div ref={wrapRef} className="pm-device-strip-wrap" data-pi-mobile-surface="P11-MOB-05">
                 <button
-                  ref={dev.triggerRef}
+                  ref={triggerRef}
                   type="button"
                   className="pm-home-nav-row pm-device-strip"
-                  aria-expanded={dev.open}
+                  data-pi-list-control="device"
+                  onKeyDown={onTriggerKeyDown}
+                  aria-expanded={menuOpen}
                   aria-haspopup="menu"
                   aria-label={tpl`Switch device: current ${activeDeviceName}`}
                   onClick={() => {
                     hapticSelection()
-                    dev.toggle(!dev.open)
+                    toggle(!menuOpen)
                   }}
                 >
                   <IconMonitor size={25} className="pm-home-nav-icon" />
                   <span className="pm-home-nav-label pm-device-name">{activeDeviceName}</span>
-                  <span className="pm-online-dot" data-online={dev.online ? "" : undefined} aria-label={dev.online ? t("Online") : t("Offline")} />
+                  <span className="pm-online-dot" data-online={online ? "" : undefined} aria-label={online ? t("Online") : t("Offline")} />
                 </button>
-                {dev.open ? <MobileDeviceMenu data={data} actions={actions} activeDeviceId={dev.activeDevice?.id} onClose={() => dev.toggle(false)} /> : null}
+                {menuOpen ? <MobileDeviceMenu data={data} actions={actions} activeDeviceId={activeDevice?.id} onClose={dismiss} /> : null}
               </div>
               {data.inboxCount !== undefined && actions.openInbox && (
                 <button
                   type="button"
                   className="pm-home-nav-row"
+                  data-pi-list-control="inbox"
                   aria-label={inboxCount > 0 ? tpl`Pending (${inboxCount})` : undefined}
                   onClick={() => { hapticSelection(); actions.openInbox?.() }}
                 >
@@ -271,7 +243,7 @@ export function MobileListHome({
             )
           ) : showFolders ? (
             <div className="pm-home-folders">
-              {!data.groups.length ? <p className="pm-home-note">{visibleCount === 0 ? t("No sessions yet") : t("Loading sessions…")}</p> : null}
+              {!data.groups.length && !data.sessionPage?.error ? <p className="pm-home-note">{data.sessionPage?.loading ? t("Loading sessions…") : t("No sessions yet")}</p> : null}
               {groups.map((group) => (
                 <ListGroup key={group.id} group={group} actions={actions} onOpen={onOpenSession} activeMenuKey={preview?.session.key ?? null} onLongPress={openPreview} />
               ))}
@@ -288,23 +260,15 @@ export function MobileListHome({
             <section className="pm-chats-section" aria-label={t("Chats")}>
               <h2 className="pm-chats-heading">{t("Chats")}</h2>
               {recentSessions.length === 0 ? (
-                <p className="pm-home-note pm-chats-empty">{t("No sessions yet")}</p>
+                !data.sessionPage?.error ? (
+                  <p className="pm-home-note pm-chats-empty">{data.sessionPage?.loading ? t("Loading sessions…") : t("No sessions yet")}</p>
+                ) : null
               ) : (
-                <div className="pm-chats-list">
-                  {recentSessions.map((session) => (
-                    <SwipeRow
-                      key={session.key}
-                      session={session}
-                      minimal
-                      menuOpen={preview?.session.key === session.key}
-                      onOpen={onOpenSession}
-                      onLongPress={openPreview}
-                    />
-                  ))}
-                </div>
+                <SessionRows className="pm-chats-list" sessions={recentSessions} render={renderRecent} />
               )}
             </section>
           )}
+          <OlderSessions data={data} actions={actions} />
           <div className="pm-home-dock-spacer" aria-hidden />
         </div>
 
@@ -312,6 +276,7 @@ export function MobileListHome({
           <button
             type="button"
             className="pm-new-pill"
+            data-pi-list-control="new"
             data-pi-mobile-surface="P11-MOB-06"
             aria-label={data.newSessionLabel ?? t("New session")}
             onClick={() => {
@@ -326,6 +291,7 @@ export function MobileListHome({
             <button
               type="button"
               className="pm-dock-icon-btn"
+              data-pi-list-control="search"
               aria-label={t("Search")}
               onClick={() => {
                 hapticSelection()
@@ -337,6 +303,7 @@ export function MobileListHome({
             <button
               type="button"
               className="pm-dock-icon-btn"
+              data-pi-list-control="settings"
               aria-label={t("Settings")}
               onClick={() => {
                 hapticSelection()
@@ -378,6 +345,7 @@ function ListGroup({
   onLongPress: (session: PiSidebarSession, rect?: DOMRect) => void
 }) {
   const pinned = group.kind === "pinned"
+  const render = useSwipeRenderer(onOpen, onLongPress, activeMenuKey)
   const collapsed = !pinned && group.collapsed
   const empty = !pinned && group.count === 0 && group.sessions.length === 0
   const tone = collapsed ? mobileGroupToneOf(group) : "idle"
@@ -396,15 +364,7 @@ function ListGroup({
         </button>
       )}
       {!collapsed
-        ? group.sessions.map((session) => (
-            <SwipeRow
-              key={session.key}
-              session={session}
-              menuOpen={activeMenuKey === session.key}
-              onOpen={onOpen}
-              onLongPress={onLongPress}
-            />
-          ))
+        ? <SessionRows className="pm-group-sessions" sessions={group.sessions} render={render} />
         : null}
       {/* D-3: rows past the per-group cap need a visible way in on mobile too. */}
       {!collapsed && actions.toggleExpanded && group.more != null && group.more > 0 ? (

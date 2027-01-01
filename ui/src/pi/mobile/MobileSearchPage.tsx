@@ -1,5 +1,9 @@
+import { useSearchInput } from "../hooks/useSearchInput.ts"
+import { useSearchWindow } from "../sidebar/components/useSearchWindow"
+import { OlderSessions, SearchOlderSessions } from "../sidebar/components/OlderSessions"
 import { useEffect, useMemo, useRef, useState } from "react"
-import { searchSessions } from "@/shell/searchModel"
+import { SearchSnippet } from "../sidebar/components/SearchSnippet"
+import { contentResultCount, searchSessions } from "@/shell/searchModel"
 import type { PiSidebarSession } from "../sidebar/types.ts"
 import { IconBack, IconClose, IconDot, IconSearch } from "./icons"
 import type { PiMobileNavProps } from "./types.ts"
@@ -8,10 +12,10 @@ import { t, tpl } from "../../i18n/index.ts"
 /** P11-MOB-11 full-screen search (opened from list home top bar or drawer header): filters as you type. Query is sent up via actions.setSearchQuery.
  *  Session results follow host-supplied data.search.results (matching desktop: searchSessions on title / cwd / firstMessage in group order), falling back to local searchSessions.
  *  A-3: when host supplies data.search.body, adds a "Body matches · <device>" section below local results (hits invoke actions.selectBodyHit);
- *  body search covers plaintext sessions on the selected device only; encrypted rooms are excluded by relay and noted. */
+ *  message search starts only on explicit request. */
 export function MobileSearchPage({ data, actions, onOpenSession }: PiMobileNavProps) {
   const [localQuery, setLocalQuery] = useState(data.search.query)
-  const query = data.search.query || localQuery
+  const query = actions.setSearchQuery ? data.search.query : localQuery
   const sessions = useMemo(() => {
     const all: PiSidebarSession[] = data.groups.flatMap((group) => group.sessions)
     if (!query.trim()) return all
@@ -20,15 +24,17 @@ export function MobileSearchPage({ data, actions, onOpenSession }: PiMobileNavPr
     const byKey = new Map(all.map((session) => [session.key, session]))
     return results.flatMap((result) => (result.kind === "session" ? (byKey.get(result.id) ?? []) : []))
   }, [data.groups, data.search.results, query])
+  const windowed = useSearchWindow(sessions, query, data.selectedDeviceId)
   const inputRef = useRef<HTMLInputElement>(null)
   const setQuery = (next: string) => {
     setLocalQuery(next)
     actions.setSearchQuery?.(next)
   }
+  const input = useSearchInput(query, setQuery)
   const close = () => actions.closeSearch()
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !event.isComposing) {
         event.preventDefault()
         actions.closeSearch()
       }
@@ -52,8 +58,7 @@ export function MobileSearchPage({ data, actions, onOpenSession }: PiMobileNavPr
             className="pm-search-input"
             placeholder={t("Search sessions")}
             aria-label={t("Search sessions")}
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
+            {...input}
             onKeyDown={(event) => {
               // Filtering is live; Enter only dismisses the keyboard to reveal results
               if (event.key === "Enter" && !event.nativeEvent.isComposing) {
@@ -77,12 +82,13 @@ export function MobileSearchPage({ data, actions, onOpenSession }: PiMobileNavPr
           ) : null}
         </label>
       </header>
-      <div className="pm-search-results">
-        {sessions.length === 0 && !data.search.body ? (
+      <div className="pm-search-results" onScroll={windowed.onScroll}>
+        <SearchOlderSessions data={data} actions={actions} />
+        {sessions.length === 0 && !data.search.body && !data.search.older ? (
           <p className="pm-home-note">{query ? t("No matching sessions") : t("No sessions yet")}</p>
         ) : (
           <>
-            {sessions.map((session) => (
+            {windowed.rows.map((session) => (
               <button
                 key={session.key}
                 type="button"
@@ -102,7 +108,13 @@ export function MobileSearchPage({ data, actions, onOpenSession }: PiMobileNavPr
                 {session.timeLabel ? <span className="pm-search-row-time" title={session.dateTimeLabel}>{session.timeLabel}</span> : null}
               </button>
             ))}
-            {data.search.body ? (
+            {windowed.more ? (
+              <button type="button" className="pi-older-sessions" data-more-matches="" onClick={windowed.reveal}>
+                {t("Show more matches")}
+                <span className="pi-older-count">{windowed.rows.length} / {sessions.length}</span>
+              </button>
+            ) : null}
+            {data.search.body && (data.search.body.note || data.search.body.hits.length > 0) ? (
               <>
                 <p className="pm-search-bodyhead">{tpl`Body matches ${data.search.body.deviceName ? ` · ${data.search.body.deviceName}` : ""}`}</p>
                 {data.search.body.hits.map((hit) => (
@@ -117,9 +129,9 @@ export function MobileSearchPage({ data, actions, onOpenSession }: PiMobileNavPr
                   >
                     <span className="pm-search-row-main">
                       <span className="pm-search-row-title">{hit.label}</span>
-                      {hit.snippet ? <span className="pm-search-row-summary">{hit.snippet}</span> : null}
+                      {hit.snippet ? <span className="pm-search-row-summary"><SearchSnippet text={hit.snippet} query={query} /></span> : null}
                     </span>
-                    <span className="pm-search-row-time">{tpl`${hit.matchCount} results`}</span>
+                    <span className="pm-search-row-time">{contentResultCount(hit.matchCount)}</span>
                   </button>
                 ))}
                 {data.search.body.note ? <p className="pm-home-note">{data.search.body.note}</p> : null}
@@ -127,6 +139,7 @@ export function MobileSearchPage({ data, actions, onOpenSession }: PiMobileNavPr
             ) : null}
           </>
         )}
+        <OlderSessions data={data} actions={actions} />
       </div>
     </div>
   )

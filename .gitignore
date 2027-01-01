@@ -1,10 +1,16 @@
 node_modules/
 .env
 relay/config.json
+team/config.json
+deploy/web-build.json
+deploy/runtime-ws.tgz
+deploy/docker/*.sqlite
+deploy/docker/*.pem
 logs/
 *.log
 web/
 data/
+!ui/src/relay/data/
 backup/
 deploy/known_hosts
 .pi/
@@ -31,6 +37,7 @@ mock-evidence/
 
 # Disposable staging directory for the personal setup build
 .personal-build-*/
+.release-stage-*/
 
 # Private recovery material during local setup
 .pi-remote-move.pending
@@ -43,3 +50,10 @@ mock-evidence/
 .personal-deps-*/
 .personal-setup.lock*
 .personal-web/
+
+# Local Android signing material
+*.keystore
+*.jks
+*.p12
+*.pfx
+keystore.properties

@@ -1,17 +1,20 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
+import { useContext, useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import type { PiTheme } from "@/components/pi/shared/viewport"
 import { MenuItem, MenuSurface } from "@/components/kit"
 import { File, GitCompareArrows, SquareTerminal, Terminal } from "@/components/kit/icons"
-import { changesOfSessionCached, createChangesCache } from "@/components/pi/composer/sessionChanges"
+import { changeTotalsOf, createChangesCache } from "@/components/pi/composer/sessionChanges"
 import { MobileInboxPage, MobileNavShell, PI_MOBILE_METRICS, useMobileSidebarData, type MobileInboxGroup } from "@/pi/mobile"
-import { PI_SIDEBAR_COPY, type PiSidebarActions } from "@/pi/sidebar"
+import { PI_SIDEBAR_COPY, type PiSidebarActions, type PiSidebarSession } from "@/pi/sidebar"
 import { useNow } from "@/pi/hooks/useNow"
+import { useCommittedCallback } from "@/pi/hooks/useCommittedCallback"
+import { watchAppVisibility } from "@/platform/appVisibility"
 import { usePiSettingsPrefs } from "@/pi/hooks/usePiSettingsPrefs"
 import { filterSessionsByRetention } from "@/pi/model/settingsHost"
 import { inboxViewOf, openInboxEntry, type InboxViewRow } from "@/pi/model/inboxView"
 import {
   PiButton,
   PiCenteredState,
+  PiEncryptionIcon,
   PiHomeIndicator,
   PiMark,
   PiPhonePage,
@@ -23,15 +26,15 @@ import {
   usePiFrame,
   usePiStatic,
 } from "@/components/pi/shared"
+import { onSheetMenuKeyDown } from "@/components/pi/shared/sheetMenuKeys"
 import { usePiPhoneNav, type PiPhoneNav } from "@/pi/hooks/usePiPhoneNav"
-import { bodySearchNoteOf, openBodySearchHit, useBodySearch } from "@/pi/hooks/useBodySearch"
+import { MobileLayerContext, useMobileLayers } from "@/pi/mobile/layers"
+import { MobileListContext, useMobileListVisit } from "@/pi/mobile/listPosition"
+import { openBodySearchHit } from "@/pi/hooks/useBodySearch"
 import { bootInputOf, bootViewOf, connectingText, relayHostOf, type PiBootView } from "@/pi/model/boot"
 import { isNativeApp } from "@/relay/relayEndpoint"
-import { paletteBodyHitsOf } from "@/pi/model/palette"
 import { phonePageOf, type PiPhonePageKey } from "@/pi/model/phoneRoute"
-import { openSessionRow, sidebarRowForKey, sidebarSessionsOf } from "@/pi/model/sidebarSource"
-import { searchSessions } from "@/shell/searchModel"
-import type { PiSidebarSearchBody } from "@/pi/sidebar"
+import { openSessionRow } from "@/pi/model/sidebarSource"
 import { PiLiveCapsule } from "@/components/pi/shell"
 import { CommandPaletteContainer } from "./CommandPaletteContainer"
 import { ComposerContainer, ComposerSheets } from "./ComposerContainer"
@@ -39,15 +42,20 @@ import { useDeviceOfflineExtras } from "./DeviceOfflineContainer"
 import { DialogsContainer } from "./DialogsContainer"
 import { DisplayOptionsSheet } from "./DisplayOptionsContainer"
 import { LinkStatusContainer } from "./LinkStatusContainer"
-import { NewSessionContainer, resetNewSessionSelection } from "./NewSessionContainer"
+import { NewSessionContainer } from "./NewSessionContainer"
+import { resetNewSessionSelection } from "@/relay/newSessionState"
 import { NoticeContainer } from "./NoticeContainer"
 import { PairingContainer } from "./PairingContainer"
 import { PaneContainer } from "./PaneContainer"
-import { A_SESSION_INFO, SessionInfoSheet, useSessionHead } from "./SessionInfoContainer"
+import { shellAccessOf } from "../model/shellAccess"
+import { A_SESSION_INFO, SessionInfoSheet } from "./SessionInfoContainer"
+import { useSessionHead } from "../hooks/useSessionHead"
+import { selectedRow, sessionIntent } from "../model/sessionActions.ts"
 import { A_SESSION_MENU, SessionMenuContainer } from "./SessionMenuContainer"
-import { preloadSettingsPage, SettingsRoute } from "./SettingsRoute"
+import { SettingsRoute } from "./SettingsRoute"
+import { preloadSettingsPage } from "../settings/load"
 import { TaskPanelContainer } from "./TaskPanelContainer"
-import { TranscriptContainer } from "./TranscriptContainer"
+import { ConversationView } from "./ConversationView"
 import { openPiDialog, PI_UI_IDS, type PiAppProps, type PiContainerProps, type PiSessionExtras, type Relay } from "./types"
 import { translate as __piT, tpl } from "../../i18n/index.ts"
 
@@ -72,10 +80,7 @@ export function PhoneApp(props: PiAppProps & { theme?: PiTheme }) {
 }
 
 function useBootKind(relay: Relay) {
-  const sessionCount = useMemo(
-    () => sidebarSessionsOf(relay.devices, relay.rooms, relay.sessionsByDevice).length,
-    [relay.devices, relay.rooms, relay.sessionsByDevice],
-  )
+  const sessionCount = relay.sessionDirectory.sessions.length
   return bootViewOf(bootInputOf(relay, sessionCount)).kind
 }
 
@@ -85,15 +90,37 @@ function useBootKind(relay: Relay) {
  * no wrapper element: page root stays a direct child of PiRoot (so lightbox etc. put inert on background siblings at [data-pi-shell]).
  */
 function PhoneNavShell(props: PiAppProps & { theme?: PiTheme }) {
-  const { anchorRef, ...nav } = usePiPhoneNav(props, useBootKind(props.relay))
+  const { layers, register } = useMobileLayers()
+  const listVisit = useMobileListVisit(props.relay.selectedDeviceId, props.relay.historyEpoch, props.ui.phoneListDevice)
+  const { anchorRef, ...nav } = usePiPhoneNav(props, useBootKind(props.relay), layers)
   useEffect(() => {
     if (!props.relay.authed) return
-    const timer = window.setTimeout(() => preloadSettingsPage("phone"), 900)
-    return () => window.clearTimeout(timer)
+    // Login may finish after the WebView has gone into the background.
+    // Warm up once in the foreground, checking data saving at load time.
+    let timer: number | undefined
+    const unwatch = watchAppVisibility(visible => {
+      if (!visible) {
+        window.clearTimeout(timer)
+        timer = undefined
+        return
+      }
+      timer = window.setTimeout(() => {
+        unwatch()
+        preloadSettingsPage("phone")
+      }, 900)
+    })
+    return () => {
+      unwatch()
+      window.clearTimeout(timer)
+    }
   }, [props.relay.authed])
   return (
     <>
-      <PhoneShell {...props} nav={nav} />
+      <MobileLayerContext.Provider value={register}>
+        <MobileListContext.Provider value={listVisit}>
+          <PhoneShell {...props} nav={nav} />
+        </MobileListContext.Provider>
+      </MobileLayerContext.Provider>
       <span ref={anchorRef} hidden data-pi-phone-nav={nav.page} />
     </>
   )
@@ -119,15 +146,17 @@ function mobileThemeOf(theme: PiTheme | undefined): "light" | "dark" {
 }
 
 const A_PHONE_PANE_SHEET = "a:phone-pane"
-const EMPTY_ITEMS: PiContainerProps["relay"]["transcript"]["items"] = []
 
 function PhonePaneSwitcherSheet({ relay, ui, act }: PiContainerProps) {
+  const isStatic = usePiStatic()
+  const visible = ui.sheet?.id === A_PHONE_PANE_SHEET
+  // Keep parsed edits for repeat visits. A closed sheet can skip walking
+  // the transcript and rebuilding file rows on every streamed update.
   const [changesCache] = useState(createChangesCache)
-  const items = relay.roomId ? relay.transcript.items : EMPTY_ITEMS
-  const changes = useMemo(() => changesOfSessionCached(items, changesCache), [items, changesCache])
-  if (ui.sheet?.id !== A_PHONE_PANE_SHEET) return null
-  const currentRoom = relay.rooms.find((r) => r.id === relay.roomId)
-  const roomEncrypted = currentRoom?.enc === true || relay.roomCryptoStatus != null
+  const items = visible && relay.roomId ? relay.transcript.items : null
+  const changes = useMemo(() => items && changeTotalsOf(items, changesCache), [items, changesCache])
+  if (!visible) return null
+  const showShell = shellAccessOf(relay).available
   const runningTerminals = relay.terminalItems.filter((t) => t.state === "running").length
   const selectPane = (kind: "shell" | "terminal" | "changes" | "file") => {
     act.closeSheet()
@@ -141,8 +170,13 @@ function PhonePaneSwitcherSheet({ relay, ui, act }: PiContainerProps) {
         if (!open) act.closeSheet()
       }}
     >
-      <MenuSurface kind="static" aria-label={__piT("Panels & tools")} className="w-full bg-transparent p-0 shadow-none">
-        {!roomEncrypted && (
+      <MenuSurface
+        kind="static"
+        aria-label={__piT("Panels & tools")}
+        onKeyDown={isStatic ? undefined : onSheetMenuKeyDown}
+        className="w-full bg-transparent p-0 shadow-none"
+      >
+        {showShell && (
           <MenuItem
             tabIndex={0}
             icon={<Terminal />}
@@ -154,7 +188,7 @@ function PhonePaneSwitcherSheet({ relay, ui, act }: PiContainerProps) {
           </MenuItem>
         )}
         <MenuItem
-          tabIndex={roomEncrypted ? 0 : undefined}
+          tabIndex={showShell ? undefined : 0}
           icon={<SquareTerminal />}
           detail={runningTerminals > 0 ? tpl`${runningTerminals} running` : undefined}
           onSelect={() => selectPane("terminal")}
@@ -199,66 +233,38 @@ function CursorMobileShell({
   const { relay, ui, act } = p
   const head = useSessionHead(p)
   const isStatic = usePiStatic()
-  const now = useNow(30_000)
-  const settingsPrefs = usePiSettingsPrefs({
-    pollMs: isStatic ? 0 : 1000,
-    storage: isStatic ? null : undefined,
-  })
   const stage = usePiFrame().mode !== "product"
   // Archive view is just a local list toggle (local archive), not a route; matches desktop sidebar
-  const [archiveView, setArchiveView] = useState(false)
+  const listVisit = useContext(MobileListContext)
+  const [archiveView, setArchiveView] = useState(listVisit?.position?.archive ?? false)
   const shellTheme = mobileThemeOf(theme)
-  // Body search (A-3): when mobile search page is open, search bodies on the selected device and store results in search.body
-  const bodySearch = useBodySearch(relay, ui.search ?? "", ui.search != null)
-  const bodyBlock = ((): PiSidebarSearchBody | undefined => {
-    const { state, deviceId: bodyDeviceId, deviceName } = bodySearch
-    if (state.phase === "idle" || bodyDeviceId == null) return undefined
-    if (state.phase === "searching") {
-      return { deviceName, phase: "searching", hits: [], note: deviceName ? tpl`Searching the body on ${deviceName}…` : __piT("Searching the body…") }
-    }
-    if (state.phase === "error") return { deviceName, phase: "error", hits: [], note: state.text }
-    const query = (ui.search ?? "").trim()
-    const visibleSessions = filterSessionsByRetention(
-      sidebarSessionsOf(relay.devices, relay.rooms, relay.sessionsByDevice),
-      settingsPrefs.retention,
-      now,
-      relay.roomId,
-    )
-    const titleMatched = searchSessions(visibleSessions, query)
-    const hits = paletteBodyHitsOf(state.page, { id: bodyDeviceId, name: deviceName }, titleMatched.map((s) => ({ id: s.id, path: s.path })))
-    return {
-      deviceName,
-      phase: "done",
-      hits: hits.map((hit) => ({ id: hit.id, label: hit.title, snippet: hit.snippet, matchCount: hit.matchCount })),
-      note: bodySearchNoteOf(state, hits.length) ?? undefined,
-    }
-  })()
-  const mobileSide = useMobileSidebarData(p as unknown as Parameters<typeof useMobileSidebarData>[0], {
-    style: "cursor",
-    theme: shellTheme,
-    search: { open: ui.search != null, query: ui.search ?? "", body: bodyBlock },
-    archiveView,
-  })
-  const currentGroupId = mobileSide.data.groups.find((group) => group.kind === "workspace" && group.sessions.some((session) => session.selected))?.id
+  const mobileSide = useMobileSidebarData(p, { theme: shellTheme, listHome: page !== "chat", archiveView })
+  const groups = mobileSide.data.groups
+  const currentGroupId = useMemo(() =>
+    groups.find((group) => group.kind === "workspace" && group.sessions.some((session) => session.selected))?.id, [groups])
   const revealFolder = mobileSide.revealFolder
   useEffect(() => {
     if (!isStatic && !archiveView && currentGroupId) revealFolder(currentGroupId)
   }, [isStatic, archiveView, currentGroupId, revealFolder])
-  const selectSession = (key: string) => {
-    const row = sidebarRowForKey(relay.devices, relay.rooms, relay.sessionsByDevice, key)
-    if (!row) return
+  // A stable row action still resolves the latest device, room and visit
+  // when a user taps during a background reply.
+  const activating = useRef<string | null>(null)
+  const selectSession = useCommittedCallback((key: string) => {
+    const row = mobileSide.byKey.get(key)
+    if (!row || activating.current === key) return
+    // A second activation can arrive before the selected room commits.
+    // Coalesce just this key in the current turn, without a tap delay.
+    activating.current = key
+    queueMicrotask(() => {
+      if (activating.current === key) activating.current = null
+    })
     openSessionRow(relay, row, () => {
       act.openSession()
       act.setPhonePage("chat")
     })
-  }
+  })
   const selectBodyHit = (hitId: string) => {
-    const { state, deviceId: bodyDeviceId, deviceName } = bodySearch
-    if (state.phase !== "done" || bodyDeviceId == null) return
-    const query = (ui.search ?? "").trim()
-    const titleMatched = searchSessions(sidebarSessionsOf(relay.devices, relay.rooms, relay.sessionsByDevice), query)
-    const hits = paletteBodyHitsOf(state.page, { id: bodyDeviceId, name: deviceName }, titleMatched.map((s) => ({ id: s.id, path: s.path })))
-    const hit = hits.find((h) => h.id === hitId)
+    const hit = mobileSide.hits.find((h) => h.id === hitId)
     if (hit) {
       openBodySearchHit(relay, hit, () => {
         act.openSession()
@@ -268,12 +274,20 @@ function CursorMobileShell({
   }
   const mobileActions: PiSidebarActions = {
     selectSession,
+    loadMoreSessions: relay.loadMoreSessions,
+    retrySessions: relay.retrySessions,
+    searchOlderSessions: mobileSide.searchOlderSessions,
+    searchContent: mobileSide.searchContent,
     selectBodyHit,
     newSession: () => {
       resetNewSessionSelection()
       act.newSession()
     },
-    selectDevice: (deviceId) => relay.selectDevice(deviceId),
+    selectDevice: (deviceId) => {
+      if (relay.selectedDeviceId === deviceId) return
+      relay.selectDevice(deviceId)
+      act.setPhonePage("list", deviceId)
+    },
     addDevice: () => act.openSheet({ id: "a:pairing" }),
     openDeviceHub: () => act.openDeviceHub(),
     // Matches desktop sidebar: pin / archive only live in this browser; show a normal notice card when adding, silent when removing
@@ -306,8 +320,17 @@ function CursorMobileShell({
     toggleCollapse: () => undefined,
   }
   const roomId = relay.roomId
+  const showSessionAction = (id: string, session?: PiSidebarSession) => {
+    const row = session ? session.source : selectedRow(relay, roomId)
+    if (!row) return
+    const overlay = { id, arg: row.id, session: sessionIntent(relay, row) }
+    if (id === A_SESSION_MENU) act.openSheet(overlay)
+    else openPiDialog(p, overlay)
+  }
   const showPaneTrigger = page === "chat" && bootReady && !!roomId && !isStatic
-  // Chat area reuses PiPhonePage (single scroll container [data-pi-scroller], stick-to-bottom, keyboard inset, dock height cap, bottom safe area); top bar comes from MobileNavShell
+  // PiTranscript owns the live scroller. The generic page resize observer
+  // would otherwise pull keyboard, screen reader and find-in-page users
+  // back to the bottom whenever a streamed or deferred section grows.
   const chatBody =
     page === "chat" ? (
       <PiPhonePage
@@ -321,32 +344,33 @@ function CursorMobileShell({
                 <NoticeContainer {...p} />
               </div>
             ) : null}
-            <ComposerContainer {...p} extras={extras} />
+            <ComposerContainer key={p.relay.historyEpoch} {...p} extras={extras} />
           </div>
         }
         keyboardOpen={p.keyboardOpen}
-        scrollTop="bottom"
+        scrollTop={isStatic ? "bottom" : undefined}
       >
-        <TranscriptContainer {...p} extras={extras} />
+        <ConversationView key={p.relay.historyEpoch} {...p} extras={extras} />
       </PiPhonePage>
     ) : null
   return (
     <>
       <div className="relative h-full" style={MOBILE_HOST_VARS}>
         <MobileNavShell
-          mode={isStatic ? ui.prefs.mobileNav : "list"}
+          mode={ui.prefs.mobileNav}
           data={mobileSide.data}
           actions={mobileActions}
           page={page === "chat" ? "session" : "list"}
           onOpenSession={selectSession}
           onBackToList={() => (nav?.back ? nav.back() : act.setPhonePage("list"))}
           sessionTitle={head.title}
+          sessionBadge={head.encryption ? <PiEncryptionIcon state={head.encryption} size={14} /> : undefined}
           onSessionInfo={roomId ? () => act.openSheet({ id: A_SESSION_INFO }) : undefined}
           onSessionPane={showPaneTrigger ? () => act.openSheet({ id: A_PHONE_PANE_SHEET }) : undefined}
-          onSessionMenu={roomId && head.row ? () => act.openSheet({ id: A_SESSION_MENU, arg: roomId }) : undefined}
-          onRowMenu={isStatic ? undefined : (session) => act.openSheet({ id: A_SESSION_MENU, arg: session.id })}
-          onRowRename={isStatic ? undefined : (session) => openPiDialog(p, { id: PI_UI_IDS.rename, arg: session.id })}
-          onRowDelete={isStatic ? undefined : (session) => openPiDialog(p, { id: PI_UI_IDS.delete, arg: session.id })}
+          onSessionMenu={roomId && head.row ? () => showSessionAction(A_SESSION_MENU) : undefined}
+          onRowMenu={isStatic ? undefined : (session) => showSessionAction(A_SESSION_MENU, session)}
+          onRowRename={isStatic ? undefined : (session) => showSessionAction(PI_UI_IDS.rename, session)}
+          onRowDelete={isStatic ? undefined : (session) => showSessionAction(PI_UI_IDS.delete, session)}
           archiveView={archiveView}
           archivedCount={mobileSide.archivedCount}
         >
@@ -457,7 +481,7 @@ function PhoneNoticeOutlet({
  * Mobile layout for the inbox pushed page. Grouping, title, status line, answerable/clearable, and row-click navigation reuse shared inboxView (same as desktop InboxContainer);
  * wires mobile actions only; ‹ matches New Session / Settings: closes pushed page and returns to the prior page.
  */
-function PhoneInboxPage({ p, theme }: { p: PiContainerProps; theme?: PiTheme }) {
+function PhoneInboxPage({ p, theme, openFromInbox }: { p: PiContainerProps; theme?: PiTheme; openFromInbox?: PiPhoneNav["openFromInbox"] }) {
   const { relay, act } = p
   const [answering, setAnswering] = useState<string | null>(null)
   const now = useNow(30_000)
@@ -467,7 +491,7 @@ function PhoneInboxPage({ p, theme }: { p: PiContainerProps; theme?: PiTheme }) 
     entries: relay.inbox,
     rooms: relay.rooms,
     sessions: filterSessionsByRetention(
-      sidebarSessionsOf(relay.devices, relay.rooms, relay.sessionsByDevice),
+      relay.sessionDirectory.sessions,
       settingsPrefs.retention,
       now,
       relay.roomId,
@@ -478,7 +502,7 @@ function PhoneInboxPage({ p, theme }: { p: PiContainerProps; theme?: PiTheme }) 
   const answer = (row: InboxViewRow, action: "allow" | "deny") => {
     if (!row.confirm || answering) return
     setAnswering(row.key)
-    void relay.sendDialogAnswerTo(row.entry.roomId, row.confirm.dialogId, { action }).finally(() => setAnswering(null))
+    void relay.sendDialogAnswerTo(row.entry.roomId, row.confirm.dialogId, { action }, row.entry.deviceId).finally(() => setAnswering(null))
   }
   const groups: MobileInboxGroup[] = sections.map((section) => ({
     kind: section.kind,
@@ -490,12 +514,13 @@ function PhoneInboxPage({ p, theme }: { p: PiContainerProps; theme?: PiTheme }) 
       timeLabel: row.timeLabel,
       onOpen: () => {
         openInboxEntry(relay, row.entry)
-        act.openSession()
+        if (openFromInbox) openFromInbox(row.entry.roomId, row.entry.deviceId ?? undefined)
+        else act.openSession()
       },
       confirm: row.confirm
         ? { ...row.confirm, busy: answering === row.key, onAllow: () => answer(row, "allow"), onDeny: () => answer(row, "deny") }
         : undefined,
-      onDismiss: row.dismissible ? () => relay.dismissInbox(row.key, row.entry.at) : undefined,
+      onDismiss: row.dismissible ? () => relay.dismissInbox(row.key, row.entry.receiptId) : undefined,
     })),
   }))
   return (
@@ -583,7 +608,7 @@ function PhonePage({
   p: PiContainerProps
   page: PiPhonePageKey
   nav?: Omit<PiPhoneNav, "anchorRef">
-  opening: { unavailable: boolean } | null
+  opening: PiPhoneNav["opening"]
   theme?: PiTheme
   boot: PiBootView["kind"]
 }) {
@@ -591,7 +616,7 @@ function PhonePage({
   const extras = useDeviceOfflineExtras(p) ?? undefined
   if (page === "new") return <NewSessionContainer {...p} />
   if (page === "settings") return <SettingsRoute p={p} theme={theme} />
-  if (page === "inbox") return <PhoneInboxPage p={p} theme={theme} />
+  if (page === "inbox") return <PhoneInboxPage p={p} theme={theme} openFromInbox={nav?.openFromInbox} />
   if (page === "pane") return <PaneContainer {...p} />
   const sheets = (
     <>
@@ -626,13 +651,18 @@ function PhonePage({
         sheet={sheets}
         contentClassName="flex min-h-full items-center justify-center pb-16"
       >
-        <div data-pi-opening={lost ? "unavailable" : "loading"} className="w-full">
+        <div data-pi-opening={lost ? "unavailable" : "loading"} aria-live="polite" className="w-full">
           {lost ? (
             <PiCenteredState
               title={__piT("Session unavailable")}
-              body={__piT("Session does not exist or device is offline")}
+              body={opening.timedOut ? __piT("Request timed out") : __piT("Session does not exist or device is offline")}
               actions={
-                <PiButton variant="phone" onClick={nav.back}>{__piT("Back to session list")}</PiButton>
+                <>
+                  <PiButton variant="phone" kind={opening.retry ? "outline" : "primary"} onClick={nav.back}>
+                    {__piT("Back to session list")}
+                  </PiButton>
+                  {opening.retry ? <PiButton variant="phone" onClick={opening.retry}>{__piT("Retry")}</PiButton> : null}
+                </>
               }
             />
           ) : (
@@ -643,5 +673,6 @@ function PhonePage({
     )
   }
   // P11 B3: connect list/chat pages to shared mobile framework (sub-components guarantee unconditional hook calls)
-  return <CursorMobileShell p={p} page={page} nav={nav} sheets={sheets} extras={extras} theme={theme} bootReady={boot === "ready"} />
+  const listScope = JSON.stringify([p.relay.historyEpoch, p.relay.selectedDeviceId])
+  return <CursorMobileShell key={listScope} p={p} page={page} nav={nav} sheets={sheets} extras={extras} theme={theme} bootReady={boot === "ready"} />
 }

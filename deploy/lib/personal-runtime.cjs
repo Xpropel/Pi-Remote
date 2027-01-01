@@ -5,10 +5,19 @@ const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 const { findPiInfo, findOnPath, findPiPackageDir, piBinaryProblem, piUpgradeAvailable, spawnPiCommand } = require("./attach-sysops.cjs");
 
+/**
+ * @typedef {import("node:child_process").SpawnSyncOptionsWithStringEncoding} ProbeOptions
+ * @typedef {Pick<import("node:child_process").SpawnSyncReturns<string>, "status" | "stdout" | "error">} ProbeResult
+ * @typedef {(file: string, args: string[], options: ProbeOptions) => ProbeResult} Probe
+ * @typedef {(line: string) => void} Output
+ */
+
+/** @param {NodeJS.ProcessEnv} env @param {Probe} [spawn] @param {NodeJS.Platform} [platform] */
 function probePi(env, spawn = spawnSync, platform = process.platform) {
   return inspectRuntime(env, spawn, platform).version;
 }
 
+/** @param {NodeJS.ProcessEnv} env @param {Probe} [spawn] @param {NodeJS.Platform} [platform] */
 function inspectRuntime(env, spawn = spawnSync, platform = process.platform) {
   // Even --offline --no-extensions --help initializes auth.json and the
   // model cache in Pi 1.10. Probe outside the user's profile and project.
@@ -20,7 +29,9 @@ function inspectRuntime(env, spawn = spawnSync, platform = process.platform) {
   }
 }
 
+/** @param {NodeJS.ProcessEnv} env @param {Probe} spawn @param {NodeJS.Platform} platform @param {string} dir */
 function probeIsolated(env, spawn, platform, dir) {
+  /** @type {NodeJS.ProcessEnv} */
   const probeEnv = { PI_CODING_AGENT_DIR: path.join(dir, "agent"), PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1", DO_NOT_TRACK: "1" };
   // The selected launcher only needs an OS environment, not the user's
   // model/provider credentials or relay settings.
@@ -29,13 +40,16 @@ function probeIsolated(env, spawn, platform, dir) {
       probeEnv[key] = env[key];
     }
   }
+  /** @type {ProbeOptions} */
   const options = { env: probeEnv, cwd: dir, timeout: 7000, encoding: "utf8", windowsHide: true, maxBuffer: 512 * 1024 };
+  /** @type {ProbeResult | undefined} */
   let pathVersion;
   const pi = findPiInfo((file, args) => (pathVersion = spawn(file, args, options)), env, platform);
   if (!pi || piBinaryProblem(pi.path, platform)) {
     throw new Error("Pi is unavailable. Install it with npm install -g @earendil-works/pi-coding-agent and check PI_REMOTE_PI_BIN or PATH.");
   }
   if (pi.path !== "pi" && !path.isAbsolute(pi.path)) pi.path = path.resolve(pi.path);
+  /** @param {string[]} args @returns {ProbeResult} */
   const run = args => spawnPiCommand(spawn, pi.path, args, options, platform, env);
   const result = pi.path === "pi" && pathVersion ? pathVersion : run(["--version"]);
   const version = result?.status === 0 && !result.error &&
@@ -55,9 +69,11 @@ function probeIsolated(env, spawn, platform, dir) {
   return { version: version.split(/[-+]/)[0], warning };
 }
 
+/** @param {string} root */
 function verifyEntryPoints(root) {
   require("./component-update.cjs").validateRuntime(root);
   const directory = fs.realpathSync(root);
+  /** @param {string[]} args */
   const probe = args => {
     const result = spawnSync(process.execPath, ["--permission", "--allow-fs-read=" + directory, ...args], {
       cwd: directory, windowsHide: true, stdio: "ignore", timeout: 10000, env: { SystemRoot: process.env.SystemRoot },
@@ -82,17 +98,21 @@ function verifyEntryPoints(root) {
   }
 }
 
+/** @param {string} root @returns {string} */
 function lockedWebSocket(root) {
   try {
+    /** @param {string} name */
     const read = name => JSON.parse(fs.readFileSync(path.join(root, name), "utf8"));
     const pkg = read("package.json");
     const lock = read("package-lock.json").packages;
     const ws = lock["node_modules/ws"];
-    if (ws.version && pkg.dependencies.ws && pkg.dependencies.ws === lock[""].dependencies.ws) return ws.version;
+    if (typeof ws.version === "string" && /^\d+\.\d+\.\d+$/.test(ws.version) &&
+        typeof pkg.dependencies.ws === "string" && pkg.dependencies.ws && pkg.dependencies.ws === lock[""].dependencies.ws) return ws.version;
   } catch {}
   throw new Error("The relay package manifest and lockfile are missing or inconsistent. Restore package.json and package-lock.json together.");
 }
 
+/** @param {string} root @param {string} version */
 function runtimeReady(root, version) {
   const dir = path.join(root, "node_modules", "ws");
   try {
@@ -110,28 +130,87 @@ function runtimeReady(root, version) {
   } catch { return false; }
 }
 
-// A stopped installer can leave a fully validated package beside the old
-// one. Never promote a partial npm install, a symlink, or a different version.
+// A verified stage can survive a failed publication. It is reusable
+// only for the same checkout inputs. Check the staged module afresh
+// before moving the old one, including on a completely offline retry.
+const inputs = ["package.json", "package-lock.json"];
+
+/** @param {string} root @param {string} stage */
+function sameInputs(root, stage) {
+  for (const name of inputs) {
+    const current = fs.readFileSync(path.join(root, name));
+    const copy = path.join(stage, name);
+    const st = fs.lstatSync(copy, { throwIfNoEntry: false });
+    if (!st?.isFile() || st.size !== current.length || !fs.readFileSync(copy).equals(current)) return false;
+  }
+  return true;
+}
+
+/** @param {string} stage @param {string} version */
+function stagedRuntimeReady(stage, version) {
+  const ready = path.join(stage, "node_modules");
+  return !!fs.lstatSync(ready, { throwIfNoEntry: false })?.isDirectory() &&
+    !!fs.lstatSync(path.join(ready, "ws"), { throwIfNoEntry: false })?.isDirectory() && runtimeReady(stage, version);
+}
+
+/** @param {string} root @param {string} stage @param {string} version */
+function verifiedStage(root, stage, version) {
+  const marker = path.join(stage, "verified-ws");
+  try {
+    const note = fs.lstatSync(marker);
+    return note.isFile() && note.size === Buffer.byteLength(version) && fs.readFileSync(marker, "utf8") === version &&
+      sameInputs(root, stage) && stagedRuntimeReady(stage, version);
+  } catch { return false; }
+}
+
+/** @param {string} stage @param {string} modules @param {string} dest @param {Output} write */
+function publishRuntime(stage, modules, dest, write) {
+  const next = path.join(stage, "node_modules");
+  const prior = path.join(stage, "previous-ws");
+  const replacing = fs.existsSync(dest);
+  if (replacing) fs.renameSync(dest, prior);
+  try {
+    if (!fs.existsSync(modules)) fs.renameSync(next, modules);
+    else fs.renameSync(path.join(next, "ws"), dest);
+  } catch (error) {
+    if (replacing && !fs.existsSync(dest)) fs.renameSync(prior, dest);
+    throw error;
+  }
+  const saved = fs.existsSync(prior);
+  if (saved) write("The previous ws package was saved under " + path.basename(stage) + "/previous-ws.");
+  // Remove only files that setup created. A resumed directory may also
+  // contain the user's own work or a previous dependency from a crash.
+  try {
+    fs.unlinkSync(path.join(stage, "verified-ws"));
+    for (const name of inputs) fs.unlinkSync(path.join(stage, name));
+    if (fs.existsSync(next)) {
+      fs.rmSync(path.join(next, ".package-lock.json"), { force: true });
+      if (!fs.readdirSync(next).length) fs.rmdirSync(next);
+    }
+    if (!saved && !fs.readdirSync(stage).length) fs.rmdirSync(stage);
+  } catch {
+    write("The relay dependency is ready. Some installation files remain in " + path.basename(stage) + ".");
+  }
+}
+
+/** @param {string} root @param {string} modules @param {string} dest @param {string} version @param {Output} write */
 function resumeRuntime(root, modules, dest, version, write) {
-  if (fs.existsSync(dest)) return false;
   for (const item of fs.readdirSync(root, { withFileTypes: true })) {
     if (!item.isDirectory() || !/^\.personal-deps-[A-Za-z0-9]{6}$/.test(item.name)) continue;
     const stage = path.join(root, item.name);
-    const marker = path.join(stage, "verified-ws");
-    const ready = path.join(stage, "node_modules");
-    if (!fs.lstatSync(marker, { throwIfNoEntry: false })?.isFile() ||
-        !fs.lstatSync(ready, { throwIfNoEntry: false })?.isDirectory() ||
-        !fs.lstatSync(path.join(ready, "ws"), { throwIfNoEntry: false })?.isDirectory()) continue;
-    if (fs.readFileSync(marker, "utf8") !== version || !runtimeReady(stage, version)) continue;
-    if (!fs.existsSync(modules)) fs.renameSync(ready, modules);
-    else fs.renameSync(path.join(ready, "ws"), dest);
-    fs.unlinkSync(marker);
+    if (!verifiedStage(root, stage, version)) continue;
+    if (fs.existsSync(dest) && fs.lstatSync(path.join(stage, "previous-ws"), { throwIfNoEntry: false })) continue;
+    // The child load probe can overlap a checkout change. Only publish
+    // if the package files still match after it returns.
+    if (!sameInputs(root, stage)) throw new Error("The package files changed during recovery. Retry setup with the matching checkout.");
+    publishRuntime(stage, modules, dest, write);
     write("Recovered the verified relay dependency from an interrupted setup.");
     return true;
   }
   return false;
 }
 
+/** @param {string} root @param {(cwd: string, args: string[]) => void} run @param {Output} write */
 function prepareRuntime(root, run, write) {
   const version = lockedWebSocket(root);
   if (runtimeReady(root, version)) return false;
@@ -144,43 +223,19 @@ function prepareRuntime(root, run, write) {
     }
   }
   if (resumeRuntime(root, modules, dest, version, write)) return true;
-  // npm ci clears node_modules. Run it in an isolated workspace and only
-  // publish a tested replacement. Existing developer dependencies stay put.
   const stage = fs.mkdtempSync(path.join(root, ".personal-deps-"));
-  const prior = path.join(stage, "previous-ws");
-  let keep = false;
+  let verified = false;
   try {
-    for (const file of ["package.json", "package-lock.json"]) fs.copyFileSync(path.join(root, file), path.join(stage, file));
-    write("Installing the locked relay dependencies…");
-    run(stage, ["ci", "--include=dev", "--ignore-scripts", "--prefer-offline", "--no-audit", "--no-fund"]);
-    if (!runtimeReady(stage, version)) throw new Error("The installed ws package failed its load check. The existing dependencies were kept.");
-    const marker = path.join(stage, "verified-ws");
-    fs.writeFileSync(marker, version, { mode: 0o600, flag: "wx", flush: true });
-    const next = path.join(stage, "node_modules");
-    if (!fs.existsSync(modules)) {
-      fs.renameSync(next, modules);
-    } else {
-      if (fs.existsSync(dest)) {
-        fs.renameSync(dest, prior);
-        keep = true;
-      }
-      try { fs.renameSync(path.join(next, "ws"), dest); }
-      catch (error) {
-        if (keep) {
-          fs.renameSync(prior, dest);
-          keep = false;
-        }
-        throw error;
-      }
-      if (keep) {
-        fs.rmSync(next, { recursive: true, force: true });
-        write("The previous ws package was saved under " + path.basename(stage) + "/previous-ws.");
-      }
-    }
-    fs.unlinkSync(marker);
+    for (const file of inputs) fs.copyFileSync(path.join(root, file), path.join(stage, file));
+    require("./runtime-archive.cjs").installRuntime(root, stage, run, write);
+    if (!stagedRuntimeReady(stage, version)) throw new Error("The installed ws package failed its load check. The existing dependencies were kept.");
+    if (!sameInputs(root, stage)) throw new Error("The package files changed during installation. Retry setup with the matching checkout.");
+    fs.writeFileSync(path.join(stage, "verified-ws"), version, { mode: 0o600, flag: "wx", flush: true });
+    verified = true;
+    publishRuntime(stage, modules, dest, write);
     return true;
   } finally {
-    if (!keep) fs.rmSync(stage, { recursive: true, force: true });
+    if (!verified) fs.rmSync(stage, { recursive: true, force: true });
   }
 }
 

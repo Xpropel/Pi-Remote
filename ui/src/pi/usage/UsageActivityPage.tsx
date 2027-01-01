@@ -1,3 +1,5 @@
+import { USAGE_UNAVAILABLE as REASON_COPY } from "./activityStatus.ts"
+import { calendarTarget, cumulativeUsage, heatmapWeekDates, monthlyComparison, previousUsage, usageValue as metricOf, weeklyUsage, type UsageMetric } from "./calendar.ts"
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import "./usage.css"
 import { PiNumberTicker, PiSkeleton, PiSparkline } from "@/components/pi/shared/PiMicroWidgets"
@@ -11,6 +13,9 @@ import {
   heatmapScaleOf,
   usageCoverageText,
   usageTodayDayKey,
+  currentStreakText,
+  usageDayUnit,
+  usageMessageUnit,
   usageDeltaOf,
   weekdayOfDayKey,
 } from "./format"
@@ -22,14 +27,14 @@ import { t, tpl } from "../../i18n/index.ts"
 /**
  * P10 "Usage activity" shared page component (contract `usage.activity.v1`).
  *
- * Data: `useUsageActivity({deviceId})` (mock fallback replaced by relay `usage_get/snapshot` with unchanged UI).
+ * Data: the same usage.get query as the settings views.
  * Snapshots pass `validateUsageSnapshot` (no body/path/cost fields).
  * Visuals: dark glass / host skeleton / serif numerals / violet data / terracotta only for today ring + peak;
  * self-contained styles in usage.css (`.pi-usage-root` + `--pu-*`, independent of host tokens); tracks
  * `<html data-pi-theme>` or forced `theme` prop. Six sections: 2 header switches -> 4 KPI cards -> main chart (heat/weekly/cumulative) ->
  * details + model share -> footnote; covers empty / sparse / 420px narrow layouts.
  */
-export type UsageMetric = "tokens" | "messages" | "sessions"
+export type { UsageMetric } from "./calendar.ts"
 export type UsageViewMode = "daily" | "weekly" | "cumulative"
 
 const METRIC_LABEL: Record<UsageMetric, string> = { tokens: "Token", messages: t("Message"), sessions: t("Sessions") }
@@ -41,10 +46,6 @@ function formatDayHuman(dayKey: string): string {
   const [, m, d] = dayKey.split("-").map(Number)
   const weekday = WEEKDAY_LABEL[weekdayOfDayKey(dayKey)]
   return tpl`${m}/${d} · ${weekday}`
-}
-
-function metricOf(day: UsageDay, metric: UsageMetric): number {
-  return metric === "tokens" ? day.tokens.total : metric === "messages" ? day.messages.user : day.sessions
 }
 
 function useDomTheme(): "light" | "dark" {
@@ -77,6 +78,9 @@ export interface UsageActivityPageProps {
   /** Force theme (screenshots/static builds); defaults to <html data-pi-theme> */
   theme?: "light" | "dark"
   className?: string
+  /** Initial selections for a direct link. Later changes belong to the user. */
+  initialMetric?: UsageMetric
+  initialView?: UsageViewMode
   /** Override data source (dev preview / tests inject mock snapshot; omitted in prod) */
   snapshot?: UsageSnapshotV1
   /**
@@ -90,19 +94,6 @@ export interface UsageActivityPageProps {
   previewReason?: "no_data" | "device_offline" | "unsupported" | "timeout" | "stale"
 }
 
-/** spec v1.3 §7.6: reason -> degradation copy; invalid = UI-side validation failure (not "no activity yet") */
-const REASON_COPY: Record<string, { title: string; body: string }> = {
-  unsupported: {
-    title: t("Usage activity data unavailable"),
-    body: t("The current pi extension / relay version does not support usage activity (usage.activity.v1). Upgrade to view it."),
-  },
-  no_data: { title: t("No usage activity yet"), body: t("Your usage activity will appear here once you start chatting with pi.") },
-  device_offline: { title: t("Device offline; no data to display"), body: t("The device is currently offline, and no cached data is available. It will update automatically when the connection is restored.") },
-  timeout: { title: t("Read timed out"), body: t("Timed out reading local usage data. Please try again later.") },
-  stale: { title: t("Data may not be up to date"), body: t("Showing relay cached data. It will update automatically when the device reconnects.") },
-  invalid: { title: t("Failed to read usage activity data"), body: t("The aggregated data reported by the device failed validation and has been rejected; retry or wait for the device to generate a new snapshot.") },
-}
-
 /** Error summary inside degradation card: single short line only; never expose technical dumps or session body. */
 const ERROR_SUMMARY_MAX = 160
 function errorSummaryOf(error: string | null): string | null {
@@ -112,49 +103,40 @@ function errorSummaryOf(error: string | null): string | null {
   return text.length > ERROR_SUMMARY_MAX ? `${text.slice(0, ERROR_SUMMARY_MAX - 1)}…` : text
 }
 
-export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, className, snapshot: provided, displayOverrides, previewState, previewReason }: UsageActivityPageProps) {
+export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, className, snapshot: provided, displayOverrides, previewState, previewReason, initialMetric = "tokens", initialView = "daily" }: UsageActivityPageProps) {
   const domTheme = useDomTheme()
   const theme = forcedTheme ?? domTheme
   // Live pipeline (arch `useUsageActivity(relay,{deviceId})`); overridden by explicit snapshot in dev/tests
-  const real = useUsageActivityState(relay ?? null, { deviceId })
+  const real = useUsageActivityState(relay ?? null, { deviceId, enabled: !provided })
   const hasSnapshot = !!provided || !!real.snapshot
   const forcedLoading = previewState === "loading"
   const forcedDegradation = previewState === "error" || previewState === "unavailable" || (previewReason != null && previewState !== "loading")
   const loading = forcedLoading || (!provided && real.loading && !real.snapshot)
   const reason = provided ? null : real.reason
   const stale = !provided && real.stale
-  const snapshot = provided ?? real.snapshot ?? piUsageEmptySnapshot({ deviceId })
-  const [metric, setMetric] = useState<UsageMetric>("tokens")
-  const [view, setView] = useState<UsageViewMode>("daily")
+  const snapshot = useMemo(() => provided ?? real.snapshot ?? piUsageEmptySnapshot({ deviceId }), [provided, real.snapshot, deviceId])
+  const [metric, setMetric] = useState<UsageMetric>(initialMetric)
+  const [view, setView] = useState<UsageViewMode>(initialView)
   const days = snapshot.days
   const empty = hasSnapshot && days.length === 0
-  const short = !empty && days.length < 30
   // Derive "today" from snapshot (generatedAt + device tz offset) instead of viewer browser timezone (UI usage M-1)
   const todayKey = usageTodayDayKey(snapshot)
+  const short = !!days.length && days[0].date > addDaysToDayKey(todayKey, -29)
   // Low-23: keep coverage / snapshot time / truncation visible so partial scans are never presented as complete totals.
   const coverageText = usageCoverageText(snapshot)
   const errorSummary = errorSummaryOf(real.error)
-  // Last 30 days = local calendar days today-29..today (not record slice, which shifts on missing days)
-  const prevStart = addDaysToDayKey(todayKey, -59)
-  const prevEnd = addDaysToDayKey(todayKey, -30)
-  const prev30 = days.filter((day) => day.date >= prevStart && day.date <= prevEnd)
   // Cards/details consume contract summary directly (extension aggregates the 30-day window; never recompute from sparse days)
   const totals = snapshot.summary.totals
-  const prevTotals = prev30.reduce((acc, day) => ({ tokens: acc.tokens + day.tokens.total, messages: acc.messages + day.messages.user, sessions: acc.sessions + day.sessions }), { tokens: 0, messages: 0, sessions: 0 })
+  const prevTotals = useMemo(() => previousUsage(days, todayKey), [days, todayKey])
   const heat = useMemo(() => heatmapScaleOf(days.map((day) => metricOf(day, metric))), [days, metric])
-  const cells = useMemo(() => {
-    if (days.length === 0) return [] as (UsageDay | null)[]
-    // spec §3.3: 52 weeks x 7 rows (Sun -> Sat); end=today, start=Sunday 51 weeks before today's week;
-    // cells after today render empty/transparent.
-    const currentSunday = addDaysToDayKey(todayKey, -weekdayOfDayKey(todayKey)) // 0=Sun
-    const start = addDaysToDayKey(currentSunday, -51 * 7)
-    const map = new Map(days.map((day) => [day.date, day]))
-    return dayKeyRange(start, addDaysToDayKey(start, 363)).map((date) => (date <= todayKey ? map.get(date) ?? null : null))
-  }, [days, todayKey])
-  const weeks: (UsageDay | null)[][] = []
-  for (let i = 0; i < cells.length; i += 7) weeks.push(cells.slice(i, i + 7))
+  const dates = useMemo(() => heatmapWeekDates(todayKey, 52), [todayKey])
+  const weeks = useMemo(() => {
+    const map = new Map(days.map(day => [day.date, day]))
+    return dates.map(week => week.map(date => date <= todayKey ? map.get(date) ?? null : null))
+  }, [days, dates, todayKey])
   const [tip, setTip] = useState<{ day: UsageDay; x: number; y: number; flip: boolean } | null>(null)
   const [focusDate, setFocusDate] = useState<string | null>(null)
+  const focus = focusDate && focusDate >= dates[0][0] && focusDate <= todayKey ? focusDate : todayKey
   const months = useMemo(() => {
     const result: { key: string; label: string }[] = []
     let lastMonth = ""
@@ -185,58 +167,24 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
     if (!el || view !== "daily") return
     // On narrow screens, scroll initially to the most recent edge (today / dense area)
     el.scrollLeft = el.scrollWidth
-  }, [view, cells.length])
+  }, [view, todayKey, empty])
   const modelRows = snapshot.summary.models.slice(0, 4)
   const otherTokens = snapshot.summary.models.slice(4).reduce((n, row) => n + row.tokens, 0)
   const modelSum = snapshot.summary.models.reduce((n, row) => n + row.tokens, 0)
-  const weekBuckets = useMemo(() => {
-    // Weeks start on Monday: anchor at Monday of today's week and walk back 14 complete/in-progress weeks
-    const todayWeekday = weekdayOfDayKey(todayKey) // 0=Sun
-    const mondayOffset = (todayWeekday + 6) % 7
-    const currentMonday = addDaysToDayKey(todayKey, -mondayOffset)
-    const byDay = new Map(days.map((day) => [day.date, day]))
-    const list: { start: string; end: string; value: number }[] = []
-    for (let i = 13; i >= 0; i--) {
-      const start = addDaysToDayKey(currentMonday, -i * 7)
-      const end = addDaysToDayKey(start, 6)
-      let value = 0
-      for (let d = 0; d < 7; d++) {
-        const day = byDay.get(addDaysToDayKey(start, d))
-        if (day) value += metricOf(day, metric)
-      }
-      list.push({ start, end: end > todayKey ? todayKey : end, value })
-    }
-    return list
-  }, [days, metric, todayKey])
+  const weekBuckets = useMemo(() => weeklyUsage(days, todayKey, metric, 14), [days, metric, todayKey])
   const peakWeek = weekBuckets.reduce((best, week) => (week.value > best.value ? week : best), weekBuckets[0] ?? { start: "", end: "", value: 0 })
   const latestWeek = { start: weekBuckets[weekBuckets.length - 1]?.start ?? todayKey, end: todayKey, value: weekBuckets[weekBuckets.length - 1]?.value ?? 0 }
-  const cumulative = useMemo(() => {
-    let sum = 0
-    const points = days.map((day) => (sum += metricOf(day, metric)))
-    const max = Math.max(1, sum)
-    const step = points.length > 1 ? 100 / (points.length - 1) : 100
-    const line = points.map((value, index) => `${index === 0 ? "M" : "L"}${(index * step).toFixed(2)},${(40 - (value / max) * 36).toFixed(2)}`).join(" ")
-    return { line, area: `${line} L100,40 L0,40 Z`, total: sum, start: days[0]?.date ?? null }
-  }, [days, metric])
-  // Cumulative insight: this month's additions vs. previous months
-  const monthlyTotals = new Map<string, number>()
-  for (const day of days) monthlyTotals.set(day.date.slice(0, 7), (monthlyTotals.get(day.date.slice(0, 7)) ?? 0) + metricOf(day, metric))
-  const currentMonthKey = todayKey.slice(0, 7)
-  const currentMonthValue = monthlyTotals.get(currentMonthKey) ?? 0
-  const prevMonths = [...monthlyTotals.entries()].filter(([month]) => month < currentMonthKey).map(([, value]) => value)
-  const prevMonthsSum = prevMonths.reduce((n, value) => n + value, 0)
-  const prevMonthsAvg = prevMonths.length ? prevMonthsSum / prevMonths.length : 0
-  const monthLabel = tpl`Month ${Number(currentMonthKey.slice(5, 7))}`
-  const cumulativeInsight =
-    days.length === 0
-      ? ""
-      : currentMonthValue === 0
-        ? t("No new {1} for {0} yet", [monthLabel, METRIC_LABEL[metric]])
-        : prevMonths.length === 0
-          ? tpl`${formatTokenCount(currentMonthValue)} new ${METRIC_LABEL[metric]} this month`
-          : currentMonthValue > prevMonthsSum
-            ? tpl`${formatTokenCount(currentMonthValue)} new ${METRIC_LABEL[metric]} this month, more than the previous ${prevMonths.length} months combined`
-            : t("{0} new {1} this month, about {3} times the average of the previous {2} months", [formatTokenCount(currentMonthValue), METRIC_LABEL[metric], prevMonths.length, formatPercent(prevMonthsAvg ? currentMonthValue / prevMonthsAvg : 0)])
+  const cumulative = useMemo(() => view === "cumulative" ? cumulativeUsage(days, todayKey, metric) : null,
+    [view, days, todayKey, metric])
+  const cumulativeInsight = useMemo(() => {
+    if (view !== "cumulative" || !snapshot.days.length) return ""
+    const { current, comparison } = monthlyComparison(snapshot, todayKey, metric)
+    const label = metric === "tokens" ? t("Total tokens") : metric === "messages" ? t("Messages sent") : t("Sessions")
+    const value = metric === "tokens" ? formatTokenCount(current) : formatCount(current)
+    if (!comparison) return t("{0} this month · {1}", [label, value])
+    const share = current && comparison.ratio < 0.005 ? "<1%" : formatPercent(comparison.ratio)
+    return t("{0} this month · {1} ({2} of the monthly average for {3})", [label, value, share, comparison.period])
+  }, [snapshot, todayKey, view, metric])
   const delta = (current: number, previous: number) => {
     const info = usageDeltaOf(current, previous)
     return short || empty ? t("Accumulating data") : info.show ? tpl`${info.text} vs. previous 30 days` : t("Accumulating data")
@@ -270,9 +218,9 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
   }, [days, todayKey])
   const summaryCards = [
     { label: t("Total Tokens in the Last 30 Days"), value: tokenMain.value, unit: tokenMain.unit, sub: overrides.tokenDeltaText ?? delta(totals.tokens, prevTotals.tokens), spark: recent14Tokens },
-    { label: t("Messages sent"), value: formatCount(totals.messagesUser), unit: t("items"), sub: delta(totals.messagesUser, prevTotals.messages), spark: recent14Messages },
+    { label: t("Messages sent"), value: formatCount(totals.messagesUser), unit: usageMessageUnit(totals.messagesUser), sub: delta(totals.messagesUser, prevTotals.messages), spark: recent14Messages },
     { label: t("Active days"), value: String(totals.activeDays), unit: t("/ 30 days"), sub: short || empty ? tpl`Building data · ${days.length} days recorded` : tpl`${formatPercent((totals.activeDays || 0) / 30)} of the last 30 days`, spark: null },
-    { label: t("Longest streak"), value: String(snapshot.summary.streaks.longest), unit: t("days"), sub: tpl`Currently on a ${snapshot.summary.streaks.current}-day streak`, spark: null },
+    { label: t("Longest streak"), value: String(snapshot.summary.streaks.longest), unit: usageDayUnit(snapshot.summary.streaks.longest), sub: currentStreakText(snapshot.summary.streaks.current), spark: null },
   ]
   if (loading || degradation) {
     const showRetry = !loading && (reason === "timeout" || reason === "invalid" || previewState === "error")
@@ -436,18 +384,12 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
                 role="group"
                 aria-label={t("Daily Usage Heatmap")}
                 onKeyDown={(event) => {
-                  if (event.key !== "ArrowUp" && event.key !== "ArrowDown" && event.key !== "ArrowLeft" && event.key !== "ArrowRight") return
-                  const cell = (event.target as HTMLElement).closest(".pi-usage-cell") as HTMLElement | null
-                  const date = cell?.dataset.date
+                  const date = (event.target as HTMLElement).closest<HTMLElement>(".pi-usage-cell")?.dataset.date
                   if (!date) return
+                  const next = calendarTarget(date, event.key, dates[0][0], todayKey)
+                  if (!next) return
                   event.preventDefault()
-                  const delta = event.key === "ArrowUp" ? -7 : event.key === "ArrowDown" ? 7 : event.key === "ArrowLeft" ? -1 : 1
-                  const index = cells.findIndex((day) => day?.date === date)
-                  if (index < 0) return
-                  const nextDay = cells[Math.max(0, Math.min(cells.length - 1, index + delta))]
-                  if (!nextDay) return
-                  setFocusDate(nextDay.date)
-                  const scope = (event.currentTarget as HTMLElement).querySelector(`[data-date="${nextDay.date}"]`) as HTMLElement | null
+                  const scope = event.currentTarget.querySelector<HTMLElement>(`[data-date="${next}"]`)
                   scope?.focus()
                 }}
               >
@@ -455,6 +397,7 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
                   <div key={wi} className="pi-usage-heat-col">
                     {Array.from({ length: 7 }, (_, di) => {
                       const day = week[di]
+                      const date = dates[wi][di]
                       const level = day ? heat.bucketOf(metricOf(day, metric)) : 0
                       return (
                         <button
@@ -462,14 +405,15 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
                           type="button"
                           className="pi-usage-cell"
                           data-level={level}
-                          data-date={day?.date}
-                          data-today={day?.date === todayKey ? "" : undefined}
-                          tabIndex={day && (focusDate ? day.date === focusDate : day.date === todayKey) ? 0 : -1}
-                          aria-label={day ? tpl`${formatDayHuman(day.date)}: ${formatTokenCount(day.tokens.total)} tokens / ${formatCount(day.messages.user)} messages / ${formatCount(day.sessions)} sessions` : t("No data")}
+                          data-date={date}
+                          disabled={date > todayKey}
+                          data-today={date === todayKey ? "" : undefined}
+                          tabIndex={date === focus ? 0 : -1}
+                          aria-label={day ? tpl`${formatDayHuman(day.date)}: ${formatTokenCount(day.tokens.total)} tokens / ${formatCount(day.messages.user)} messages / ${formatCount(day.sessions)} sessions` : `${date} · ${t("No data")}`}
                           onFocus={(event) => {
-                            if (!day) return
+                            setFocusDate(date)
+                            if (!day) return setTip(null)
                             const rect = event.currentTarget.getBoundingClientRect()
-                            setFocusDate(day.date)
                             setTip({ day, x: Math.max(8, rect.left), y: Math.max(44, rect.top), flip: rect.left < 190 })
                           }}
                           onBlur={() => setTip(null)}
@@ -523,15 +467,15 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
             <p className="pi-usage-chart-note">{t("Last 14 weeks (weeks start on Monday); peak week ")}{formatDayHuman(peakWeek.start)} ~ {formatDayHuman(peakWeek.end)}{t(":")}{formatTokenCount(peakWeek.value)} {METRIC_LABEL[metric]}{t("; this week ")}{formatDayHuman(latestWeek.start)}{t(" to date:")}{formatTokenCount(latestWeek.value)}
             </p>
           </div>
-        ) : (
+        ) : cumulative && (
           <div className="pi-usage-cum" data-pi-usage-surface="P10-USAGE-05">
             <svg viewBox="0 0 100 40" preserveAspectRatio="none" className="pi-usage-area" role="img" aria-label={t("Cumulative total area chart")}>
               <path d={cumulative.area} className="pi-usage-area-fill" />
               <path d={cumulative.line} className="pi-usage-area-line" />
             </svg>
             <p className="pi-usage-chart-note">
-              {t("Cumulative {1} from {0} to today: {2}", [cumulative.start ?? "—", METRIC_LABEL[metric], formatTokenCount(cumulative.total)])}
-              {days.length < 30 ? t("(accumulating data)") : ""}
+              {t("Cumulative {1} from {0} to today: {2}", [cumulative.start ?? "—", METRIC_LABEL[metric], metric === "tokens" ? formatTokenCount(cumulative.total) : formatCount(cumulative.total)])}
+              {short ? t("(accumulating data)") : ""}
             </p>
             <p className="pi-usage-chart-note">{cumulativeInsight}</p>
           </div>
@@ -554,7 +498,7 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
           </div>
           <div className="pi-usage-detail-row">
             <span>{t("Average daily messages (on active days)")}</span>
-            <span>{avgMessages > 0 ? tpl`${avgMessages.toFixed(1)} items` : "—"}</span>
+            <span>{avgMessages > 0 ? `${avgMessages.toFixed(1)} ${usageMessageUnit(avgMessages)}` : "—"}</span>
           </div>
         </section>
         <section className="pi-usage-card" aria-label={t("Breakdown by Model")} data-pi-usage-surface="P10-USAGE-07">

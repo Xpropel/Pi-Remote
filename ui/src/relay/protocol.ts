@@ -1,65 +1,38 @@
-/**
- * Web client side of protocol v4 (contract in DOC/71; machine-readable source of truth: protocol/v4.json).
- * Pure logic with no React dependency for easy unit testing.
- */
+/** Version five is the only online contract. Session reads, usage,
+ * previews, cleanup and roster updates are part of the base protocol.
+ * The remaining flags describe optional host or account features. */
+import { DATA_PROTOCOL, type RosterData } from "./data/contract.generated.ts"
+import { grantOptions, type GrantOptions } from "./ackGrant.ts"
+import { validRoster } from "./rosterSync.ts"
 
-export const PROTO = 4
+export const PROTO = DATA_PROTOCOL
+export const CLIENT_VERSION = "5.0.0"
 
-/** Capabilities declared by the web viewer:
- *  - device.token: roster auth/paired fields, pairing and revoke;
- *  - dialog.respond: O2 dialog response surface (relay keeps answerable true only for declaring clients);
- *  - dialog.multiselect: G3 multiselect dialog extension (returns values array);
- *  - room.attention: R3-1 attention recovery (lastTurnEnd summary and room_attention frames);
- *  - room.dialogs: P9 A room waiting summaries (waiting/waitingPrompt and room_waiting frames);
- *  - room.activity: design D §2.3 room lastEvent summary for busy status phrases (falls back to "Running");
- *  - session.purge: P9 B server-copy purge after delete (broadcasts session_removed);
- *  - prefs.confirm: correlate receipts and guard replay of offline navigation edits.
- *  - prefs.sync: R4-1 cross-device preference sync (prefs_set, prefs snapshot, prefs_changed/prefs_saved);
- *  - room.inbox: design D §1 global pending-answer inbox ledger (inbox snapshot, inbox_update, inbox_dismiss);
- *  - room.storage: transcript and delivery receipt storage warnings in room lists.
- *  - room.schedule: design D §3 scheduled/heartbeat messages (schedules, schedule_update, schedule_create/cancel/list).
- *  Declarations must ship with implementation so relay capability gating never strips active features.
- *  room.label / sync.v3 / session.files / fs.browse are local / device-channel capabilities not declared by web. */
-export const VIEWER_CAPS = ["err.v4", "msg.cid", "device.token", "device.pair-status", "dialog.respond", "dialog.multiselect", "room.attention", "room.dialogs", "room.activity", "session.cleanup", "session.preview", "session.purge", "prefs.sync", "prefs.confirm", "room.inbox", "inbox.dismiss", "inbox.read", "room.schedule", "schedule.stop", "room.storage", "viewer.controllers", "viewer.live-replay"] as const
+export const VIEWER_CAPS = [
+  "err.v5", "device.token", "dialog.respond", "dialog.multiselect",
+  "room.attention", "room.dialogs", "room.activity", "prefs.sync", "prefs.confirm", "room.inbox",
+  "room.schedule", "room.storage", "viewer.controllers", "viewer.endpoints",
+  "viewer.live-replay", "shell.input",
+] as const
 
-export const CLIENT_VERSION = "4.0.0"
+export type Cap = (typeof VIEWER_CAPS)[number]
+  | "command.lookup" | "crypto.auth" | "crypto.content" | "crypto.dialog"
+  | "room.label" | "sync.v3" | "health"
 
-export type Cap =
-  | "command.lookup"
-  | "err.v4"
-  | "msg.cid"
-  | "device.pair-status"
-  | "device.token"
-  | "dialog.respond"
-  | "dialog.multiselect"
-  | "room.attention"
-  | "room.dialogs"
-  | "room.activity"
-  | "session.preview"
-  | "session.cleanup"
-  | "session.purge"
-  | "prefs.confirm"
-  | "prefs.sync"
-  | "room.inbox"
-  | "inbox.dismiss"
-  | "inbox.read"
-  | "room.storage"
-  | "schedule.stop"
-  | "room.schedule"
-  | "schedule.createKey"
-  | "viewer.live-replay"
-  | "viewer.controllers"
-  | "crypto.auth"
-  | "crypto.content"
-  | "crypto.dialog"
-  | "room.label"
-  | "sync.v3"
-  | "health"
+export type ServerInfo = {
+  proto: 0 | typeof PROTO
+  auth: "token" | "key" | null
+  requireAdminForCommands: boolean
+  viewerId?: string
+  viewerAdmin?: boolean
+  transcriptPersistence?: boolean
+  accountId: string
+  boot: string
+  caps: string[]
+  serverName?: string
+}
 
-/** Relay protocol version and capabilities from auth_result. Legacy relays without proto default to v3 / empty caps. */
-export type ServerInfo = { proto: number; caps: string[]; accountId?: string; /** P11 identity row: optional relay display name (absent on legacy relays) */ serverName?: string }
-
-export const V3_SERVER: ServerInfo = { proto: 3, caps: [] }
+export const SIGNED_OUT_SERVER: ServerInfo = { proto: 0, auth: null, requireAdminForCommands: true, accountId: "", boot: "", caps: [] }
 
 export function authFrame(token: string, clientMeta?: Record<string, string | undefined>) {
   return {
@@ -74,51 +47,6 @@ export function authFrame(token: string, clientMeta?: Record<string, string | un
 
 /** Error code when an admin command fails passphrase check; viewing/sending does not need adminToken. */
 export const ADMIN_REQUIRED = "admin_required"
-
-/**
- * Attach the stored admin token to a management frame that carries no
- * adminSig (crypto Phase 2): a viewer that cannot sign (not registered, or
- * not an admin viewer) falls back to the token track. The adminToken field
- * is excluded from the adminSig canonical form, so attaching it after
- * signing never invalidates a signature; a frame that already carries a
- * signature is returned untouched so a stray token can never shadow it.
- */
-export function frameWithAdminToken<T extends Record<string, unknown>>(frame: T, adminToken: string): T {
-  return typeof frame.adminSig === "string" && frame.adminSig ? frame : { ...frame, adminToken }
-}
-
-/** Create pairing code: adminToken travels only on this frame (never in viewer handshake or URL). */
-export function pairCreateFrame(adminToken: string) {
-  return { type: "pair_create", adminToken }
-}
-
-/** Revoke device: adminToken travels only on this frame (never in viewer handshake or URL). */
-export function deviceRevokeFrame(deviceId: string, adminToken: string) {
-  return { type: "device_revoke", deviceId, adminToken }
-}
-
-/**
- * QR device-linking step 1 (qr-pairing §3.2): look up non-secret metadata for a pending device
- * (name / platform / expiresAt / checkDigits; checkDigits is computed by relay and displayed verbatim).
- * Read-only: missing / expired / non-pending codes return pair_invalid / pair_expired.
- */
-export function pairLookupFrame(code: string) {
-  return { type: "pair_lookup", code }
-}
-
-/**
- * QR device-linking step 2: consume the pairing code and issue a device token only after admin confirmation.
- * adminToken shares the same gate as pair_create and travels only on this frame.
- * contentKeyGrant (crypto Phase 2, design section 7): the ACK wrap {to, nonce, ct}
- * computed locally by the approving viewer; attached only when the approver
- * holds the ACK and the lookup reply carried the new device's boxPub/keyFp.
- * The relay passes it through without parsing or persisting it.
- */
-export function pairApproveFrame(code: string, adminToken: string, contentKeyGrant?: { to: string; nonce: string; ct: string }) {
-  const frame: Record<string, unknown> = { type: "pair_approve", code, adminToken }
-  if (contentKeyGrant) frame.contentKeyGrant = contentKeyGrant
-  return frame
-}
 
 /**
  * Viewer key auth, first move (crypto Phase 2, design 3.3): same hello shape
@@ -161,21 +89,14 @@ export function authResponseFrame(sig: string) {
  * the sender's roster row and never trusts frame-supplied copies.
  */
 export function contentKeyRequestFrame() {
-  return { type: "content_key_request" }
+  return { type: "content_key_request", id: "content-key" }
 }
 
-/**
- * Deliver a wrapped ACK to one end, routed by its key fingerprint (design 3.2).
- * The wire shape is FLAT -- { type, to, nonce, ct } -- the canonical shape the
- * relay's shared grant cleaner (cleanKeyGrant) accepts and the device bridge
- * itself sends; a nested blob is rejected by the relay as bad_args. No
- * accountId rides the frame: the relay derives the account from the sender's
- * connection and the cleaner drops frame-supplied copies anyway, while
- * receivers (bridge unwrapAckGrant, viewer acceptAckGrant) unwrap against
- * their own account context -- so the field could never reach a consumer.
- */
-export function contentKeyGrantFrame(input: { to: string; blob: { nonce: string; ct: string } }) {
-  return { type: "content_key_grant", to: input.to, nonce: input.blob.nonce, ct: input.blob.ct }
+/** Sender identity and account are always assigned by the relay. */
+export function contentKeyGrantFrame(input: { to: string; blob: { nonce: string; ct: string } & GrantOptions }) {
+  const purpose = grantOptions(input.blob)
+  if (!purpose) throw new TypeError("Invalid content key grant")
+  return { type: "content_key_grant", to: input.to, nonce: input.blob.nonce, ct: input.blob.ct, ...purpose }
 }
 
 /**
@@ -187,15 +108,44 @@ export function ackReportFrame(ackFp: string) {
   return { type: "ack_report", ackFp }
 }
 
-export function serverInfo(msg: { proto?: unknown; caps?: unknown; serverName?: unknown; accountId?: unknown }): ServerInfo {
-  const proto = typeof msg.proto === "number" && Number.isInteger(msg.proto) && msg.proto > 0 ? msg.proto : 3
-  if (proto < 4) return V3_SERVER
-  const caps = Array.isArray(msg.caps) ? msg.caps.filter((cap): cap is string => typeof cap === "string" && !!cap) : []
-  const info: ServerInfo = { proto, caps: [...new Set(caps)] }
-  if (caps.includes("session.cleanup") && typeof msg.accountId === "string") info.accountId = msg.accountId
-  // P11 additive: optional relay server display name (no user identity); absent on legacy relays
-  if (typeof msg.serverName === "string" && msg.serverName.trim()) info.serverName = msg.serverName.replace(/[^\x20-\x7e\u0080-\uffff]/g, "").trim().slice(0, 64)
-  return info
+/** Only an explicit rejection of the credential we sent can invalidate
+ * it. Configuration or registry failures must leave the profile intact. */
+export function viewerLoginFailure(mode: "key" | "token", frame: Record<string, unknown>) {
+  if (frame.code === "server_error" && frame.retryable === true) return "retry"
+  if (frame.code === "auth_failed") return mode === "key" ? "reject_key" : "reject_token"
+  if (mode === "key" && (frame.code === "device_revoked" || frame.code === "device_mismatch")) return "reject_key"
+  return "keep_profile"
+}
+
+/** Validate the complete roster before activating a login, replaying
+ * queued work or changing local ownership. */
+export function viewerHandshake(msg: Record<string, unknown>, expected?: "token" | "key"): { server: ServerInfo; roster: RosterData } | null {
+  const { proto, auth, requireAdminForCommands, accountId, boot, caps, serverName, rosterRev, rooms, devices, inbox, cleanupPending } = msg
+  if (msg.type !== "auth_result" || msg.ok !== true || proto !== PROTO ||
+      (auth !== "token" && auth !== "key") || (expected !== undefined && expected !== auth) ||
+      typeof requireAdminForCommands !== "boolean" ||
+      (msg.transcriptPersistence !== undefined && typeof msg.transcriptPersistence !== "boolean") ||
+      typeof accountId !== "string" || !accountId.trim() || accountId !== accountId.trim() ||
+      typeof boot !== "string" || !boot.trim() || !Array.isArray(caps) ||
+      !caps.every(cap => typeof cap === "string" && !!cap)) return null
+  const { viewerId, viewerAdmin } = msg
+  if (auth === "key") {
+    if (typeof viewerAdmin !== "boolean" || typeof viewerId !== "string" ||
+        !/^(?!\.{1,2}$)[a-zA-Z0-9._-]{1,128}$/.test(viewerId)) return null
+  } else if (viewerId !== undefined || viewerAdmin !== undefined) return null
+  const roster = { rosterRev, rooms, devices, inbox, cleanupPending,
+    ...(msg.transportLimited !== undefined && { transportLimited: msg.transportLimited }) }
+  if (!validRoster(roster, accountId)) return null
+  const server: ServerInfo = { proto, auth, requireAdminForCommands, accountId, boot, caps: [...new Set(caps)] }
+  if (typeof viewerId === "string" && typeof viewerAdmin === "boolean") {
+    server.viewerId = viewerId
+    server.viewerAdmin = viewerAdmin
+  }
+  if (typeof msg.transcriptPersistence === "boolean") server.transcriptPersistence = msg.transcriptPersistence
+  if (typeof serverName === "string" && serverName.trim()) {
+    server.serverName = serverName.replace(/[^\x20-\x7e\u0080-\uffff]/g, "").trim().slice(0, 64)
+  }
+  return { server, roster }
 }
 
 export function hasCap(info: ServerInfo, cap: Cap): boolean {
@@ -208,11 +158,4 @@ export function isCid(value: unknown): value is string {
   return typeof value === "string" && CID_RE.test(value)
 }
 
-let cidSeq = 0
-
-/** Message correlation id: timestamp + per-page counter + random suffix (unique per page, negligible cross-device collision). */
-export function newCid(now = Date.now()): string {
-  cidSeq = (cidSeq + 1) % 1_000_000
-  const random = Math.random().toString(36).slice(2, 10).padEnd(8, "0")
-  return `w${now.toString(36)}-${cidSeq.toString(36)}-${random}`
-}
+export { newCid } from "./correlation.ts"

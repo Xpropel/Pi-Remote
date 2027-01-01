@@ -1,4 +1,4 @@
-import type { PiScreenMeta, PiScreenProps } from "@/pi/dev/registry"
+import type { PiScreenProps } from "@/pi/dev/registry"
 import { BDesktop, BPhoneChat } from "@/pi/dev/frames/BFrames"
 import {
   CONVO_STREAMING,
@@ -11,22 +11,14 @@ import {
   TRAY_TASKS,
   TRAY_TERMINAL,
 } from "@/pi/dev/fixtures/gallery/b"
-import { PiTaskPanel, PiTaskRows, taskProgress } from "@/components/pi/conversation/PiTaskPanel"
+import { PiTaskPanel, PiTaskRows } from "@/components/pi/conversation/PiTaskPanel"
+import { taskProgress } from "@/pi/model/tray"
 import { PiTranscript } from "@/components/pi/conversation/PiTranscript"
 import { PiComposerDock } from "@/components/pi/composer"
 import { C_MODEL_LABEL } from "@/pi/dev/fixtures/gallery/c"
 import { PiRoot, PiSheet } from "@/components/pi/shared"
 
-export const piScreen: PiScreenMeta = {
-  id: "task-panel",
-  area: "b",
-  title: "Task panel",
-  states: ["All done (pill flashes briefly then stays)", "After turn ends (panel stays viewable)", "Empty array (pill hidden)"],
-  notes:
-    "F02 D13. Running r-s1 with 4 task_list_state items (2 done / 1 in progress / 1 pending) -> tray 'Tasks 2/4' active. Desktop: 360px popover above tray; phone: half-height PiSheet 'Tasks' with 48px rows. Panel layout inferred (run-brief #7: expanded tray panel unverified); removed the legacy blue progress bar.",
-}
-
-export default function Screen({ viewport, theme }: PiScreenProps) {
+export default function Screen({ viewport, theme, keyboard }: PiScreenProps) {
   const phone = viewport === "phone"
   const variant = phone ? "phone" : "desktop"
   const { done, total } = taskProgress(TASKS)
@@ -51,7 +43,7 @@ export default function Screen({ viewport, theme }: PiScreenProps) {
     />
   )
   return (
-    <PiRoot viewport={viewport} theme={theme} keyboard={piScreen.keyboard}>
+    <PiRoot viewport={viewport} theme={theme} keyboard={keyboard}>
       {phone ? (
         <BPhoneChat
           roomId="r-s1"

@@ -75,10 +75,11 @@ export function phoneRouteOf(base: PiPhoneBase, roomId: string, deviceId?: strin
   return deviceId ? { screen: "conversation", sessionId: roomId, deviceId } : { screen: "conversation", sessionId: roomId }
 }
 
-/** Whether two routes represent the same screen (same session counts as same screen; device id is incidental in URL) */
+/** Device-less links may be resolved while connecting. Two explicitly
+ * addressed copies of a session are distinct destinations. */
 export function samePhoneRoute(a: MobileRoute, b: MobileRoute): boolean {
   if (a.screen === "index" || b.screen === "index") return a.screen === b.screen
-  return a.sessionId === b.sessionId
+  return a.sessionId === b.sessionId && (!a.deviceId || !b.deviceId || a.deviceId === b.deviceId)
 }
 
 /** How URL and UI reconcile when entering the mobile shell (first render) */
@@ -98,8 +99,9 @@ export function phoneNavInit(i: { route: MobileRoute; ownConversation: boolean; 
   if (i.route.screen === "index") {
     return i.base === "chat" && i.roomId ? { kind: "rewrite", route: phoneRouteOf("chat", i.roomId, i.deviceId), keepState: false } : { kind: "list" }
   }
-  if (i.ownConversation && i.base === "chat" && i.roomId && i.roomId !== i.route.sessionId) {
-    return { kind: "rewrite", route: phoneRouteOf("chat", i.roomId, i.deviceId), keepState: true }
+  if (i.ownConversation && i.base === "chat" && i.roomId) {
+    const current = phoneRouteOf("chat", i.roomId, i.deviceId)
+    if (!samePhoneRoute(current, i.route)) return { kind: "rewrite", route: current, keepState: true }
   }
   return i.route.deviceId ? { kind: "open", sessionId: i.route.sessionId, deviceId: i.route.deviceId } : { kind: "open", sessionId: i.route.sessionId }
 }
@@ -143,8 +145,13 @@ export function phoneHistoryStep(route: MobileRoute, want: MobileRoute): PiPhone
  */
 export type PiPhonePushClose = { kind: "none" } | { kind: "list" } | { kind: "forward"; sessionId: string }
 
-export function phonePushClosed(i: { base: PiPhoneBase; roomAtOpen: string; roomId: string; phonePage: "list" | "chat" }): PiPhonePushClose {
-  if (i.phonePage === "chat" && i.roomId && i.roomId !== i.roomAtOpen) return { kind: "forward", sessionId: i.roomId }
+export function phonePushClosed(i: {
+  base: PiPhoneBase; roomAtOpen: string; deviceAtOpen?: string; roomId: string; deviceId?: string; phonePage: PiPhoneBase
+}): PiPhonePushClose {
+  if (i.phonePage === "chat" && i.roomId &&
+      !samePhoneRoute(phoneRouteOf("chat", i.roomAtOpen, i.deviceAtOpen), phoneRouteOf("chat", i.roomId, i.deviceId))) {
+    return { kind: "forward", sessionId: i.roomId }
+  }
   if (i.base === "list" && i.phonePage === "chat") return { kind: "list" }
   return { kind: "none" }
 }

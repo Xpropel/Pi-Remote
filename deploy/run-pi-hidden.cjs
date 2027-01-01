@@ -129,44 +129,6 @@ function killChild(child, platform = process.platform) {
   } catch {}
 }
 
-// Legacy extension compatibility. The dedicated IPC channel only ever
-// returns the session ID. Drop all other output, including oversized lines.
-function probeLaunchedRoom(child) {
-  const id = "pi-remote-launch-" + require("node:crypto").randomUUID();
-  let tail = "";
-  let skip = false;
-  const consume = chunk => {
-    const parts = chunk.split("\n");
-    for (let i = 0; i < parts.length; i++) {
-      const part = parts[i];
-      const end = i < parts.length - 1;
-      if (!skip && tail.length + part.length <= 256 * 1024) tail += part;
-      else skip = true;
-      if (!end) continue;
-      const line = skip ? "" : tail;
-      tail = "";
-      skip = false;
-      if (!line.includes(id)) continue;
-      let frame;
-      try { frame = JSON.parse(line); } catch { continue; }
-      if (frame.id !== id || frame.type !== "response" || frame.command !== "get_state") continue;
-      const sessionId = frame.success && frame.data?.sessionId;
-      finish(typeof sessionId === "string" && /^[A-Za-z0-9_-]{1,200}$/.test(sessionId) ? sessionId : "");
-      return;
-    }
-  };
-  const finish = sessionId => {
-    clearTimeout(timer);
-    child.stdout.off("data", consume);
-    child.stdout.resume();
-    if (process.connected) process.send({ sessionId }, () => { if (process.connected) process.disconnect(); });
-  };
-  const timer = setTimeout(() => finish(""), 15000);
-  timer.unref();
-  child.stdout.setEncoding("utf8").on("data", consume);
-  child.stdin.write(JSON.stringify({ type: "get_state", id }) + "\n");
-}
-
 function main() {
   const opts = parseArgs(process.argv.slice(2));
   const cwd = opts.cwd || process.cwd();
@@ -187,6 +149,7 @@ function main() {
     "PI_CODING_AGENT_DIR",
     "PI_CODING_AGENT_SESSION_DIR",
     "PI_REMOTE_PROJECTS",
+    "PI_REMOTE_SESSION_ACCESS",
     "PI_REMOTE_DEVICE_KEY_FILE",
     "PI_REMOTE_LAUNCHER",
     "PI_REMOTE_PID_FILE",
@@ -207,6 +170,7 @@ function main() {
       "PI_CODING_AGENT_DIR",
       "PI_CODING_AGENT_SESSION_DIR",
       "PI_REMOTE_PROJECTS",
+      "PI_REMOTE_SESSION_ACCESS",
       "PI_REMOTE_DEVICE_KEY_FILE",
       "PI_REMOTE_ATTACH_FILE",
       "PI_REMOTE_LAUNCHER",
@@ -220,6 +184,7 @@ function main() {
   delete childEnv.PI_REMOTE_PROFILE_BOUND;
   delete childEnv.PI_REMOTE_LAUNCH_VALUES;
   childEnv.PI_REMOTE_HIDDEN_SESSION = "1";
+  childEnv.PI_REMOTE_DEPLOY_ROOT = path.resolve(__dirname, "..");
 
   const piBin = findPiBinary(spawnSync, childEnv, process.platform);
   if (!piBin) {
@@ -234,13 +199,12 @@ function main() {
 
   const cmd = buildPiCommand(piBin, piArgs, process.platform, childEnv);
   if (cmd.env) Object.assign(childEnv, cmd.env);
-  const probe = typeof process.send === "function";
   let child;
   try {
     child = spawn(cmd.file, cmd.args, {
       cwd,
       env: childEnv,
-      stdio: ["pipe", probe ? "pipe" : "ignore", "ignore"],
+      stdio: ["pipe", "ignore", "ignore"],
       windowsHide: true,
       windowsVerbatimArguments: cmd.windowsVerbatimArguments,
     });
@@ -252,7 +216,6 @@ function main() {
 
   // The open stdin pipe keeps RPC mode alive between replies.
   if (child.stdin) child.stdin.on("error", () => {});
-  if (probe && child.stdout && child.stdin) probeLaunchedRoom(child);
 
   let exiting = false;
   const onSignal = (code) => {

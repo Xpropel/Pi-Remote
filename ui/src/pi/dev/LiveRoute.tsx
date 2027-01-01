@@ -84,21 +84,19 @@ function liveSeedOf(id: string, variant: PiVariant): PiUiSeed {
  * fixture -> fake relay; in interactive mode draft / device selection live here (see file header).
  * Device selection must write back to renderable state, otherwise clicking "auto-select default device" in settings v2 shows no effect in the gallery.
  */
-function useLiveRelay(fixture: PiLiveFixture | undefined, variant: PiVariant, interactive: boolean) {
-  const notify = liveDevNotificationKind(interactive)
+function useLiveRelay(fixture: PiLiveFixture | undefined, variant: PiVariant, interactive: boolean, notify: LiveNotification) {
   const waits = notify === "waiting" || notify === "waiting-stop"
   // waiting follows the dynamic "open dialog after mount" path to avoid mistaking a pre-seeded wait for a new event.
   const [waitingEvent, setWaitingEvent] = useState(false)
   useEffect(() => {
-    setWaitingEvent(false)
-    if (!waits) return
+    if (!waits || !fixture) return
     const open = window.setTimeout(() => setWaitingEvent(true), 600)
     const stop = notify === "waiting-stop" ? window.setTimeout(() => setWaitingEvent(false), 3600) : undefined
     return () => {
       window.clearTimeout(open)
       window.clearTimeout(stop)
     }
-  }, [waits, notify, fixture?.id])
+  }, [waits, notify, fixture])
   const noticeState = useNoticeSnapshot()
   const fake = useMemo(() => {
     if (!fixture) return null
@@ -121,32 +119,29 @@ function useLiveRelay(fixture: PiLiveFixture | undefined, variant: PiVariant, in
   const selectDevice = useCallback((id: string) => {
     setDevicePick(id)
   }, [])
-  // Matches the notice stack interface returned by useRelay 1:1; missing any breaks parity (e.g. waiting notice fails to retract)
-  const noticeOverrides = interactive
-    ? {
-        notices: noticeState.visible,
-        noticeQueue: noticeState.queue.length,
-        pushNotice: noticeStore.push,
-        dismissNotice: noticeStore.dismiss,
-        dismissTopNotice: noticeStore.dismissTop,
-        pauseNotice: noticeStore.pause,
-        resumeNotice: noticeStore.resume,
-        runNoticeAction: noticeStore.runAction,
-        clearNotices: noticeStore.clear,
-        retractNoticeScope: noticeStore.retract,
-      }
-    : null
   return useMemo(() => {
     if (!fake || !fixture) return fake
     const selectedDeviceId = devicePick ?? fake.selectedDeviceId
     const selectedDevice = fake.devices.find((device) => device.id === selectedDeviceId) ?? fake.selectedDevice
     const withDevice = { ...fake, selectedDeviceId, selectedDevice, selectDevice }
     if (!interactive) return withDevice
-    const withNotices = noticeOverrides ? { ...withDevice, ...noticeOverrides } : withDevice
+    const withNotices = {
+      ...withDevice,
+      notices: noticeState.visible,
+      noticeQueue: noticeState.queue.length,
+      pushNotice: noticeStore.push,
+      dismissNotice: noticeStore.dismiss,
+      dismissTopNotice: noticeStore.dismissTop,
+      pauseNotice: noticeStore.pause,
+      resumeNotice: noticeStore.resume,
+      runNoticeAction: noticeStore.runAction,
+      clearNotices: noticeStore.clear,
+      retractNoticeScope: noticeStore.retract,
+    }
     if (draft === null) return { ...withNotices, setDraft }
     const composer = liveRelayOf({ ...fixture, relay: { ...fixture.relay, draft } }, { mobile: variant === "phone" }).composer ?? fake.composer
     return { ...withNotices, draft, setDraft, composer }
-  }, [fixture, fake, interactive, draft, variant, devicePick, selectDevice, noticeOverrides])
+  }, [fixture, fake, interactive, draft, variant, devicePick, selectDevice, noticeState.visible, noticeState.queue.length])
 }
 
 function LiveMissing({ id }: { id: string }) {
@@ -163,11 +158,21 @@ function LiveMissing({ id }: { id: string }) {
   )
 }
 
-export function LiveRoute(props: { id: string; vp: string | null; theme: string | null; interactive?: boolean }) {
-  return props.vp === "device" ? <LiveDeviceRoute id={props.id} theme={props.theme} /> : <LiveStageRoute {...props} />
+type LiveNotification = ReturnType<typeof liveDevNotificationKind>
+type LiveRouteProps = { id: string; vp: string | null; theme: string | null; interactive?: boolean }
+
+export function LiveRoute(props: LiveRouteProps) {
+  const device = props.vp === "device"
+  const notify = liveDevNotificationKind(device || !!props.interactive)
+  // A new fixture or notification scenario owns its timers, draft and
+  // selected device. Do not replay those when only the theme changes.
+  const key = JSON.stringify([props.id, !!props.interactive, notify])
+  return device
+    ? <LiveDeviceRoute key={key} id={props.id} theme={props.theme} notify={notify} />
+    : <LiveStageRoute key={key} {...props} notify={notify} />
 }
 
-function LiveStageRoute({ id, vp, theme, interactive = false }: { id: string; vp: string | null; theme: string | null; interactive?: boolean }) {
+function LiveStageRoute({ id, vp, theme, interactive = false, notify }: LiveRouteProps & { notify: LiveNotification }) {
   const fixture = BY_ID.get(id)
   const viewport = (vp ?? "1440x900") as PiStageSize
   const layout = piLayoutOf(viewport)
@@ -175,7 +180,7 @@ function LiveStageRoute({ id, vp, theme, interactive = false }: { id: string; vp
   const ok = !!fixture && (PI_VIEWPORTS as string[]).includes(viewport) && (PI_THEMES as string[]).includes(th)
   const variant: PiVariant = layout
   const keyboard = ok && !!findPiScreen(id)?.meta.keyboard && variant === "phone"
-  const relay = useLiveRelay(fixture, variant, interactive)
+  const relay = useLiveRelay(fixture, variant, interactive, notify)
   const [uiState, act] = usePiUiState({ seed: liveSeedWithDevPrefs(id, variant), persist: false })
   const ready = useReady()
   useStageHtml(ok, viewport, th, keyboard)
@@ -231,13 +236,13 @@ function LiveStageRoute({ id, vp, theme, interactive = false }: { id: string; vp
  * Device mode (vp=device, P6): outer div is just a non-layout marker box (data-pi-stage / data-pi-ready kept as-is so ui-device readiness selectors don't need changes);
  * no `contain`, no stage vars; PiRoot (product mode, fixed) fills the window directly. Desktop / phone switches by window width (≥ 1024 desktop).
  */
-function LiveDeviceRoute({ id, theme }: { id: string; theme: string | null }) {
+function LiveDeviceRoute({ id, theme, notify }: Pick<LiveRouteProps, "id" | "theme"> & { notify: LiveNotification }) {
   const fixture = BY_ID.get(id)
   const th = (theme ?? "light") as PiTheme
   const ok = !!fixture && (PI_THEMES as string[]).includes(th)
   const device = usePiDevice()
   const variant: PiVariant = device.desktop ? "desktop" : "phone"
-  const relay = useLiveRelay(fixture, variant, true)
+  const relay = useLiveRelay(fixture, variant, true, notify)
   const [uiState, act] = usePiUiState({ seed: liveSeedWithDevPrefs(id, variant), persist: false })
   const ready = useReady()
   if (!ok || !fixture || !relay) return <LiveMissing id={id} />

@@ -125,6 +125,9 @@ export const noticeStore = {
   retract(scope: string) {
     dispatch({ type: "retract-scope", scope, now: Date.now() })
   },
+  retireRooms(rooms: ReadonlySet<string>) {
+    dispatch({ type: "retire-rooms", rooms, now: Date.now() })
+  },
   clear() {
     dispatch({ type: "clear" })
   },

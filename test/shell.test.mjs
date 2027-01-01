@@ -3,9 +3,11 @@
 // searchModel, deviceStripModel, connectionChip, useLinkState) remain tested here, layout dimensions
 // are read from pi-theme.css, and Cmd+K checks shortcuts.ts and PiSidebar.
 import test from "node:test"
+import { calls, memberName, nodes, sourceFile, ts } from "./helpers/ts-source.mjs"
 import { readFileSync } from "node:fs"
 import assert from "node:assert/strict"
-import { watchDisplayClock } from "../ui/src/pi/hooks/displayClock.ts"
+import { createDisplayClock, watchDisplayClock, watchVisibleClock } from "../ui/src/pi/hooks/displayClock.ts"
+import { setNativeAppActive } from "../ui/src/platform/appVisibility.ts"
 import { BREAKPOINTS, PI_LAYOUT_BREAKPOINT, bpOf, isDesktop, isDesktopBreakpoint } from "../ui/src/shell/breakpoints.ts"
 import {
   LINK_DEGRADE_MS,
@@ -24,8 +26,8 @@ import {
   BODY_SEARCH_QUERY_MIN,
   SEARCH_DEBOUNCE_MS,
   bodySearchErrorText,
-  bodySearchPageOf,
-  bodySearchTruncatedText,
+  contentCoverage,
+  contentResultCount,
   highlightParts,
   searchCountLabel,
   searchSessions,
@@ -36,8 +38,6 @@ import { devicesFromRoomList } from "../ui/src/relay/devices.ts"
 import { CONNECTION_OFFLINE_AFTER_MS, connectionChip } from "../ui/src/chat/composer/interaction.ts"
 
 const source = (path) => readFileSync(new URL(path, import.meta.url), "utf8")
-const useRelayTs = source("../ui/src/relay/useRelay.ts")
-const useLinkStateTs = source("../ui/src/shell/useLinkState.ts")
 
 test("desktop shell breakpoints: 768 / 1024 / 1280 / 1600 / 1920 boundaries", () => {
   assert.deepEqual([...BREAKPOINTS], [768, 1024, 1280, 1600, 1920])
@@ -232,65 +232,30 @@ test("search: case-insensitive match on title, cwd, and firstMessage; ignores ab
   assert.equal(searchCountLabel(5), "Found 5 sessions")
 })
 
-test("body search: response normalization, honest truncation, distinct error states (R4-2)", () => {
-  const proto = JSON.parse(source("../protocol/v4.json"))
-  assert.equal(BODY_SEARCH_QUERY_MIN, proto.limits.bodySearchQueryMin, "UI mirrors protocol limits")
+test("device content search advertises the same bounds as v5, including partial and skipped files", () => {
+  const proto = JSON.parse(source("../protocol/v5.json"))
+  assert.equal(BODY_SEARCH_QUERY_MIN, proto.limits.bodySearchQueryMin)
   assert.equal(BODY_SEARCH_QUERY_MAX, proto.limits.bodySearchQueryMax)
-
-  const page = bodySearchPageOf({
-    query: "amethyst",
-    results: [
-      {
-        session: "/s/one.jsonl",
-        id: "one",
-        title: "Session One",
-        cwd: "/work",
-        mtime: 123,
-        matchCount: 3,
-        snippets: [{ text: "before amethyst after", entryId: "e1" }, { text: "snippet without id" }, { bad: true }, "junk"],
-      },
-      { session: "", id: "ghost" },
-      "junk",
-    ],
-    truncated: true,
-    scannedFiles: 7,
-    totalFiles: 12,
-  })
-  assert.equal(page.query, "amethyst")
-  assert.equal(page.results.length, 1, "malformed entries are dropped")
-  assert.equal(page.results[0].id, "one")
-  assert.equal(page.results[0].matchCount, 3)
-  assert.deepEqual(page.results[0].snippets, [
-    { text: "before amethyst after", entryId: "e1" },
-    { text: "snippet without id" },
-  ])
-  assert.equal(page.truncated, true)
-  assert.equal(bodySearchTruncatedText(page), "Scanned 7/12 session files; results may be incomplete")
-  assert.equal(bodySearchPageOf(null), null)
-  assert.equal(bodySearchPageOf({ query: "x" }), null)
-  assert.equal(bodySearchPageOf({ query: "x", results: "nope" }), null)
-
-  // Three failure states stay distinct: offline / no active session / timeout
-  const offline = bodySearchErrorText("device_offline", "Device not connected")
-  const noSession = bodySearchErrorText("device_no_active_session", "No running session")
-  const timeout = bodySearchErrorText("timeout", "Timed out")
-  assert.match(offline, /not connected/i)
-  assert.match(noSession, /No session is running/i)
-  assert.match(timeout, /timed out/i)
-  assert.notEqual(offline, noSession)
-  assert.notEqual(offline, timeout)
-  assert.notEqual(noSession, timeout)
-  assert.equal(bodySearchErrorText("result_unknown", "No response"), timeout, "lost channel maps to timeout copy")
-  assert.match(bodySearchErrorText("server_error", "Server raw text"), /Server raw text/, "unknown code falls back to server message")
+  assert.equal(contentResultCount(1), "1 result")
+  assert.equal(contentResultCount(3), "3 results")
+  assert.equal(contentCoverage({ scannedFiles: 7, partialFiles: 2, skippedFiles: 3, totalFiles: 12 }),
+    "Searched 7 of 12 files · 2 partially searched · 3 skipped")
+  assert.match(bodySearchErrorText("device_offline", ""), /not connected/i)
+  assert.match(bodySearchErrorText("timeout", ""), /timed out/i)
+  assert.match(bodySearchErrorText("stale_cursor", ""), /again/i)
+  assert.match(bodySearchErrorText("crypto_required", ""), /content key/i)
 })
 
-test("body search wiring guard: routes through useRelay seam, highlights as plain text without HTML injection (R4-2)", () => {
-  const useRelayTs = source("../ui/src/relay/useRelay.ts")
-  assert.match(useRelayTs, /searchSessionBodies/, "useRelay exposes searchSessionBodies seam")
-  assert.match(useRelayTs, /runDeviceCommand\(deviceId, "search_session_bodies", \{ query \}\)/, "uses device command channel")
-  const searchContainer = source("../ui/src/pi/containers/SearchContainer.tsx")
-  assert.match(searchContainer, /const searchBodies = relay\.searchSessionBodies\b/, "body search calls useRelay seam")
-  assert.equal(searchContainer.includes("dangerouslySetInnerHTML"), false, "snippets must never inject HTML")
+test("message results are rendered as text by each search surface", () => {
+  const sourceFiles = [
+    "pi/sidebar/components/SidebarSearchOverlay.tsx", "pi/mobile/MobileSearchPage.tsx",
+    "components/pi/composer/PiCommandPalette.tsx",
+  ]
+  for (const path of sourceFiles) {
+    const view = source("../ui/src/" + path)
+    assert.match(view, /hit\.snippet/)
+    assert.doesNotMatch(view, /dangerouslySetInnerHTML/)
+  }
 })
 
 test("search highlighting: marks matched spans without altering original casing", () => {
@@ -403,6 +368,20 @@ test("connectionChip 30s degradation: transitions to disconnected on timeout, ne
   assert.equal(connectionChip({ ...base, trying: true, downFor: 30_000 }).state, "offline")
 })
 
+test("a fresh display cadence samples immediately, while fixed gallery clocks have no running timer", t => {
+  let now = 10_000
+  t.mock.method(Date, "now", () => now)
+  const idle = createDisplayClock(0, null)
+  const fixed = createDisplayClock(1000, 77)
+  const cleanup = fixed.subscribe(() => assert.fail("a pinned clock cannot tick"))
+  assert.equal(idle.snapshot(), now)
+  now += 180_000
+  assert.equal(idle.snapshot(), 10_000, "stable until notified")
+  assert.equal(createDisplayClock(1000, null).snapshot(), now, "no stale first second after a long pause")
+  assert.equal(fixed.snapshot(), 77)
+  cleanup()
+})
+
 test("one display timer per interval, no hidden ticks, immediate resume and no retained listeners", (t) => {
   const timers = new Map()
   let id = 0
@@ -414,6 +393,7 @@ test("one display timer per interval, no hidden ticks, immediate resume and no r
     clearInterval(handle) { timers.delete(handle) },
   })
   const doc = Object.assign(new EventTarget(), { hidden: false })
+  view.document = doc
   const saved = { window: globalThis.window, document: globalThis.document }
   globalThis.window = view
   globalThis.document = doc
@@ -476,22 +456,168 @@ test("one display timer per interval, no hidden ticks, immediate resume and no r
   assert.deepEqual(active(), [1000])
   next()
   assert.deepEqual(active(), [])
+  try {
+    setNativeAppActive(false)
+    const mounted = register(1000, listener)
+    assert.deepEqual(active(), [], "an inactive Android WebView may still have a visible document")
+    change(false)
+    assert.equal(seen.length, 9)
+    setNativeAppActive(true)
+    assert.equal(seen.length, 10, "a suspended mount catches up immediately on native resume")
+    const delayed = timers.values().next().value.fn
+    setNativeAppActive(false)
+    assert.deepEqual(active(), [])
+    delayed()
+    assert.equal(seen.length, 10, "a queued interval callback must stay silent")
+    change(true)
+    setNativeAppActive(true)
+    assert.deepEqual(active(), [])
+    change(false)
+    assert.equal(seen.length, 11, "refresh once after both layers return")
+    mounted()
+  } finally {
+    setNativeAppActive(true)
+  }
 })
 
-test("U-5/U-6: retry and link status share a 1s display tick; useRelay exposes real retryCount / trying", () => {
-  const container = source("../ui/src/pi/containers/LinkStatusContainer.tsx")
-  assert.match(container, /const now = useNow\(1000\)[\s\S]*?useLinkState\(relay, now\)/)
-  assert.doesNotMatch(useLinkStateTs, /setInterval\(/, "no duplicate reconnect clock")
-  assert.match(useRelayTs, /const \[retryCount, setRetryCount\] = useState\(0\)/)
-  const ops = source("../ui/src/relay/useRelayConnectionOps.ts")
-  assert.match(useRelayTs, /useRelayConnectionOps\(\{[^}]*\bsetRetryCount\b/, "pass the retry count setter to the connection module")
-  assert.match(ops, /if \(suspended\) \{\s*setRetryAt\(null\)\s*return\s*\}/, "wait for a new link before scheduling retries")
-  assert.match(ops, /setRetryCount\(\(count\) => count \+ 1\)/, "increments real retry count on unexpected disconnect")
-  assert.match(useRelayTs, /const \[trying, setTrying\] = useState\(false\)/)
-  assert.match(useRelayTs, /setTrying\(true\)/, "trying=true while dialing/authenticating")
-  assert.match(useRelayTs, /setRetryCount\(0\)[\s\S]{0,40}setTrying\(false\)/, "resets on auth success")
-  assert.match(useRelayTs, /\n    retryCount,\n    \/\*\* Dialing/, "Relay exports real retryCount / trying")
+test("reply clocks observe only visible times and release their shared observer and timer", t => {
+  const saved = { window: globalThis.window, document: globalThis.document, IntersectionObserver: globalThis.IntersectionObserver }
+  const timers = new Map()
+  let now = 100_000
+  t.mock.method(Date, "now", () => now)
+  let handle = 0
+  const view = Object.assign(new EventTarget(), {
+    setTimeout(fn, ms) {
+      const id = ++handle
+      timers.set(id, { ms, fn() { timers.delete(id); fn() } })
+      return id
+    },
+    clearTimeout(id) { timers.delete(id) },
+    setInterval(fn, ms) {
+      timers.set(++handle, { fn, ms })
+      return handle
+    },
+    clearInterval(id) { timers.delete(id) },
+  })
+  const doc = Object.assign(new EventTarget(), { hidden: false })
+  view.document = doc
+  const observed = new Set()
+  const observers = []
+  const cleanup = []
+  globalThis.window = view
+  globalThis.document = doc
+  globalThis.IntersectionObserver = class {
+    constructor(receive) {
+      this.receive = receive
+      observers.push(this)
+    }
+    observe(node) { observed.add(node) }
+    unobserve(node) { observed.delete(node) }
+    disconnect() { this.closed = true }
+  }
+  t.after(() => {
+    for (const off of cleanup) off()
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete globalThis[k]
+      else globalThis[k] = v
+    }
+  })
+  const seen = []
+  const first = { n: 1 }, second = { n: 2 }
+  const add = node => {
+    const off = watchVisibleClock(node, at => at + 1000 * node.n, () => seen.push(node))
+    cleanup.push(off)
+    return off
+  }
+  const a = add(first)
+  const b = add(second)
+  assert.equal(observers.length, 1)
+  assert.equal(timers.size, 0)
+  assert.equal(observed.size, 2)
+  const show = (target, isIntersecting) => observers[0].receive([{ target, isIntersecting }])
+  show(first, true)
+  show(first, true)
+  show(second, true)
+  assert.deepEqual(seen, [first, second], "each newly visible label catches up immediately")
+  assert.equal(timers.size, 1)
+  assert.equal(timers.values().next().value.ms, 1000)
+  show(first, false)
+  assert.equal(timers.values().next().value.ms, 2000, "schedule only the remaining visible label")
+  now += 2000
+  timers.values().next().value.fn()
+  assert.deepEqual(seen, [first, second, second], "scrolling away pauses only the old row")
+  doc.hidden = true
+  doc.dispatchEvent(new Event("visibilitychange"))
+  assert.equal(timers.size, 0)
+  now += 300_000
+  doc.hidden = false
+  doc.dispatchEvent(new Event("visibilitychange"))
+  assert.deepEqual(seen, [first, second, second, second], "return refreshes the current label before rescheduling")
+  assert.equal(timers.size, 1)
+  show(second, false)
+  assert.equal(timers.size, 0)
+  show(first, true)
+  assert.equal(timers.size, 1)
+  try {
+    setNativeAppActive(false)
+    const before = seen.length
+    show(second, true)
+    show(first, false)
+    assert.equal(timers.size, 0, "a delayed intersection cannot rearm hidden labels")
+    assert.equal(seen.length, before)
+    now += 300_000
+    setNativeAppActive(true)
+    assert.deepEqual(seen.slice(before), [second], "only the current label resumes")
+    assert.equal(timers.size, 1)
+    show(second, false)
+    show(first, true)
+  } finally {
+    setNativeAppActive(true)
+  }
+  a()
+  assert.equal(timers.size, 0)
+  assert.equal(observed.size, 1)
+  b()
+  assert.equal(observers[0].closed, true)
+  assert.equal(observed.size, 0)
+  show(first, true)
+  assert.equal(timers.size, 0, "late observer delivery cannot revive a detached label")
+
+  delete globalThis.IntersectionObserver
+  const fallback = add(first)
+  assert.equal(timers.size, 1)
+  fallback()
+  assert.equal(timers.size, 0)
 })
+
+test("link status uses the shared display clock and exposes the relay attempt and dialing state", () => {
+  const container = sourceFile("ui/src/pi/containers/LinkStatusContainer.tsx")
+  const clocks = calls(container, "useNow")
+  assert.equal(clocks.length, 1)
+  const period = clocks[0].arguments[0]
+  assert(ts.isConditionalExpression(period))
+  assert.equal(period.whenTrue.text, "0")
+  assert.equal(period.whenFalse.text, "1000")
+  assert.deepEqual(nodes(period.condition, ts.isPropertyAccessExpression).map(memberName),
+    ["relay.authed", "relay.browserOnline"])
+  const time = memberName(clocks[0].parent.name)
+  assert.ok(time)
+  for (const hook of ["useLinkState", "pageLinkView"]) {
+    const [read] = calls(container, hook)
+    assert.deepEqual(read.arguments.map(memberName), ["relay", time])
+  }
+  const status = sourceFile("ui/src/shell/useLinkState.ts")
+  assert(!nodes(status, ts.isCallExpression).some(call => ["setInterval", "window.setInterval"].includes(memberName(call.expression))))
+
+  // Backoff, interruptions and reset behavior are exercised with a real
+  // ConnectionCycle in ui-relay-connection.test.mjs.
+  const relay = sourceFile("ui/src/relay/useRelay.ts")
+  const names = ["retryCount", "retryAt", "trying", "reconnectNow"]
+  assert(nodes(relay, ts.isReturnStatement).some(({ expression }) =>
+    expression && ts.isObjectLiteralExpression(expression) &&
+    names.every(name => expression.properties.some(field => field.name?.text === name))))
+})
+
 test("deviceStripModel source: marks selected device without pinning it to slot 1", () => {
   const deviceModelTs = source("../ui/src/shell/deviceStripModel.ts")
   assert.match(deviceModelTs, /selectedId/, "device strip highlights selected device")
@@ -512,4 +638,19 @@ test("Cmd+K opens only the command palette; PiSidebar search row omits kbd badge
   assert.match(shortcuts, /"command-palette": \{ mac: "⌘K", other: "Ctrl\+K" \}/)
   assert.match(shortcuts, /if \(key === "k" \|\| code === "KeyK"\) return "command-palette"/)
   assert.equal(piSidebar.includes('kbd="⌘K"'), false, "sidebar search row omits Cmd+K keycap")
+})
+
+test("expanded lowercase matches highlight the original spelling without cutting adjacent emoji", () => {
+  const body = "İstanbul 📑 Index.ts / INDEX.ts 🧩"
+  assert.deepEqual(highlightParts(body, "index.ts"), [
+    { text: "İstanbul 📑 ", hit: false }, { text: "Index.ts", hit: true }, { text: " / ", hit: false },
+    { text: "INDEX.ts", hit: true }, { text: " 🧩", hit: false },
+  ])
+  assert.deepEqual(highlightParts("İİ📑", "i"), [
+    { text: "İ", hit: true }, { text: "İ", hit: true }, { text: "📑", hit: false },
+  ])
+  assert.deepEqual(highlightParts("İOK", "i\u0307"), [{ text: "İ", hit: true }, { text: "OK", hit: false }])
+  for (const term of ["İ", "INDEX.TS", "i", "📑", "Σ", "🧩", " i "]) {
+    assert.equal(highlightParts(body, term).map(part => part.text).join(""), body)
+  }
 })

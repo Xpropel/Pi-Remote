@@ -9,7 +9,7 @@ import { createJiti } from "jiti"
 const require = createRequire(import.meta.url)
 const sessionLibrary = require("../deploy/session-library.cjs")
 const storage = await import("../ui/src/pi/sidebar/storage.ts")
-const transcriptView = await import("../ui/src/pi/model/transcriptView.ts")
+const { forkAtReply } = await import("../ui/src/relay/branchTree.ts")
 const tray = await import("../ui/src/pi/model/tray.ts")
 const voice = await import("../ui/src/pi/model/voiceDictation.ts")
 const sessionMenu = await import("../ui/src/pi/model/sessionMenu.ts")
@@ -73,7 +73,7 @@ describe("sidebar workspace hover actions, rename persistence, new-session reset
     assert.match(sidebar, /Restore default name/)
     assert.match(sidebar, /Copy directory path/)
 
-    const ns = read("ui/src/pi/containers/NewSessionContainer.tsx")
+    const ns = read("ui/src/relay/newSessionState.ts")
     assert.match(ns, /export function resetNewSessionSelection\(\)/)
   })
 
@@ -131,8 +131,9 @@ describe("session-library.cjs and extension Fork / context isolation", () => {
 
       const bridge = new ext.Bridge()
       bridge.ctx = { sessionManager: { getSessionDir: () => projA } }
-      assert.equal(fs.realpathSync(bridge.jailInactiveSessionPath(fileB)), fs.realpathSync(fileB))
-      assert.throws(() => bridge.jailInactiveSessionPath(outside), /out of bounds|outside/i)
+      assert.equal(bridge.jailInactiveSessionPath, undefined)
+      assert.throws(() => bridge.jailSessionPath(fileB), /out of bounds|outside/i)
+      assert.throws(() => bridge.jailSessionPath(outside), /out of bounds|outside/i)
 
       const extSrc = read("extension/pi-remote-sync.ts")
       assert.match(extSrc, /getBranch/)
@@ -145,14 +146,16 @@ describe("session-library.cjs and extension Fork / context isolation", () => {
 })
 
 describe("frontend cold/hot Fork, floating bar CSS, schedule tray, and speech recognition lang", () => {
-  test("DialogsContainer targetSessionOf returns cold path for selected lazySession", () => {
+  test("active forks use the room and inactive forks keep the clicked source and requested entry", () => {
     const dialogs = read("ui/src/pi/containers/DialogsContainer.tsx")
-    assert.match(dialogs, /if \(lazy && lazy\.id === relay\.roomId\)/)
-    assert.match(dialogs, /relay\.runCommand\("fork", \{ entryId, position: "before" \}\)/)
-    assert.match(dialogs, /forkedSessionRow\(data\)/)
+    assert.doesNotMatch(dialogs, /Object\.values\(relay\.sessionsByDevice\)/)
+    assert.match(dialogs, /relay\.runCommand\("fork", \{ sessionId: originRoom, ifRevision: list\.page\.revision, entryId, position: "before" \}\)/)
+    const files = read("ui/src/pi/containers/SessionActionDialog.tsx")
+    assert.match(files, /relay\.forkSessionFile\(ref, point\)/)
+    assert.doesNotMatch(files, /relay\.forkSessionFile\(.*path/)
   })
 
-  test("forkTurnOf ignores queued/sending; forkEntryIdForTurn is not misled by empty preview or leading whitespace", () => {
+  test("forking from a reply after an image ignores queued text and needs no prompt prefix", async () => {
     const items = [
       { kind: "user", key: "u0", text: "", images: [{ mimeType: "image/png", data: "x" }] },
       { kind: "assistant", key: "a0", blocks: [{ kind: "text", text: "Image reply" }] },
@@ -161,37 +164,19 @@ describe("frontend cold/hot Fork, floating bar CSS, schedule tray, and speech re
       { kind: "user", key: "u2", text: "Queued", images: [], queued: true },
       { kind: "user", key: "u3", text: "Sending", images: [], status: "sending" },
     ]
-    const turn = transcriptView.forkTurnOf(items, "a1")
-    assert.deepEqual(turn, { fromEnd: 0, isLatest: true, userText: "Second line with spaces" })
-
-    const tree = {
-      path: ["s", "e-u0", "e-a0", "e-u1", "e-a1"],
-      leafId: "e-a1",
-      tree: [
-        {
-          entry: { id: "s", parentId: null, type: "session" },
-          children: [
-            {
-              entry: { id: "e-u0", parentId: "s", type: "message", role: "user", preview: "" },
-              children: [
-                {
-                  entry: { id: "e-a0", parentId: "e-u0", type: "message", role: "assistant" },
-                  children: [
-                    {
-                      entry: { id: "e-u1", parentId: "e-a0", type: "message", role: "user", preview: "Second line with spaces" },
-                      children: [{ entry: { id: "e-a1", parentId: "e-u1", type: "message", role: "assistant" }, children: [] }],
-                    },
-                  ],
-                },
-              ],
-            },
-          ],
-        },
-      ],
+    for (const [key, expected] of [["a0", "Image reply"], ["a1", "Second reply"]]) {
+      const run = async (name, params) => {
+        if (name === "get_tree") {
+          assert.equal(params.head[0].text, expected + "\u0001")
+          assert.ok(params.head.every(entry => !/Queued|Sending/.test(entry.text)))
+          return { view: "turn", entryId: "e-" + key, sessionId: "work", revision: "ab".repeat(16), isLatest: false }
+        }
+        assert.equal(name, "fork")
+        assert.deepEqual(params, { sessionId: "work", entryId: "e-" + key, ifRevision: "ab".repeat(16), position: "at" })
+        return { sessionId: "copy" }
+      }
+      assert.equal(await forkAtReply(run, "work", items, key, () => true), true)
     }
-    assert.equal(transcriptView.forkEntryIdForTurn(tree, turn), "e-a1")
-    // Non-matching text must not fall back to the empty-preview image turn e-a0
-    assert.equal(transcriptView.forkEntryIdForTurn(tree, { fromEnd: 99, isLatest: false, userText: "Nonexistent question" }), null)
   })
 
   test("PiPaneRail has no undefined CSS variables; tray.ts shows scheduled pill; voiceDictation maps zh-CN", () => {

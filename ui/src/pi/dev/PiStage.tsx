@@ -18,7 +18,7 @@ import { KeyboardPlaceholder } from "./KeyboardPlaceholder"
 import { LiveRoute } from "./LiveRoute"
 import { PlayRoute } from "./play/PlayRoute"
 import { PiDevStageFrame } from "./StageFrame"
-import { usagePreviewParamsOf } from "./usage/UsagePreview.tsx"
+import { sizeOfVp, usagePreviewParamsOf } from "./usage/preview"
 import { stageVars, useReady, useStageHtml } from "./stage"
 
 /*
@@ -39,7 +39,7 @@ type Route =
   | { kind: "pi"; id: string; vp: string | null; theme: string | null }
   | { kind: "play"; id: string; vp: string | null; theme: string | null }
   | { kind: "live"; id: string; vp: string | null; theme: string | null; interactive: boolean }
-  | { kind: "usage"; vp: string | null; theme: string | null; fixture: string | null; usage: string | null; metric: string | null; view: string | null }
+  | { kind: "usage"; query: string }
   | { kind: "p11"; surface: "sidebar" | "sidebar-mobile"; query: string; vp: string | null }
   | { kind: "not-found"; hash: string }
 
@@ -60,15 +60,7 @@ function parseHash(rawHash: string): Route {
     }
     // P10 "Usage activity" mode H full-window preview: `#/pi/usage-activity?fixture=&usage=&theme=&vp=&metric=&view=`
     if (parts.length === 2 && parts[1] === "usage-activity") {
-      return {
-        kind: "usage",
-        vp: params.get("vp"),
-        theme: params.get("theme"),
-        fixture: params.get("fixture"),
-        usage: params.get("usage"),
-        metric: params.get("metric"),
-        view: params.get("view"),
-      }
+      return { kind: "usage", query }
     }
     if (parts.length === 2) return { kind: "pi", id: parts[1], vp: params.get("vp"), theme: params.get("theme") }
   }
@@ -117,13 +109,10 @@ function PiMessage({ kind, children }: { kind: "missing" | "bad-param"; children
 /** P10: `#/pi/usage-activity` hosts the dev preview in an iframe (separate document so 420px media queries follow the iframe viewport) */
 function UsageActivityRoute({ route }: { route: Extract<Route, { kind: "usage" }> }) {
   const [ready, setReady] = useState(false)
-  const inner = new URLSearchParams()
-  for (const key of ["fixture", "usage", "theme", "metric", "view"] as const) {
-    const value = route[key]
-    if (value) inner.set(key, value)
-  }
+  const inner = new URLSearchParams(route.query)
   const params = usagePreviewParamsOf(inner)
-  const [width, height] = params.vp.split("x").map(Number)
+  const { width, height } = sizeOfVp(params.vp)
+  inner.set("piFrame", "usage")
   return (
     <div
       data-pi-usage-route=""
@@ -132,7 +121,7 @@ function UsageActivityRoute({ route }: { route: Extract<Route, { kind: "usage" }
     >
       <iframe
         title="P10 usage-activity dev preview"
-        src={`/src/pi/dev/usage/dev-preview.html?${inner.toString()}`}
+        src={`?${inner.toString()}`}
         onLoad={() => setReady(true)}
         style={{ width: "100%", height: "100%", border: 0, display: "block" }}
       />
@@ -143,11 +132,12 @@ function UsageActivityRoute({ route }: { route: Extract<Route, { kind: "usage" }
 /** P11: `#/pi/sidebar` / `#/pi/sidebar-mobile` hosts the dev preview in an iframe (separate document so media queries and viewport match) */
 function P11PreviewRoute({ route }: { route: Extract<Route, { kind: "p11" }> }) {
   const [ready, setReady] = useState(false)
-  const base = route.surface === "sidebar" ? "/src/pi/dev/sidebar/dev-preview.html" : "/src/pi/dev/sidebar/mobile-dev-preview.html"
+  const inner = new URLSearchParams(route.query)
+  inner.set("piFrame", route.surface)
   const fallbackVp = route.surface === "sidebar" ? "1440x900" : "390x844"
   const vp = route.vp && /^\d{3,4}x\d{3,4}$/.test(route.vp) ? route.vp : fallbackVp
   const [width, height] = vp.split("x").map(Number)
-  const src = `${base}?${route.query}`
+  const src = `?${inner.toString()}`
   return (
     <div data-pi-p11-route="" data-pi-p11-surface={route.surface} data-pi-ready={ready ? "" : undefined} style={{ width, height, overflow: "hidden", background: "#101012" }}>
       <iframe title={`P11 ${route.surface} dev preview`} src={src} onLoad={() => setReady(true)} style={{ width: "100%", height: "100%", border: 0, display: "block" }} />
@@ -202,7 +192,7 @@ function PiStageRoute({ id, vp, theme }: { id: string; vp: string | null; theme:
     >
       <ErrorBoundary where={`pi:${id}`}>
         <PiStaticProvider>
-          <Screen viewport={layout} theme={th} />
+          <Screen viewport={layout} theme={th} keyboard={keyboard} />
         </PiStaticProvider>
       </ErrorBoundary>
       {keyboard ? <KeyboardPlaceholder viewport={viewport} theme={th} /> : null}
@@ -319,9 +309,9 @@ export function PiGallery() {
         </PiDevStageFrame>
       )
     case "p11":
-      return <P11PreviewRoute route={route} />
+      return <P11PreviewRoute key={route.surface + route.query} route={route} />
     case "usage":
-      return <UsageActivityRoute route={route} />
+      return <UsageActivityRoute key={route.query} route={route} />
     case "play":
       return (
         <PiDevStageFrame vp={route.vp} key={`${route.id}?${route.vp}&${route.theme}`}>

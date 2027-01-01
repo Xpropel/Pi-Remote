@@ -13,7 +13,7 @@ export interface PiJsonDialogData {
 }
 
 /**
- * Local settings (G14, design §2 H: PiDialog + JSON; sensitive keys remain ***). Displays the redacted get_settings response read-only.
+ * Local settings (G14, design §2 H: PiDialog + JSON; sensitive keys remain ***). Displays the redacted profile.read response read-only.
  * Desktop PiDialog 560; phone full-height sheet. Layout note: design mentions PiCodeBlock(json), but we use a selectable monospace text block without highlighting to avoid loading shiki for it.
  */
 export function PiHostSettingsDialog({

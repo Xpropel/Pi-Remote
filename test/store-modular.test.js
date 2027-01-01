@@ -84,8 +84,12 @@ test("codec: packSeqs / packedSeqsValid / unpackSeqs roundtrip and bounds", () =
   assert.equal(codec.packedSeqsValid("not-array"), false);
   assert.equal(codec.packedSeqsValid([[5, 3]]), false);
   assert.equal(codec.packedSeqsValid([[0, 2]]), false);
+  const imprecise = Number.MAX_SAFE_INTEGER + 1;
+  assert.equal(codec.packedSeqsValid([[imprecise, imprecise]]), false);
   assert.equal(codec.packedSeqsValid([[1, codec.SEQ_RANGE_MAX + 1]]), false);
   assert.equal(codec.unpackSeqs([[1, codec.SEQ_RANGE_MAX + 1]]), null);
+  assert.equal(codec.unpackSeqs([[1, 4], [8, 10]], 10, 6), null);
+  assert.deepEqual([...codec.unpackSeqs([[1, 4], [8, 10]], 10, 7)], [1, 2, 3, 4, 8, 9, 10]);
 });
 
 test("codec: cleanCid, safeRoomId, encodeCwdSegment, deviceSegment, escapeRegExp", () => {

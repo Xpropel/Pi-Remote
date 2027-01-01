@@ -123,16 +123,45 @@ test("oversized deltas become whole-record suffixes and preserve the newest rece
   assert.equal(fit({ type: "auth_result", ok: true, rooms: [{ id: "x", label: "x".repeat(2000) }] }, 400).ok, false);
 });
 
-test("live prefix never splits an emoji, including at escaped JSON boundaries", () => {
-  const text = "a📝语言\n\"📝\\\t📝📝📝abcdef";
-  for (let max = 0; max <= 56; max++) {
-    let expected = "";
-    for (const letter of text) {
-      if (Buffer.byteLength(JSON.stringify(expected + letter)) - 2 > max) break;
-      expected += letter;
+test("live prefix fits every byte boundary including JSON escapes, emoji and unpaired surrogates", () => {
+  for (const text of [
+    "a📝语言\n\"📝\\\t📝📝📝abcdef",
+    Array.from({ length: 32 }, (_, i) => String.fromCharCode(i)).join("") + "\"\\/",
+    "\x7f\x80\u07ff\u0800\ud7ff\ue000\uffff\u{10000}\u{10ffff}",
+    "\ud800a\udfff🧭\ud801\ud802b\udc00\ud800",
+  ]) {
+    const bytes = Buffer.byteLength(JSON.stringify(text)) - 2;
+    for (let max = 0; max <= bytes + 1; max++) {
+      let expected = "";
+      for (const letter of text) {
+        if (Buffer.byteLength(JSON.stringify(expected + letter)) - 2 > max) break;
+        expected += letter;
+      }
+      // The replay copy drops a trailing high surrogate and replaces
+      // other unpaired units when copying the selected UTF-8 bytes.
+      const copy = expected.replace(/[\uD800-\uDBFF]$/, "").toWellFormed();
+      assert.equal(prefix(text, max), copy, "byte budget " + max);
     }
-    assert.equal(prefix(text, max), expected, "byte budget " + max);
   }
+});
+
+test("long assistant completions do not repeatedly serialize growing prefixes", t => {
+  const room = {};
+  rememberAssistantStart(room, { message: { role: "assistant" } });
+  const content = "中🧭\n\"".repeat(100000);
+  const stringify = JSON.stringify;
+  let encodes = 0;
+  const tracker = t.mock.method(JSON, "stringify", (value, ...args) => {
+    if (typeof value === "string") encodes++;
+    return stringify(value, ...args);
+  });
+  rememberAssistantDelta(room, { assistantMessageEvent: { type: "text_end", content } }, cfg);
+  tracker.mock.restore();
+  const { blocks, partial, bytes } = room.assistantDraft;
+  assert.ok(partial && content.startsWith(blocks[0].text) && blocks[0].text.isWellFormed());
+  assert.equal(bytes, Buffer.byteLength(stringify(blocks[0].text)) - 2);
+  assert.ok(bytes > 0 && bytes <= cfg.maxPayloadBytes);
+  assert.ok(encodes <= 1, "only the retained text needs a final byte count");
 });
 
 test("bounded replay spans sparse indexes and tool fields, hides plaintext for sealed sessions", t => {
@@ -282,4 +311,88 @@ test("snapshotBodyFrom includes writePending and writeConflict sparsely and Mess
   assert.equal(d2.maxBytes, 8 * 1024 * 1024);
   const d3 = new MessageDispatch({}, { maxPayloadBytes: 16 * 1024 * 1024 }, {});
   assert.equal(d3.maxBytes, 16 * 1024 * 1024);
+});
+
+test("one broadcast measures its UTF-8 payload once while preserving each viewer's flow control", async t => {
+  const { broadcast } = require("../relay/wire");
+  const peers = [peer(t), peer(t), peer(t)];
+  const busy = peers[1];
+  busy.ws.bufferedAmount = cfg.viewerMaxBufferBytes;
+  const frame = { type: "room_event", room: "first", event: { type: "message_end", text: "工作正常 🎉" } };
+  const payload = JSON.stringify(frame);
+  const actual = Buffer.byteLength;
+  let measures = 0;
+  const stub = t.mock.method(Buffer, "byteLength", (text, encoding) => {
+    if (text === payload) measures++;
+    return actual(text, encoding);
+  });
+  try {
+    broadcast(new Set(peers.map(row => row.ws)), frame, cfg);
+  } finally { stub.mock.restore(); }
+  assert.equal(measures, 1);
+  assert.deepEqual(peers[0].frames, [frame]);
+  assert.deepEqual(peers[2].frames, [frame]);
+  assert.deepEqual(busy.frames, []);
+  assert.equal(busy.budget.bytes, actual(payload));
+  busy.ws.bufferedAmount = 0;
+  await until(() => busy.frames.length === 1);
+  assert.deepEqual(busy.frames, [frame]);
+  for (const row of peers) {
+    assert.equal(row.budget.inFlight, actual(payload));
+    row.callbacks.shift()();
+    assert.equal(row.budget.inFlight, 0);
+  }
+});
+
+test("a successful send wakes a blocked viewer without waiting for the fallback poll", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { ws, budget, put, callbacks, frames } = peer(t);
+  assert.ok(put({ type: "ack", id: "one" }));
+  assert.ok(put({ type: "ack", id: "two" }));
+  ws.bufferedAmount = cfg.viewerMaxBufferBytes;
+  assert.ok(put({ type: "room_event", room: "first" }));
+  assert.ok(put({ type: "ack", id: "three" }));
+  assert.equal(budget.waiting, 2);
+  ws.bufferedAmount = 0;
+  callbacks.shift()();
+  callbacks.shift()();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(frames.map(row => row.id || row.type), ["one", "two", "room_event", "three"]);
+  assert.equal(budget.waiting, 0);
+  assert.equal(budget.bytes, 0);
+  t.mock.timers.tick(500);
+  assert.equal(frames.length, 4);
+  for (const done of callbacks) done();
+  assert.equal(budget.inFlight, 0);
+});
+
+test("disconnect or navigation cancels a pending drain of an old subscription", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const operation of ["stop", "leave"]) {
+    const { ws, budget, put, callbacks, frames } = peer(t);
+    assert.ok(put({ type: "ack", id: "sent" }));
+    ws.bufferedAmount = cfg.viewerMaxBufferBytes;
+    assert.ok(put({ type: "room_event", room: "previous" }));
+    ws.bufferedAmount = 0;
+    callbacks.shift()();
+    ws._viewerFlow[operation]();
+    await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(500);
+    assert.equal(frames.length, 1);
+    assert.equal(budget.waiting + budget.bytes + budget.inFlight, 0);
+  }
+});
+
+test("a synchronous transport failure cannot report successful delivery or keep a roster baseline", t => {
+  const { RosterPublisher } = require("../relay/roster");
+  const { ws, budget, put } = peer(t);
+  const publisher = new RosterPublisher(cfg);
+  ws.send = (_, done) => done(new Error("transport stopped"));
+  publisher.publish([ws], { rooms: [{ id: "room" }], devices: [], inbox: [], cleanupPending: false });
+  assert.equal(ws.readyState, 3);
+  assert.equal(budget.stalled, 1);
+  assert.equal(budget.inFlight + budget.bytes, 0);
+  assert.equal(publisher.bytes, 0);
+  assert.equal(ws._rosterRev, undefined);
+  assert.equal(put({ type: "ack", id: "later" }), false);
 });

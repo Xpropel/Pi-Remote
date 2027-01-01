@@ -1645,6 +1645,18 @@
   line-height: 1.45;
 }
 
+.settings-modal-feedback {
+  flex: none;
+  margin: 8px 12px 0;
+  max-height: min(120px, 25vh);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+[data-pi-settings] .settings-modal-input[aria-invalid="true"] {
+  border-color: var(--st-error);
+}
+
 .settings-modal-field {
   display: flex;
   flex-direction: column;

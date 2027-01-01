@@ -17,7 +17,7 @@ import {
   serializeSidebarLocalState, sidebarBindings, setSidebarFolderCollapsed,
 } from "../ui/src/pi/sidebar/storage.ts"
 import { effectiveSidebarArchivesOf } from "../ui/src/pi/model/settingsHost.ts"
-import { attributeSessionsAcrossDevices } from "../ui/src/relay/devices.ts"
+import { indexSessions, sessionForTarget } from "../ui/src/pi/model/sidebarSource.ts"
 
 const owner = { deviceId: "pc", accountId: "personal", relayId: "ws://127.0.0.1:7515/" }
 const elsewhere = { ...owner, relayId: "ws://127.0.0.1:7516/" }
@@ -114,7 +114,7 @@ test("reconnect checks deduplicate ids, split at 200 and never carry local text,
   const frames = sessionChecks(keys, { byRoom: { x: [{ ...owner, roomId: "s_0", text: "secret" }] } }, owner.relayId, owner.accountId)
   assert.deepEqual(frames.map(f => f.ids.length), [200, 200, 10])
   assert.equal(new Set(frames.flatMap(f => f.ids)).size, 410)
-  assert.ok(frames.every(frame => Object.keys(frame).sort().join() === "deviceId,ids,type"))
+  assert.ok(frames.every(frame => Object.keys(frame).sort().join() === "deviceId,ids"))
   assert.doesNotMatch(JSON.stringify(frames), /secret|other|ignored|127\.0\.0\.1/)
   assert.equal(relayStorageId("wss://example.org/relay?ticket=discard#auth"), "wss://example.org/relay")
 })
@@ -127,7 +127,11 @@ test("verified restoration lifts only the corresponding device and session fence
   assert.deepEqual([...purgedIdsOf(table, "laptop")], [roomId])
 })
 
-test("cross-device attribution distinguishes ids sharing the same underscore suffix", () => {
+test("session lookup distinguishes ids sharing the same underscore suffix", () => {
   const items = ["design_notes", "project_notes"].map((id, i) => ({ id, path: "/work/1655_" + id + ".jsonl", deviceId: "pc-" + i }))
-  assert.deepEqual(attributeSessionsAcrossDevices(items), items)
+  const index = indexSessions(items)
+  for (const row of items) {
+    assert.equal(sessionForTarget(index, { roomId: row.id, deviceId: row.deviceId }), row)
+    assert.equal(sessionForTarget(index, { roomId: row.id, deviceId: "other" }), undefined)
+  }
 })

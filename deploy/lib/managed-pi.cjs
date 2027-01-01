@@ -9,21 +9,6 @@ const history = require("./session-folders.cjs");
 const { processActive, processIdentity } = require("../../relay/dirLock");
 const { exitCodeDir, normalizeDir, pidFilePath, readPidFile, removeExitCode, removeQuiet, writeStopSignalFile } = require("./attach-env.cjs");
 
-/** Distinguish the installed first-party extension from a custom entry
- * point. Check just the generated header after each upgrade or rollback. */
-function isLegacyExtension(file) {
-  let fd;
-  try {
-    if (!fs.statSync(file).isFile()) return false;
-    fd = fs.openSync(file, "r");
-    const buffer = Buffer.alloc(384);
-    const header = buffer.toString("utf8", 0, fs.readSync(fd, buffer, 0, buffer.length, 0));
-    return header.startsWith("// AUTO-GENERATED from extension/src/") &&
-      !header.includes("// Pi-Remote supports session.launch");
-  } catch { return false; }
-  finally { if (fd != null) fs.closeSync(fd); }
-}
-
 function sameOwner(left, right) {
   return !!left && !!right && left.pid === right.pid && left.ppid === right.ppid &&
     left.startedAt === right.startedAt && left.instance === right.instance && left.birth === right.birth;
@@ -390,4 +375,4 @@ async function stopWindowProcess(controller, target) {
   return live() ? { ok: false, error: "pi did not exit after SIGKILL" } : clean();
 }
 
-module.exports = { isLegacyExtension, recoverManagedPi, checkRestart, restartSession, matchManagedRooms, stopTmuxProcess, stopWindowProcess };
+module.exports = { recoverManagedPi, checkRestart, restartSession, matchManagedRooms, stopTmuxProcess, stopWindowProcess };
