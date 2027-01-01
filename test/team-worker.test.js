@@ -18,21 +18,16 @@ function localPi(marker) {
   const plan = path.join(__dirname, "plan");
   const calls = path.join(__dirname, "calls");
   const model = { provider: "fixture", id: "local" };
-  const send = frame => process.stdout.write(JSON.stringify(frame) + "\n");
+  const writeOut = raw => {
+    const buf = Buffer.from(raw, "utf8");
+    try {
+      for (let off = 0; off < buf.length;) off += fs.writeSync(1, buf, off, buf.length - off);
+    } catch { /* parent may close pipe early on oversize stream */ }
+  };
+  const send = frame => writeOut(JSON.stringify(frame) + "\n");
   const endStdout = chunk => {
-    const done = () => {
-      if (process.stdout._handle) {
-        const h = process.stdout._handle;
-        process.stdout._handle = null;
-        h.close(() => {
-          if (process.platform === "win32") { try { fs.closeSync(1); } catch {} }
-        });
-      } else if (process.platform === "win32") {
-        try { fs.closeSync(1); } catch {}
-      }
-    };
-    if (chunk !== undefined) process.stdout.end(chunk, done);
-    else process.stdout.end(done);
+    if (chunk !== undefined) writeOut(chunk);
+    try { fs.closeSync(1); } catch {}
   };
   const hello = () => send({ type: "extension_ui_request", method: "notify", message: marker });
   const success = (id, data) => send({ type: "response", id, success: true, data });
@@ -92,7 +87,7 @@ function localPi(marker) {
       send({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [text("Reply " + mode)] } });
       if (mode === "eof-answer") return endStdout();
       const last = JSON.stringify({ type: "agent_settled" });
-      if (mode === "exit-settled") return process.stdout.write(last, () => process.exit(0));
+      if (mode === "exit-settled") { writeOut(last); return process.exit(0); }
       return endStdout(last);
     }
     if (mode === "late-text" || mode === "second-result") {
@@ -122,9 +117,9 @@ function localPi(marker) {
       } });
       return send({ type: "agent_settled" });
     }
-    if (mode === "large-log") process.stdout.write("log".repeat(5 * 1024 * 1024) + "\n");
+    if (mode === "large-log") writeOut("log".repeat(5 * 1024 * 1024) + "\n");
     if (mode === "broken-stream") {
-      process.stdout.write('{"type":"message_update","partial":"' + "x".repeat(13 * 1024 * 1024) + '"}\n');
+      writeOut('{"type":"message_update","partial":"' + "x".repeat(13 * 1024 * 1024) + '"}\n');
     }
     if (mode === "bad-part") return complete([text("partial"), null]);
     if (mode === "bad-text") return complete([text({})]);
