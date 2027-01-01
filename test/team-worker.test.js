@@ -27,6 +27,8 @@ function localPi(marker) {
   const send = frame => writeOut(JSON.stringify(frame) + "\n");
   const endStdout = chunk => {
     if (chunk !== undefined) writeOut(chunk);
+    // Windows libuv fs__close is a no-op for fd <= 2; exit after synchronous writeSync(1) to deliver pipe EOF.
+    if (process.platform === "win32") process.exit(0);
     try { fs.closeSync(1); } catch {}
   };
   const hello = () => send({ type: "extension_ui_request", method: "notify", message: marker });
