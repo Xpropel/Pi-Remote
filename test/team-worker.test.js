@@ -19,6 +19,21 @@ function localPi(marker) {
   const calls = path.join(__dirname, "calls");
   const model = { provider: "fixture", id: "local" };
   const send = frame => process.stdout.write(JSON.stringify(frame) + "\n");
+  const endStdout = chunk => {
+    const done = () => {
+      if (process.stdout._handle) {
+        const h = process.stdout._handle;
+        process.stdout._handle = null;
+        h.close(() => {
+          if (process.platform === "win32") { try { fs.closeSync(1); } catch {} }
+        });
+      } else if (process.platform === "win32") {
+        try { fs.closeSync(1); } catch {}
+      }
+    };
+    if (chunk !== undefined) process.stdout.end(chunk, done);
+    else process.stdout.end(done);
+  };
   const hello = () => send({ type: "extension_ui_request", method: "notify", message: marker });
   const success = (id, data) => send({ type: "response", id, success: true, data });
   const text = value => ({ type: "text", text: value });
@@ -40,7 +55,7 @@ function localPi(marker) {
       const modes = JSON.parse(fs.readFileSync(plan, "utf8"));
       mode = modes.shift();
       fs.writeFileSync(plan, JSON.stringify(modes));
-      if (mode === "eof-check") return process.stdout.end();
+      if (mode === "eof-check") return endStdout();
       if (mode === "early-init") return success("init");
       if (mode === "early-progress") {
         send({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "startup" } });
@@ -53,7 +68,7 @@ function localPi(marker) {
     }
     if (type === "set_auto_retry") {
       if (mode === "eof-init") {
-        return process.stdout.end(JSON.stringify({ type: "response", id: "init", success: true }));
+        return endStdout(JSON.stringify({ type: "response", id: "init", success: true }));
       }
       if (mode === "wrong-command") return send({ type: "response", command: "get_state", id: "init", success: true });
       success("init");
@@ -64,21 +79,21 @@ function localPi(marker) {
     fs.appendFileSync(calls, mode + "\n");
     // A lost output channel can leave Pi alive, waiting for another command.
     if (mode === "eof-draft") {
-      return process.stdout.end(JSON.stringify({
+      return endStdout(JSON.stringify({
         type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Unfinished draft" },
       }));
     }
     if (mode === "eof-error") {
-      return process.stdout.end(JSON.stringify({ type: "message_end", message: {
+      return endStdout(JSON.stringify({ type: "message_end", message: {
         role: "assistant", stopReason: "error", errorMessage: "429 too many requests",
       } }));
     }
     if (mode === "eof-answer" || mode === "eof-settled" || mode === "exit-settled") {
       send({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [text("Reply " + mode)] } });
-      if (mode === "eof-answer") return process.stdout.end();
+      if (mode === "eof-answer") return endStdout();
       const last = JSON.stringify({ type: "agent_settled" });
       if (mode === "exit-settled") return process.stdout.write(last, () => process.exit(0));
-      return process.stdout.end(last);
+      return endStdout(last);
     }
     if (mode === "late-text" || mode === "second-result") {
       send({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [text("completed")] } });

@@ -1029,7 +1029,7 @@ test("personal diagnostics distinguish a storage backlog, a read delay and a rec
   const { diagnose } = require("../deploy/lib/personal-diagnostics.cjs");
   const check = async (storage, other = {}) => {
     const report = await diagnose({
-      root, env, nodeReady: true, inspectPi, probeTailscale: () => null,
+      root, env, nodeReady: true, inspectPi, probeTailscale: () => null, probeFirewall: () => null,
       inspect: async () => ({ state: "ready", webReady: true, storage, ...other }),
     });
     return report.checks.filter(item => item.id === "storage");
@@ -1060,7 +1060,7 @@ test("personal diagnostics identify a temporary computer directory failure even 
   setup();
   const { diagnose } = require("../deploy/lib/personal-diagnostics.cjs");
   const probe = async unavailable => diagnose({
-    root, env, nodeReady: true, inspectPi, probeTailscale: () => null,
+    root, env, nodeReady: true, inspectPi, probeTailscale: () => null, probeFirewall: () => null,
     inspect: async () => ({ state: "ready", webReady: true, deviceListUnavailable: unavailable }),
   });
   const report = await probe(true);
@@ -1624,13 +1624,23 @@ test("the device archive avoids UI downloads on first run, preserves read-only p
   assert.equal(fs.readFileSync(late, "utf8"), "secondary");
 });
 
+function copyTree(src, dst) {
+  fs.mkdirSync(dst, { recursive: true });
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    const from = path.join(src, entry.name);
+    const to = path.join(dst, entry.name);
+    if (entry.isDirectory()) copyTree(from, to);
+    else fs.copyFileSync(from, to);
+  }
+}
+
 function overlayDeviceArchive(t) {
   const group = bundledFixture(t);
   const { root, web, setup, receipt, lib } = group;
   setup();
   const original = lib.inspectWeb(root).state.current;
   const incoming = path.join(root, "incoming");
-  fs.cpSync(path.join(root, "ui"), path.join(incoming, "ui"), { recursive: true });
+  copyTree(path.join(root, "ui"), path.join(incoming, "ui"));
   fs.writeFileSync(path.join(incoming, "ui/index.html"), "updated source");
   const next = path.join(incoming, "web");
   fs.mkdirSync(path.join(next, "assets"), { recursive: true });
@@ -1643,7 +1653,7 @@ function overlayDeviceArchive(t) {
   fs.writeFileSync(path.join(web, "operator-note.txt"), "keep this");
   // Extract over the existing directory, retaining old chunks and local files.
   for (const name of ["ui", "web"]) {
-    fs.cpSync(path.join(incoming, name), path.join(root, name), { recursive: true });
+    copyTree(path.join(incoming, name), path.join(root, name));
   }
   return { ...group, original, shipped };
 }
@@ -1830,7 +1840,7 @@ test("a source build can replace a missing recovery directory from its exact liv
   const build = path.join(root, "compiled");
   fs.renameSync(web, build);
   lib.prepareWeb(root, false, (dir, args) => {
-    if (args[0] === "run") fs.cpSync(build, args.at(-1), { recursive: true });
+    if (args[0] === "run") copyTree(build, args.at(-1));
     else run(dir, args);
   });
   const { state } = lib.inspectWeb(root);

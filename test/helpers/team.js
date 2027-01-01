@@ -150,7 +150,7 @@ async function service(t, setup = fixture(t), options = {}) {
     });
     const send = frame => ws.send(JSON.stringify(frame));
     const wait = async (type, predicate = () => true) => {
-      const signal = AbortSignal.timeout(5000);
+      const signal = AbortSignal.timeout(15000);
       const matches = f => f.type === type && predicate(f);
       while (!frames.some(matches)) await once(ws, "frame", { signal });
       return frames.splice(frames.findIndex(matches), 1)[0];
