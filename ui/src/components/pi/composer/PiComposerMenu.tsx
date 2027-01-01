@@ -213,23 +213,23 @@ export function PiSlashMenu({ variant, groups, activeKey, activeIndex, onActiveC
   const base = listId ?? auto
   const rowId = (key: string) => slashRowId(base, key)
   const self = activeHost === "self"
-  let index = 0
-  const row = (r: SlashGroup["rows"][number]) => {
-    const i = index++
-    return (
-      <PiMenuRow
-        key={r.key}
-        id={rowId(r.key)}
-        role="option"
-        aria-selected={r.key === first}
-        variant={variant}
-        name={r.name}
-        desc={r.desc}
-        highlighted={r.key === first}
-        {...rowHandlers(handlers, i)}
-      />
-    )
-  }
+  const groupOffsets = groups.reduce<number[]>((acc, _g, gi) => {
+    acc.push(gi === 0 ? 0 : acc[gi - 1]! + groups[gi - 1]!.rows.length)
+    return acc
+  }, [])
+  const row = (r: SlashGroup["rows"][number], i: number) => (
+    <PiMenuRow
+      key={r.key}
+      id={rowId(r.key)}
+      role="option"
+      aria-selected={r.key === first}
+      variant={variant}
+      name={r.name}
+      desc={r.desc}
+      highlighted={r.key === first}
+      {...rowHandlers(handlers, i)}
+    />
+  )
   return (
     <PiComposerMenu
       variant={variant}
@@ -245,12 +245,12 @@ export function PiSlashMenu({ variant, groups, activeKey, activeIndex, onActiveC
         <div role="option" aria-selected={false} aria-disabled className={cn("px-3 py-2", rowText(variant).sub, C_SECONDARY)}>{__piT("Unknown command")}</div>
       ) : groups.length === 1 && groups[0]!.title === "" ? (
         // Prefix-filtered results: flat list with no group headers
-        flat.map(row)
+        flat.map((r, i) => row(r, i))
       ) : (
         groups.map((g, gi) => (
           <div key={g.title} role="group" aria-label={g.title} className={cn("flex flex-col", gi > 0 && "mt-1")}>
             <GroupTitle variant={variant}>{g.title}</GroupTitle>
-            {g.rows.map(row)}
+            {g.rows.map((r, ri) => row(r, groupOffsets[gi]! + ri))}
           </div>
         ))
       )}
