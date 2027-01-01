@@ -1,6 +1,6 @@
 {
   "name": "pi-remote",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "private": true,
   "description": "Multi-device sync for the pi terminal: live mirroring and remote message injection (extension + dual-port relay server)",
   "type": "commonjs",

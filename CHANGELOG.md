@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here in reverse chronological order. Version numbers follow Semantic Versioning.
 
-## Unreleased
+## 3.0.1 — 2027-01-01
 
 ### Upgrade to 3.0
 
