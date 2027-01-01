@@ -8,6 +8,7 @@ import path from "node:path";
 import { once } from "node:events";
 import helper from "./helpers/attach-models.cjs";
 import commands from "../relay/commands.js";
+import modelAccess from "../deploy/lib/attach-model-access.cjs";
 
 const { fixture, read, write, secret, rejected } = helper;
 
@@ -241,4 +242,38 @@ test("the command bridge cannot bypass device revision or discovery permission c
   assert.match(shared, /<ProviderModelsFetchModal\b/);
   assert.match(shared, /kind: "models.import"/);
   assert.doesNotMatch(shared, /fetch_provider_models|upsert_provider_models|\bfetch\s*\(/);
+});
+
+test("built-in atlascloud preset resolves default baseUrl and ATLASCLOUD_API_KEY without leaking or forwarding to other origins", async t => {
+  const key = secret();
+  const granted = modelAccess.access("atlascloud", {}, undefined, { ATLASCLOUD_API_KEY: key });
+  assert.equal(granted.configured, true);
+  assert.equal(granted.canDiscover, true);
+  assert.equal(granted.target, "https://api.atlascloud.ai/v1");
+  assert.equal(granted.api, "openai-completions");
+  assert.equal(granted.source, "env");
+  assert.equal(granted.key, key);
+
+  const foreign = modelAccess.access("atlascloud", { baseUrl: "https://example.invalid/v1" }, undefined, { ATLASCLOUD_API_KEY: key });
+  assert.equal(foreign.configured, false);
+  assert.equal(foreign.canDiscover, false);
+
+  const c = fixture(t, { env: { ATLASCLOUD_API_KEY: key } });
+  write(c.models, { providers: { atlascloud: {} } });
+  const fromModels = (await c.providers()).providers.find(p => p.id === "atlascloud");
+  assert.ok(fromModels);
+  assert.equal(fromModels.configured, true);
+  assert.equal(fromModels.keySource, "env");
+  assert.equal(fromModels.canDiscover, true);
+  assert.equal(JSON.stringify(c.frames).includes(key), false);
+
+  const cAuth = fixture(t);
+  write(cAuth.auth, { atlascloud: { type: "api_key", key } });
+  const fromAuth = (await cAuth.providers()).providers.find(p => p.id === "atlascloud");
+  assert.ok(fromAuth);
+  assert.equal(fromAuth.configured, true);
+  assert.equal(fromAuth.keySource, "auth");
+  assert.equal(fromAuth.canDiscover, true);
+  assert.equal(fromAuth.baseUrl, "https://api.atlascloud.ai/v1");
+  assert.equal(JSON.stringify(cAuth.frames).includes(key), false);
 });
