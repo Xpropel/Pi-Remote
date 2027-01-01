@@ -26,9 +26,12 @@ const identity = { ...missing, fileRevision: rows[2].fileRevision, clearedAt: 0 
 const active = message => message.type === "room_list"
 const list = (viewer, params = {}) => viewer.call("sessions.list", { deviceId, ...params })
 
+const cleanupsByTest = new WeakMap()
+
 async function files(t) {
   const dir = await mkdtemp(join(tmpdir(), "pi-scope-"))
   const cleanups = []
+  cleanupsByTest.set(t, cleanups)
   t.after(async () => {
     while (cleanups.length) await cleanups.pop()()
     await rm(dir, { force: true, recursive: true })
@@ -39,7 +42,9 @@ async function files(t) {
 async function server(t, options) {
   const { defer, ...relayOptions } = options || {}
   const env = await openDataRelay(relayOptions)
-  if (defer) defer(env.close)
+  const stack = cleanupsByTest.get(t)
+  if (stack) stack.push(env.close)
+  else if (defer) defer(env.close)
   else t.after(env.close)
   const { index } = env.relay
   async function host(projects, id = deviceId, other = {}) {

@@ -8,7 +8,7 @@
  */
 const os = require("node:os");
 const net = require("node:net");
-const { execFileSync } = require("node:child_process");
+const { execFile, execFileSync } = require("node:child_process");
 
 /** RFC 6598 CGNAT range (100.64.0.0/10) used by Tailscale for IPv4 tailnet addresses. */
 function isTailscaleIpv4(address) {
@@ -110,6 +110,19 @@ function defaultExec(cmd, args, timeoutMs) {
   });
 }
 
+function defaultExecAsync(cmd, args, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, {
+      encoding: "utf8",
+      timeout: timeoutMs,
+      windowsHide: true,
+    }, (err, stdout) => {
+      if (err) return reject(err);
+      resolve(stdout);
+    });
+  });
+}
+
 /**
  * Read-only probe of local Tailscale state. Safe to call when Tailscale is not
  * installed (returns `{ installed: false, ... }` silently). Never modifies any
@@ -150,10 +163,50 @@ function probeTailscaleStatus({ port = 7002, execImpl = defaultExec, getInterfac
   return { installed, running, dnsName, ips, serveUrl, funnelEnabled };
 }
 
+/**
+ * Async variant of probeTailscaleStatus for async diagnostic flows so Windows
+ * Node 22 does not spawn nested SyncProcessRunner loops alongside active I/O.
+ */
+async function probeTailscaleStatusAsync({ port = 7002, execAsyncImpl = defaultExecAsync, getInterfaces = os.networkInterfaces, timeoutMs = 800 } = {}) {
+  const ifaceIps = tailscaleInterfaces(getInterfaces).map((item) => item.address);
+  let statusJson = null;
+  let installed = false;
+  try {
+    const out = await execAsyncImpl("tailscale", ["status", "--json"], timeoutMs);
+    installed = true;
+    statusJson = JSON.parse(String(out || "{}"));
+  } catch (err) {
+    if (err && err.code !== "ENOENT") installed = true;
+    return { installed, running: false, dnsName: "", ips: ifaceIps, serveUrl: "", funnelEnabled: false };
+  }
+  const running = statusJson?.BackendState === "Running";
+  const dnsName = typeof statusJson?.Self?.DNSName === "string"
+    ? statusJson.Self.DNSName.replace(/\.+$/, "").trim()
+    : "";
+  const statusIps = Array.isArray(statusJson?.Self?.TailscaleIPs)
+    ? statusJson.Self.TailscaleIPs.filter(isTailscaleIpv4)
+    : [];
+  const ips = [...new Set([...statusIps, ...ifaceIps])];
+  let serveUrl = "";
+  let funnelEnabled = false;
+  if (running) {
+    try {
+      const serveOut = await execAsyncImpl("tailscale", ["serve", "status", "--json"], timeoutMs);
+      const parsed = parseTailscaleServeStatus(JSON.parse(String(serveOut || "{}")), port);
+      serveUrl = parsed.serveUrl;
+      funnelEnabled = parsed.funnelEnabled;
+    } catch {
+      // Older Tailscale versions or unconfigured serve return non-zero / empty output.
+    }
+  }
+  return { installed, running, dnsName, ips, serveUrl, funnelEnabled };
+}
+
 module.exports = {
   isTailscaleIpv4,
   tailscaleInterfaces,
   pickTailscaleIp,
   parseTailscaleServeStatus,
   probeTailscaleStatus,
+  probeTailscaleStatusAsync,
 };

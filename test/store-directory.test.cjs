@@ -97,6 +97,7 @@ test("roster, archive, and first opens reuse names and recheck each selected fil
 
 test("a new migration, first append or segment is discovered after a warmed lookup", async t => {
   const { store, dir, file, check } = open(t);
+  const nextFsTick = () => process.platform === "win32" ? new Promise(resolve => setTimeout(resolve, 30)) : Promise.resolve();
   const id = "work.0";
   const rev = "abbacedde123";
   store.bindTranscript(id, target);
@@ -104,6 +105,7 @@ test("a new migration, first append or segment is discovered after a warmed look
   const ok = await check(id);
   assert.equal(ok(id), true);
   const old = fs.statSync(dir);
+  await nextFsTick();
   const stage = join(dir, `.migrate!${id}!${rev}!new.tmp`);
   const retired = join(dir, `.migrate!${id}!${rev}!0001.jsonl.tmp`);
   const partial = join(dir, `.append!${id}!${rev}.tmp`);
@@ -116,8 +118,10 @@ test("a new migration, first append or segment is discovered after a warmed look
   assert.deepEqual(store.encInfo(id), keyMeta("kept"));
   for (const f of [retired, stage, partial, page]) assert.ok(!fs.existsSync(f));
   assert.equal(fs.readFileSync(file(id, "0001.jsonl"), "utf8"), meta("kept"));
+  await nextFsTick();
   fs.unlinkSync(file(id, "0001.jsonl"));
   assert.equal(store.encInfo(id), null);
+  await nextFsTick();
   fs.writeFileSync(file(id, "0002.jsonl"), meta("new"));
   assert.deepEqual(store.encInfo(id), keyMeta("new"));
   assert.equal((await check(id))(id), false);

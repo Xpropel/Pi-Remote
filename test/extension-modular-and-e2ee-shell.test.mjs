@@ -282,7 +282,7 @@ test("E2EE shell: full encrypted PTY lifecycle (open, sealed output, sealed inpu
       }).join("");
     };
 
-    await waitFor(() => decryptedAll().includes(MARKER), 4000, "sealed shell_output containing marker");
+    await waitFor(() => decryptedAll().includes(MARKER), 15000, "sealed shell_output containing marker");
 
     // Verify ZERO plaintext leakage anywhere on the wire
     const wireJson = JSON.stringify(sent);

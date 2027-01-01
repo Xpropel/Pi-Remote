@@ -1640,8 +1640,13 @@ test("a damaged profile marker cannot silently reassign a transcript root or lea
 
 test("an unavailable session index cannot resurrect an erased timer or silently erase a live one", async t => {
   const dataDir = tmpDir();
-  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  let activeRelay = null;
+  t.after(async () => {
+    await activeRelay?.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
   const initial = await boot({ dataDir });
+  activeRelay = initial;
   const deviceId = "device";
   const ids = ["deleted", "kept"];
   const accountId = "admin";
@@ -1659,6 +1664,7 @@ test("an unavailable session index cannot resurrect an erased timer or silently 
   }
   assert(initial.index.forgetSession(accountId, deviceId, "deleted"));
   await initial.close();
+  activeRelay = null;
   const raw = fs.readFileSync(table);
   const read = fs.lstatSync;
   const blocked = t.mock.method(fs, "lstatSync", (name, ...args) => {
@@ -1666,7 +1672,7 @@ test("an unavailable session index cannot resurrect an erased timer or silently 
     return read(name, ...args);
   });
   const relay = await boot({ dataDir });
-  t.after(() => relay.close());
+  activeRelay = relay;
   assert(relay.schedule.store.readPending);
   assert(relay.inbox.readPending);
   relay.schedule.tick();

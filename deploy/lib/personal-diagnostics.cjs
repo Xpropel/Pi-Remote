@@ -396,13 +396,30 @@ async function checkPorts(add, root, pair, window, inspect) {
   }
 }
 
+/** @returns {Promise<{hasPublicProfile: boolean} | null>} */
+function probeWindowsFirewall() {
+  if (process.platform !== "win32") return Promise.resolve(null);
+  const { execFile } = require("node:child_process");
+  return new Promise(resolve => {
+    execFile(
+      "powershell",
+      ["-NoProfile", "-NonInteractive", "-Command", "Get-NetConnectionProfile | Where-Object { $_.InterfaceAlias -notmatch 'Tailscale' } | Select-Object -ExpandProperty NetworkCategory"],
+      { encoding: "utf8", timeout: 2500, windowsHide: true },
+      (err, stdout) => {
+        if (err) return resolve(null);
+        resolve({ hasPublicProfile: /\bPublic\b/i.test(String(stdout || "")) });
+      },
+    );
+  });
+}
+
 /**
  * @param {{
  *   root: string, env: NodeJS.ProcessEnv, nodeReady: boolean,
  *   inspectPi?: (env: NodeJS.ProcessEnv) => string,
  *   inspect?: typeof inspectRelay, getInterfaces?: typeof import("node:os").networkInterfaces,
- *   probeTailscale?: (args: {port: number}) => {running?: boolean, funnelEnabled?: boolean, serveUrl?: string, ips?: string[]} | null,
- *   probeFirewall?: () => {hasPublicProfile: boolean} | null
+ *   probeTailscale?: (args: {port: number}) => {running?: boolean, funnelEnabled?: boolean, serveUrl?: string, ips?: string[]} | null | Promise<{running?: boolean, funnelEnabled?: boolean, serveUrl?: string, ips?: string[]} | null>,
+ *   probeFirewall?: () => {hasPublicProfile: boolean} | null | Promise<{hasPublicProfile: boolean} | null>
  * }} options
  */
 async function diagnose({ root, env, inspectPi, inspect = inspectRelay, getInterfaces, probeTailscale, probeFirewall, nodeReady }) {
@@ -436,12 +453,8 @@ async function diagnose({ root, env, inspectPi, inspect = inspectRelay, getInter
   await checkPorts(add, root, pair, state, inspect);
   try {
     const fw = typeof probeFirewall === "function"
-      ? probeFirewall()
-      : (process.platform === "win32" ? (() => {
-          const { execFileSync } = require("node:child_process");
-          const out = execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", "Get-NetConnectionProfile | Where-Object { $_.InterfaceAlias -notmatch 'Tailscale' } | Select-Object -ExpandProperty NetworkCategory"], { encoding: "utf8", timeout: 1500, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
-          return { hasPublicProfile: /\bPublic\b/i.test(String(out || "")) };
-        })() : null);
+      ? await probeFirewall()
+      : await probeWindowsFirewall();
     if (fw && fw.hasPublicProfile) {
       add("firewall", "warn", "public_profile", "A non-Tailscale network adapter uses the Windows Public firewall profile, which blocks inbound LAN/IPv6 connections.",
         "Prefer Tailscale for private access rather than changing shared/campus Wi-Fi to Private.");
@@ -458,8 +471,8 @@ async function diagnose({ root, env, inspectPi, inspect = inspectRelay, getInter
     }
     try {
       const ts = typeof probeTailscale === "function"
-        ? probeTailscale({ port: pair.config.viewerPort })
-        : require("../../relay/tailscale").probeTailscaleStatus({ port: pair.config.viewerPort, getInterfaces });
+        ? await probeTailscale({ port: pair.config.viewerPort })
+        : await require("../../relay/tailscale").probeTailscaleStatusAsync({ port: pair.config.viewerPort, getInterfaces });
       if (ts && ts.running) {
         if (ts.funnelEnabled) {
           add("tailscale", "warn", "funnel_enabled", "Tailscale Funnel is enabled on the viewer port, exposing it beyond your private tailnet.",

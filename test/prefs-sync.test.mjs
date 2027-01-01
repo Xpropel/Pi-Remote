@@ -383,17 +383,18 @@ test("prefs_set token bucket: refills after pause and resumes normal arbitration
   t.after(() => a.c.close())
 
   const subsetFor = (i) => ({ theme: "sea", chrome: "codex", font: "inter", size: 10 + (i % 23), mono: "system" })
-  // Drain the burst capacity (10) plus a couple more: at least one rejection.
-  for (let i = 0; i < 12; i++) a.c.send({ type: "prefs_set", id: "drain-" + i, subset: subsetFor(i) })
+  // Drain the burst capacity (10) well past any per-write fsync refill on slow disks.
+  const DRAIN = 30
+  for (let i = 0; i < DRAIN; i++) a.c.send({ type: "prefs_set", id: "drain-" + i, subset: subsetFor(i) })
   const saved = () => a.c.frames.filter((f) => f.type === "prefs_saved")
   const limited = () => a.c.frames.filter((f) => f.type === "error" && f.code === "rate_limited")
-  await until(() => saved().length + limited().length >= 12, 8000, "drain responses")
+  await until(() => saved().length + limited().length >= DRAIN, 8000, "drain responses")
   assert.ok(limited().length >= 1, "exhausted burst triggers rate_limited")
   const lastRev = saved()[saved().length - 1].rev
 
   // 5 tokens/second: a 1.2 s pause refills ~6 tokens, well past one send.
   await sleep(1200)
-  a.c.send({ type: "prefs_set", id: "after-pause", subset: subsetFor(12) })
+  a.c.send({ type: "prefs_set", id: "after-pause", subset: subsetFor(DRAIN) })
   const recovered = await a.c.type("prefs_saved", (f) => f.rev === lastRev + 1)
   assert.equal(recovered.rev, lastRev + 1, "after refill, prefs_set resumes monotonic rev updates")
 })

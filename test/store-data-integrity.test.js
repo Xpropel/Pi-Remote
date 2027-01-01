@@ -923,8 +923,13 @@ test("aggregate cache: unsupported directory fsync (Windows EPERM/ENOTSUP) still
 
 test("a missing range in a truncated sync keeps the full JSONL and its revision across restart", async t => {
   const dir = tmpDir();
-  t.after(() => fs.rmSync(dir, { force: true, recursive: true }));
+  let activeStore = null;
+  t.after(async () => {
+    await activeStore?.close();
+    fs.rmSync(dir, { force: true, recursive: true });
+  });
   const db = new RoomStore(dir, FAST);
+  activeStore = db;
   const records = Array.from({ length: 16 }, (_, i) => user("original " + i, i + 1));
   db.seedOrMerge("important", records);
   db.flushAll();
@@ -941,8 +946,9 @@ test("a missing range in a truncated sync keeps the full JSONL and its revision 
     assert.deepEqual(fs.readFileSync(file), bytes);
   }
   await db.close();
+  activeStore = null;
   const reopened = new RoomStore(dir, FAST);
-  t.after(() => reopened.close());
+  activeStore = reopened;
   assert.equal(reopened.info("important").rev, before.rev);
   assert.deepEqual(reopened.snapshot("important", LIMITS).items.map(item => JSON.parse(item)), records);
   const merged = reopened.seedOrMerge("important", [...records.slice(-4), user("next", 17)], { truncated: true });

@@ -127,7 +127,7 @@ function dataCommand(args) {
   return args.some(value => /^--(?:backup|verify-backup|restore-backup|check-history)(?:=|$)/.test(value));
 }
 
-function configure({ root = ROOT, env = process.env, args = [], write = console.log, run = runNpm, inspectPi, getInterfaces } = {}) {
+function configure({ root = ROOT, env = process.env, args = [], write = console.log, run = runNpm, inspectPi, getInterfaces, inspect, probeTailscale, probeFirewall } = {}) {
   if (args.includes("--help")) return write(HELP);
   if (args.includes("--diagnose")) {
     if (args.length !== 1 && !(args.length === 2 && args.includes("--json"))) {
@@ -136,7 +136,16 @@ function configure({ root = ROOT, env = process.env, args = [], write = console.
       throw error;
     }
     const { diagnose, present } = require("./lib/personal-diagnostics.cjs");
-    return diagnose({ root: path.resolve(root), env, inspectPi, getInterfaces, nodeReady: readyNode(process.versions.node) }).then(report => {
+    return diagnose({
+      root: path.resolve(root),
+      env,
+      inspectPi,
+      getInterfaces,
+      ...(inspect ? { inspect } : {}),
+      ...(probeTailscale ? { probeTailscale } : {}),
+      ...(probeFirewall ? { probeFirewall } : {}),
+      nodeReady: readyNode(process.versions.node),
+    }).then(report => {
       present(report, args.includes("--json"), write);
       return report;
     });

@@ -11,7 +11,7 @@ const { kitProtocol, extension } = require("./helpers/device-kit.cjs");
 const inspectPi = () => "1.10.0";
 
 function fixture(t, folder = "") {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi personal 一-"));
+  const base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "pi personal 一-")));
   const root = path.join(base, folder);
   if (folder) fs.mkdirSync(root);
   const agent = path.join(root, "profile");
@@ -57,7 +57,7 @@ function fixture(t, folder = "") {
       if (name === "ws") fs.writeFileSync(path.join(at, "index.js"), "module.exports = { WebSocket: class {}, WebSocketServer: class {} }");
     }
   };
-  return { root, env, agent, commands, logs, run, setup: (args = []) => configure({ root, env, args, run, inspectPi, write: line => logs.push(line) }) };
+  return { root, env, agent, commands, logs, run, setup: (args = []) => configure({ root, env, args, run, inspectPi, inspect: async () => ({ state: "offline" }), probeTailscale: () => null, probeFirewall: () => null, write: line => logs.push(line) }) };
 }
 
 test("personal bootstrap pairs the right files without exposing the three tokens or rebuilding on a second run", t => {
@@ -1088,6 +1088,7 @@ test("personal diagnostics collect separate failures without copying user values
   const json = [];
   const report = await configure({
     root, env, run, args: ["--json", "--diagnose"], write: line => json.push(line),
+    inspect: async () => ({ state: "offline" }), probeTailscale: () => null, probeFirewall: () => null,
     inspectPi() { throw new Error(secret); },
   });
   assert.deepEqual(JSON.parse(json[0]), report);
@@ -1397,7 +1398,7 @@ test("all checks use the same file-selected Pi, without forwarding project secre
     return "1.9.1";
   };
   for (const args of [["--plan"], ["--check"], ["--diagnose", "--json"]]) {
-    const result = await configure({ root, env, run, inspectPi: inspect, args, write: () => {} });
+    const result = await configure({ root, env, run, inspectPi: inspect, inspect: async () => ({ state: "offline" }), probeTailscale: () => null, probeFirewall: () => null, args, write: () => {} });
     if (result) assert.equal(result.checks.find(c => c.id === "pi").status, "ok");
   }
   assert.equal(count, 3);
