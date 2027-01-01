@@ -1545,6 +1545,7 @@ test("multi-account isolation: key/token auth, rooms, receipts, schedules (prime
   });
   seed.applyManifest("bob", "dev-bob-tok", { full: true, updatedAt: 10, sessions: [{ id: "bob-old", name: "Bob Secret", cwd: "/bob", updatedAt: 10 }] });
   seed.applyManifest("admin", "dev-admin", { full: true, updatedAt: 10, sessions: [{ id: "admin-old", name: "Admin Session", cwd: "/admin", updatedAt: 10 }] });
+  seed.release();
 
   // Pre-seed schedules for both accounts to verify scheduleStore.primeAll() restores both isolated.
   const { ScheduleStore } = require("../relay/scheduleStore.js");

@@ -28,13 +28,19 @@ const list = (viewer, params = {}) => viewer.call("sessions.list", { deviceId, .
 
 async function files(t) {
   const dir = await mkdtemp(join(tmpdir(), "pi-scope-"))
-  t.after(() => rm(dir, { force: true, recursive: true }))
-  return { dataDir: join(dir, "rooms"), accountsDir: join(dir, "accounts"), persistTranscripts: true }
+  const cleanups = []
+  t.after(async () => {
+    while (cleanups.length) await cleanups.pop()()
+    await rm(dir, { force: true, recursive: true })
+  })
+  return { dataDir: join(dir, "rooms"), accountsDir: join(dir, "accounts"), persistTranscripts: true, defer: fn => cleanups.push(fn) }
 }
 
 async function server(t, options) {
-  const env = await openDataRelay(options)
-  t.after(env.close)
+  const { defer, ...relayOptions } = options || {}
+  const env = await openDataRelay(relayOptions)
+  if (defer) defer(env.close)
+  else t.after(env.close)
   const { index } = env.relay
   async function host(projects, id = deviceId, other = {}) {
     const sessionAccess = projects ? "projects" : "all"
@@ -684,7 +690,11 @@ function sources(project = "", source = null, root = "a".repeat(64)) {
   return { root, overrides: project ? [{ project: hash("sha256", project), source }] : [] }
 }
 
-function reportSources(pc, sessionSources, projects = folders, sessionAccess = "projects") {
+async function reportSources(pc, sessionSources, projects = folders, sessionAccess = "projects") {
+  await new Promise(resolve => setImmediate(resolve))
+  const pong = once(pc.socket, "pong")
+  pc.socket.ping()
+  await pong
   pc.messages.length = 0
   pc.send({ type: "device_register", device: {
     id: deviceId, sessionAccess, projects, platform: "linux", name: "private computer",

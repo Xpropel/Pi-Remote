@@ -1430,7 +1430,7 @@ test("attach liveness: ping/pong/message refresh lastSeen; timer late by >30s wa
 
 /** Temp session root directory: overrides PI_CODING_AGENT_SESSION_DIR and restores it after the test. */
 function tmpSessionRoot(t) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-attach-sessions-"));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "pi-attach-sessions-")));
   const prev = process.env.PI_CODING_AGENT_SESSION_DIR;
   process.env.PI_CODING_AGENT_SESSION_DIR = root;
   t.after(() => {

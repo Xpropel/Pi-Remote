@@ -133,7 +133,14 @@ async function workerSetup(t, modes) {
   fs.writeFileSync(path.join(pkg, "cli.cjs"), "(" + localPi.toString() + ")(" + JSON.stringify(ready) + ")");
   fs.writeFileSync(path.join(pkg, "plan"), JSON.stringify(modes));
   const args = [path.resolve(__dirname, "../deploy/team.cjs"), "host", "--host-dir", dir, "--model", "fixture/local"];
-  const env = { HOME: f.root, USERPROFILE: f.root, PATH: f.root, PNPM_HOME: f.root, PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1" };
+  const env = {
+    HOME: f.root, USERPROFILE: f.root, PATH: f.root, PNPM_HOME: f.root,
+    PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1",
+    ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+    ...(process.env.WINDIR ? { WINDIR: process.env.WINDIR } : {}),
+    ...(process.env.ComSpec ? { ComSpec: process.env.ComSpec } : {}),
+    ...(process.env.PATHEXT ? { PATHEXT: process.env.PATHEXT } : {}),
+  };
   return { f, dir, pkg, project, args, env };
 }
 

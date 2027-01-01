@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, mkdtempSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
 import { spawnSync } from "node:child_process"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
@@ -19,7 +19,7 @@ function main() {
   const flags = args.filter(arg => arg !== "--built-web")
   // Scope every child fixture to one disposable tree, even when the web
   // bundle is prebuilt. Keep the prefix short for Unix socket paths.
-  const scratch = mkdtempSync(join(tmpdir(), "pr-"))
+  const scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "pr-")))
   const env = { ...process.env, PI_GALLERY: "0", TMPDIR: scratch, TEMP: scratch, TMP: scratch }
   const ui = join(root, "ui")
   try {
@@ -40,8 +40,9 @@ function main() {
     }
     // Measure store responsiveness before unrelated compilers, browsers
     // or database workers can compete with the heartbeat probe.
+    const testFlags = flags.some(arg => arg.startsWith("--test-timeout")) ? flags : ["--test-timeout=120000", ...flags]
     for (const files of [...plan.isolated.map(file => [file]), ...batches(plan.parallel)]) {
-      const status = run(root, ["--test", ...flags, ...files], env)
+      const status = run(root, ["--test", ...testFlags, ...files], env)
       if (status) return status
     }
     return 0

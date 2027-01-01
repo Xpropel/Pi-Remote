@@ -541,9 +541,11 @@ test("UTF-8: failed append trim reserves the pinned metadata line and all JSONL 
 
 test("a rejected prewarm releases waiters and leaves on-demand storage usable", async t => {
   const dir = tmpDir();
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const store = new RoomStore(dir, FAST);
-  t.after(() => store.close());
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
   const attempt = t.mock.method(store, "_prewarmAll", async () => { throw new Error("volume unavailable"); });
   await Promise.all([store.prewarmReady(), store.prewarmReady()]);
   assert.equal(attempt.mock.callCount(), 1);

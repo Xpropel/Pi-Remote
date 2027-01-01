@@ -145,7 +145,7 @@ test("a pinned workspace keeps its search results when a Pi header uses a traili
   ctl.sessionAccess = "projects";
   const project = path.join(path.dirname(folder), encodeCwdDir(cwd, ctl.platform));
   write("wanted", [message("one", "Search target")], project, cwd + path.sep);
-  write("outside", [message("two", "Search private")], project, cwd + "-other" + path.sep);
+  write("outside", [message("two", "Search outside-secret-marker")], project, cwd + "-other" + path.sep);
   await ctl.publishLibrary();
   assert.deepEqual(candidates().map(f => f.id), ["wanted"]);
   assert.equal(ctl.publishedSessions.get("wanted").row.cwd, cwd);
@@ -153,7 +153,7 @@ test("a pinned workspace keeps its search results when a Pi header uses a traili
   assert.equal(data.skippedFiles + data.partialFiles, 0);
   assert.deepEqual(data.results.map(row => row.id), ["wanted"]);
   assert.equal(data.results[0].cwd, cwd);
-  assert.ok(!JSON.stringify(data).includes("private"));
+  assert.ok(!JSON.stringify(data).includes("outside-secret-marker"));
 });
 
 test("one device search finds messages without an online room and ignores titles, tools, attachments and private fields", async t => {

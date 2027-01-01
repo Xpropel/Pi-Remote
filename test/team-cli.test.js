@@ -505,9 +505,10 @@ test("local confirmation never publishes different bytes or follows a changed fi
   assert.throws(() => collect(root, ["Readme.md"]), { code: "file_type" });
   fs.unlinkSync(path.join(root, "second.md"));
   const open = fs.openSync;
+  const realSource = fs.realpathSync(source);
   let swapped = false;
   const mock = t.mock.method(fs, "openSync", (file, ...rest) => {
-    if (file === source && !swapped) {
+    if ((file === source || file === realSource) && !swapped) {
       swapped = true;
       fs.renameSync(source, path.join(root, "prior.md"));
       fs.writeFileSync(source, "Other bytes");

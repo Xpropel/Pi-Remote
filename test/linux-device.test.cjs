@@ -815,7 +815,7 @@ test("push.sh: rejects placeholder server, bad username, root, and bad dir befor
   assert.notEqual(r.status, 0);
 });
 
-test("push.sh full flow (fake ssh runs server script locally): ships kit without .env, preserves & tightens existing .env, installs deps, syncs extension, runs doctor", { skip: process.platform === "win32" }, (t) => {
+test("push.sh full flow (fake ssh runs server script locally): ships kit without .env, preserves & tightens existing .env, installs deps, syncs extension, runs doctor", { skip: process.platform !== "linux" }, (t) => {
   const me = os.userInfo().username;
   if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(me) || me === "root") return t.skip("local username unsuitable as device user: " + me);
   const box = pushSandbox(t, { live: true });
@@ -867,7 +867,7 @@ test("push.sh full flow (fake ssh runs server script locally): ships kit without
 
 for (const priorKind of ["standalone", "managed"]) {
   test("push.sh preserves " + priorKind + " edits and recovers a stopped install without running the previous installer", {
-    skip: process.platform === "win32",
+    skip: process.platform !== "linux",
   }, t => {
     const me = os.userInfo().username;
     if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(me) || me === "root") return t.skip("needs a regular local account");

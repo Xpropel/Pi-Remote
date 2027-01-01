@@ -285,7 +285,7 @@ upload=\$(mktemp -d "\$HOME/.pi-remote-upload.XXXXXXXXXX")
 trap 'rm -rf -- "\$upload"' EXIT
 head -c $runner_length >"\$upload/install"
 head -c $archive_length >"\$upload/kit"
-(cd "\$upload" && printf '%s  %s\\n' $runner_hash install $archive_hash kit | sha256sum --status -c -) ||
+(cd "\$upload" && printf '%s  %s\\n' $runner_hash install $archive_hash kit | sha256sum -c - >/dev/null 2>&1) ||
   { echo 'FAIL checksum'; exit 1; }
 bash "\$upload/install" '$user' '$dir' '$allow_root' '$action' <"\$upload/kit"
 BOOTSTRAP

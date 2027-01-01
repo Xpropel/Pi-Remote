@@ -306,7 +306,7 @@ test("cleanup waits for the complete original journal if a partial rewrite is in
 });
 
 function removalFixture(t) {
-  const root = fixture(t);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-session-integrity-"));
   const accounts = path.join(root, "accounts"), data = path.join(root, "rooms");
   const accountId = "personal", deviceId = "desk";
   const commits = [], frames = [];
@@ -319,7 +319,10 @@ function removalFixture(t) {
   const index = { forgetSessions(_account, _device, ids) { commits.push([...ids]); return true; } };
   const store = new RoomStore(data, { prewarm: false });
   const request = { accountId, deviceId, store, index, rooms, devices: new Map(), config: {} };
-  t.after(() => request.store.close());
+  t.after(async () => {
+    await request.store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
   const drop = (ids, recovering = false) => purgeSessions({ ...request, ids, recovering });
   const restart = async () => {
     await request.store.close();

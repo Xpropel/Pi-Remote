@@ -370,8 +370,8 @@ test("an activation rescan explicitly retires a removed project file from the co
   ctl.deviceKeys = {};
   ctl.sessionAccess = "projects";
   const root = path.join(path.dirname(folder), encodeCwdDir(cwd, ctl.platform));
-  const removed = save("gone", "private", root);
-  const survivor = save("kept", "private", root);
+  const removed = save("gone", "secret-body-marker", root);
+  const survivor = save("kept", "secret-body-marker", root);
   socket.acknowledge = false;
   const initial = ctl.publishLibrary();
   await waitFor(() => frames.length === 1);
@@ -388,7 +388,7 @@ test("an activation rescan explicitly retires a removed project file from the co
   assert.equal(ctl.publishedSessions.has("gone"), false);
   assert.deepEqual(frames.flatMap(frame => frame.removed ?? []), ["gone"]);
   assert.equal(ctl.lockedListing, null);
-  assert.ok(!JSON.stringify(frames).includes("private"));
+  assert.ok(!JSON.stringify(frames).includes("secret-body-marker"));
 });
 
 test("locked metadata cannot serve previews or retire a session restored under a different filename", async t => {

@@ -971,7 +971,7 @@ test("get_file: blocks .., absolute, and symlink escapes; rejects directories, b
   fs.writeFileSync(path.join(dir, "sub", "ok.txt"), "ok", "utf8")
   fs.writeFileSync(path.join(dir, "blob.bin"), Buffer.from([0, 1, 2, 3]))
   fs.writeFileSync(path.join(dir, "bad.txt"), Buffer.from([0xff, 0xfe, 0xfd]))
-  fs.writeFileSync(path.join(dir, "nul.txt"), Buffer.from("a\0b", "utf8"))
+  fs.writeFileSync(path.join(dir, "nul-byte.txt"), Buffer.from("a\0b", "utf8"))
   const b = bridgeAt(dir)
 
   await assert.rejects(b.executeCommand("get_file", { path: "../" + path.basename(outside) }), (e) => e.code === "cwd_not_allowed")
@@ -992,7 +992,7 @@ test("get_file: blocks .., absolute, and symlink escapes; rejects directories, b
   await assert.rejects(b.executeCommand("get_file", { path: "sub" }), (e) => e.code === "unsupported")
   await assert.rejects(b.executeCommand("get_file", { path: "blob.bin" }), (e) => e.code === "unsupported")
   await assert.rejects(b.executeCommand("get_file", { path: "bad.txt" }), (e) => e.code === "unsupported")
-  await assert.rejects(b.executeCommand("get_file", { path: "nul.txt" }), (e) => e.code === "unsupported")
+  await assert.rejects(b.executeCommand("get_file", { path: "nul-byte.txt" }), (e) => e.code === "unsupported")
   await assert.rejects(b.executeCommand("get_file", { path: "missing.txt" }), (e) => e.code === "not_found")
   await assert.rejects(b.executeCommand("get_file", {}), (e) => e.code === "bad_args")
   await assert.rejects(b.executeCommand("get_file", { path: 42 }), (e) => e.code === "bad_args")
@@ -2274,32 +2274,50 @@ test("get_available_models: only runtime choices with thinking levels are projec
 })
 
 test("get_available_models: paired defaultProvider/defaultModel in settings surface as top-level defaultModel", async () => {
-  const b = new ext.Bridge()
-  const only = { id: "m-full", name: "Full", provider: "p1", reasoning: true, contextWindow: 1000 }
-  b.ctx = { modelRegistry: { getAll: () => [only], getAvailable: () => [only] } }
-  b.pi = { getSettings: () => ({ defaultProvider: "p1", defaultModel: "m-full" }) }
-  const res = await b.executeCommand("get_available_models")
-  assert.deepEqual(res.defaultModel, { provider: "p1", id: "m-full" })
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-remote-getmodels-"))
+  const previous = process.env.PI_CODING_AGENT_DIR
+  process.env.PI_CODING_AGENT_DIR = dir
+  try {
+    const b = new ext.Bridge()
+    const only = { id: "m-full", name: "Full", provider: "p1", reasoning: true, contextWindow: 1000 }
+    b.ctx = { modelRegistry: { getAll: () => [only], getAvailable: () => [only] } }
+    b.pi = { getSettings: () => ({ defaultProvider: "p1", defaultModel: "m-full" }) }
+    const res = await b.executeCommand("get_available_models")
+    assert.deepEqual(res.defaultModel, { provider: "p1", id: "m-full" })
+  } finally {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR
+    else process.env.PI_CODING_AGENT_DIR = previous
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test("get_available_models: defaultModel is omitted when the pair is incomplete or unreadable, never filled from the session model", async () => {
-  const only = { id: "m-full", name: "Full", provider: "p1", reasoning: true, contextWindow: 1000 }
-  const setups = [
-    { getSettings: () => ({}) },
-    { getSettings: () => ({ defaultProvider: "p1" }) },
-    { getSettings: () => ({ defaultModel: "m-full" }) },
-    { getSettings: () => ({ defaultProvider: "  ", defaultModel: "m-full" }) },
-    {}, // pi without getSettings at all
-  ]
-  for (const pi of setups) {
-    const b = new ext.Bridge()
-    b.ctx = {
-      model: { provider: "session-provider", id: "session-model" },
-      modelRegistry: { getAll: () => [only], getAvailable: () => [only] },
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-remote-getmodels-"))
+  const previous = process.env.PI_CODING_AGENT_DIR
+  process.env.PI_CODING_AGENT_DIR = dir
+  try {
+    const only = { id: "m-full", name: "Full", provider: "p1", reasoning: true, contextWindow: 1000 }
+    const setups = [
+      { getSettings: () => ({}) },
+      { getSettings: () => ({ defaultProvider: "p1" }) },
+      { getSettings: () => ({ defaultModel: "m-full" }) },
+      { getSettings: () => ({ defaultProvider: "  ", defaultModel: "m-full" }) },
+      {}, // pi without getSettings at all
+    ]
+    for (const pi of setups) {
+      const b = new ext.Bridge()
+      b.ctx = {
+        model: { provider: "session-provider", id: "session-model" },
+        modelRegistry: { getAll: () => [only], getAvailable: () => [only] },
+      }
+      b.pi = pi
+      const res = await b.executeCommand("get_available_models")
+      assert.equal("defaultModel" in res, false, JSON.stringify(Object.keys(pi)))
     }
-    b.pi = pi
-    const res = await b.executeCommand("get_available_models")
-    assert.equal("defaultModel" in res, false, JSON.stringify(Object.keys(pi)))
+  } finally {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR
+    else process.env.PI_CODING_AGENT_DIR = previous
+    fs.rmSync(dir, { recursive: true, force: true })
   }
 })
 

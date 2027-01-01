@@ -2389,7 +2389,7 @@ test("reconnecting after a clock correction replays receipts without exposing th
 });
 
 test("switching by id refuses a duplicate and a renamed file with another header", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-switch-id-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "pi-switch-id-")));
   try {
     const file = path.join(dir, "123_my_session.jsonl");
     const copy = path.join(dir, "456_my_session.jsonl");

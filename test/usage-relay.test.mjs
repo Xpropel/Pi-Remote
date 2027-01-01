@@ -24,13 +24,17 @@ async function sync(client) {
 
 function dirs(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "usage-service-"))
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  return { root, accountsDir: path.join(root, "accounts") }
+  const cleanups = []
+  t.after(async () => {
+    while (cleanups.length) await cleanups.pop()()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  return { root, accountsDir: path.join(root, "accounts"), defer: fn => cleanups.push(fn) }
 }
 
-async function setup(t, { root, accountsDir } = dirs(t)) {
+async function setup(t, { root, accountsDir, defer } = dirs(t)) {
   const harness = await openDataRelay({ accountsDir })
-  t.after(harness.close)
+  defer(harness.close)
   const { connect } = harness
   const register = async (id = deviceId) => {
     const host = await connect([], "local")
@@ -150,7 +154,7 @@ test("partial data is visible but cannot replace a complete offline cache across
   assert.deepEqual(fallback.snapshot, original)
   await close()
   const restarted = await openDataRelay({ accountsDir: local.accountsDir })
-  t.after(restarted.close)
+  local.defer(restarted.close)
   const later = await restarted.connect()
   const offline = await later.call("usage.get", target)
   assert.equal(offline.stale, true)
@@ -370,7 +374,7 @@ test("a completed report with earlier activity supports conditional reads and su
   assert.deepEqual((await forced).snapshot, partial)
   await close()
   const restarted = await openDataRelay({ accountsDir: local.accountsDir })
-  t.after(restarted.close)
+  local.defer(restarted.close)
   const later = await restarted.connect()
   const offline = await later.call("usage.get", target)
   assert.ok(offline.stale)

@@ -22,11 +22,11 @@ async function barrier(source) {
   await pong
 }
 
-async function setup(t, options, capabilities = caps) {
+async function setup(t, options, capabilities = caps, device = {}) {
   const { relay, close, connect } = await openDataRelay(options)
   t.after(close)
   const source = await connect(capabilities, "local")
-  source.send({ type: "device_register", device: { sessionAccess: "all", id: "pc", name: "Workstation", platform: process.platform } })
+  source.send({ type: "device_register", device: { sessionAccess: "all", id: "pc", name: "Workstation", platform: process.platform, ...device } })
   await barrier(source)
   const index = relay.index
   const read = () => index.listSessions("admin", "pc", { limit: 1000 }).sessions.map(s => s.id).sort()
@@ -273,8 +273,7 @@ test("single-page observations require explicit coverage, revision and deletion 
 })
 
 test("only verified custom-project rows restore a removed file outside the primary root", async t => {
-  const { source, read, relay, seed, write } = await setup(t)
-  source.send({ type: "device_register", device: { sessionAccess: "all", id: "pc", name: "Workstation", platform: "linux", projects: ["/work/demo"] } })
+  const { read, relay, seed, write } = await setup(t, {}, caps, { platform: "linux", projects: ["/work/demo"] })
   const rows = ["custom", "outside", "unverified", "incremental"].map(id => ({
     ...row(id), path: "/work/demo/history/" + id + ".jsonl", cwd: "/work/demo", ...(id !== "unverified" && { projectFile: true }),
   }))

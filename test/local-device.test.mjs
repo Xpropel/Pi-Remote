@@ -455,7 +455,7 @@ test("bashCwdAllowed compares real paths on POSIX so outward symlinks cannot esc
 });
 
 test("jailSessionPath accepts drive-letter/case variation and rejects out-of-bounds paths", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-jail-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "pi-jail-")));
   const file = path.join(dir, "2026-01-01T00-00-00-000Z_abc.jsonl");
   fs.writeFileSync(file, JSON.stringify({ type: "session", id: "abc", cwd: dir }) + "\n", "utf8");
   const bridge = new ext.Bridge();
@@ -465,7 +465,7 @@ test("jailSessionPath accepts drive-letter/case variation and rejects out-of-bou
     const lower = file.charAt(0).toLowerCase() + file.slice(1);
     assert.equal(bridge.jailSessionPath(lower), lower, "lowercase drive letter resolves to same path");
   }
-  assert.throws(() => bridge.jailSessionPath(path.join(os.tmpdir(), "nope.jsonl")), /out of bounds|not found/);
+  assert.throws(() => bridge.jailSessionPath(path.join(fs.realpathSync.native(os.tmpdir()), "nope.jsonl")), /out of bounds|not found/);
 });
 
 /** Fake global WebSocket that records outgoing frames and fires onopen on next microtask */

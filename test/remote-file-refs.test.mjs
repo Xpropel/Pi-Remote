@@ -601,7 +601,6 @@ describe("relay/viewer.js: cwd/sessionId-aware get_file routing", () => {
 
   test("when room A is active, get_file for project B routes directly to attach instead of room A", async (t) => {
     const dataDir = tmpDir("pi-relay-file-")
-    t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
     const LOCAL_TOK = "test-local-token-file-refs"
     const VIEWER_TOK = "test-viewer-token-file-refs"
     const relay = await startRelay({
@@ -614,16 +613,17 @@ describe("relay/viewer.js: cwd/sessionId-aware get_file routing", () => {
       quiet: true,
       exitOnListenError: false,
     })
-    t.after(() => relay.close())
 
     const DEV = "dev-route-file"
     const attachConn = wsClient(relay.localPort)
     const roomConn = wsClient(relay.localPort)
     const viewerConn = wsClient(relay.viewerPort)
-    t.after(() => {
+    t.after(async () => {
       attachConn.close()
       roomConn.close()
       viewerConn.close()
+      await relay.close()
+      fs.rmSync(dataDir, { recursive: true, force: true })
     })
     await Promise.all([attachConn.opened, roomConn.opened, viewerConn.opened])
 
@@ -937,7 +937,6 @@ describe("relay 5-minute ephemeral file cache and auto-prefetch (relay/fileCache
 
   test("relay e2e: cache hits, refresh failures, host edits and reopening a removed file", async (t) => {
     const dataDir = tmpDir("pi-relay-cache-")
-    t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
     const LOCAL_TOK = "test-local-token-file-cache"
     const VIEWER_TOK = "test-viewer-token-file-cache"
     const relay = await startRelay({
@@ -951,7 +950,6 @@ describe("relay 5-minute ephemeral file cache and auto-prefetch (relay/fileCache
       quiet: true,
       exitOnListenError: false,
     })
-    t.after(() => relay.close())
     let now = 1000
     t.mock.method(relay.fileCache, "now", () => now)
 
@@ -997,7 +995,12 @@ describe("relay 5-minute ephemeral file cache and auto-prefetch (relay/fileCache
 
     const localConn = makeClient(relay.localPort)
     const viewerConn = makeClient(relay.viewerPort)
-    t.after(() => { localConn.close(); viewerConn.close() })
+    t.after(async () => {
+      localConn.close()
+      viewerConn.close()
+      await relay.close()
+      fs.rmSync(dataDir, { recursive: true, force: true })
+    })
     await Promise.all([localConn.opened, viewerConn.opened])
 
     localConn.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOK })

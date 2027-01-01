@@ -730,7 +730,7 @@ test("a paired AttachController commits a sealed MCP field, checks concurrent ed
   const attach = require("../deploy/attach.cjs");
   const { sealAckText, openAckJson } = require("../deploy/lib/attach-launch.cjs");
   const { once } = require("node:events");
-  const dir = fs.realpathSync(tmpDir());
+  const dir = fs.realpathSync.native(tmpDir());
   const profile = path.join(dir, "profile");
   const workspace = path.join(dir, "project");
   const envPath = path.join(dir, ".env");

@@ -238,10 +238,11 @@ test("offline team upgrade detects a second writer during backup without undoing
   const db = openTeam(f.dir);
   try { asVersion4(db); } finally { db.close(); }
   const file = join(f.root, "saved.sqlite");
+  const realFile = join(fs.realpathSync(f.root), "saved.sqlite");
   const publish = fs.linkSync;
   const change = t.mock.method(fs, "linkSync", (src, dest) => {
     publish(src, dest);
-    if (dest !== file) return;
+    if (dest !== file && dest !== realFile) return;
     const writer = openTeam(f.dir, { migrate: false });
     try { writer.run("UPDATE team SET version=version+1"); }
     finally { writer.close(); }

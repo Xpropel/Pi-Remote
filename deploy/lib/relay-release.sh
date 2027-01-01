@@ -216,7 +216,7 @@ service_uid=$(id -u pi-remote) || { echo "FAIL perms_service_uid"; exit 1; }
 service_gid=$(id -g pi-remote) || { echo "FAIL perms_service_gid"; exit 1; }
 find "$app/data" "$app/logs" ! -type l \( ! -uid "$service_uid" -o ! -gid "$service_gid" \) -exec chown pi-remote:pi-remote {} + || { echo "FAIL perms_data_owner $app/data $app/logs"; exit 1; }
 # The index holds device names, project paths, and session titles: tighten existing files (systemd UMask=0077 covers new files).
-find "$app/data" "$app/logs" ! -type l -perm /077 -exec chmod go-rwx {} + || { echo "FAIL perms_data_mode $app/data $app/logs"; exit 1; }
+find "$app/data" "$app/logs" ! -type l \( -perm -040 -o -perm -020 -o -perm -010 -o -perm -004 -o -perm -002 -o -perm -001 \) -exec chmod go-rwx {} + || { echo "FAIL perms_data_mode $app/data $app/logs"; exit 1; }
 # config.json is owned by root and group-readable by pi-remote (600 root would prevent the service from reading it).
 if [ -f "$cfg" ]; then
   chown root:pi-remote "$cfg" || { echo "FAIL perms_config_owner $cfg"; exit 1; }

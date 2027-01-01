@@ -13,18 +13,22 @@ import {
 
 function home(t) {
   const root = mkdtempSync(join(tmpdir(), "pi-profile-v5-"))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const cleanups = []
+  t.after(async () => {
+    while (cleanups.length) await cleanups.pop()()
+    rmSync(root, { recursive: true, force: true })
+  })
   const agent = join(root, "agent"), workspace = join(root, "workspace"), accountsDir = join(root, "accounts")
   for (const dir of [agent, workspace]) mkdirSync(dir)
   const file = join(agent, "settings.json"), project = join(workspace, ".pi", "settings.json")
   writeFileSync(file, JSON.stringify({ steeringMode: "one-at-a-time", privateExtension: { token: "hidden-example" } }))
-  return { agent, workspace, accountsDir, file, project }
+  return { agent, workspace, accountsDir, file, project, defer: fn => cleanups.push(fn) }
 }
 
 async function ready(t, dirs, options = {}, handle = true) {
   const { accountsDir, agent, workspace } = dirs
   const harness = await openDataRelay({ accountsDir, ...options })
-  t.after(harness.close)
+  dirs.defer(harness.close)
   const computer = await harness.connect([], "local")
   const target = { deviceId: "desk" }
   const ctl = {
@@ -350,7 +354,7 @@ test("operation capacity survives other writers, rolled-back expiry and repeated
   const { Operations } = await import("../relay/api/operations.js")
   const dirs = home(t)
   const ops = new Operations(dirs.accountsDir)
-  t.after(() => ops.close())
+  dirs.defer(() => ops.close())
   const client = { _state: { accountId: "admin", auth: "token" } }
   let serial = 0, writes = 0
   function submit() {
@@ -366,7 +370,7 @@ test("operation capacity survives other writers, rolled-back expiry and repeated
   assert.equal(counts.mock.callCount(), 0, "known free space does not require another full count")
   assert.equal(sweeps.mock.callCount(), 0, "fresh entries need no deletion pass")
   const writer = new DatabaseSync(ops.file)
-  t.after(() => writer.close())
+  dirs.defer(() => writer.close())
   writer.prepare(`WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<?)
     INSERT INTO operations SELECT printf('row-%d',i),'done',?,'already_applied' FROM ids`).run(49999 - writes, Date.now() + 86400000)
   const size = () => writer.prepare("SELECT count(*) AS n FROM operations").get().n
