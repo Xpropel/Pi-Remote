@@ -163,7 +163,7 @@ jobs:
         run: node --no-experimental-strip-types test/labs/release.mjs
 
       - name: Upload package artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-packages
           path: dist/release-packages/*.zip
@@ -244,7 +244,7 @@ jobs:
           echo "APK=dist/Pi-Remote-${TAG}-android-${ANDROID_CHANNEL}.apk" >> "$GITHUB_ENV"
 
       - name: Upload Android APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-android
           path: ${{ env.APK }}
@@ -285,7 +285,7 @@ jobs:
           shasum -a 256 "$IPA"
 
       - name: Upload iOS IPA artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-ios
           path: dist/Pi-Remote-*-ios-unsigned.ipa
